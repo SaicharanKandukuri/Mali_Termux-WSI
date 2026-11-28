@@ -11,6 +11,7 @@
      VULKAN_NOSHM=1             disables MIT-SHM for CPU copy
      VULKAN_HEADLESS_DUMP=dir   dumps rendered frames as PPM files in headless mode               */
 
+#ifndef _WIN32
 #ifndef VK_USE_PLATFORM_XCB_KHR
 #define VK_USE_PLATFORM_XCB_KHR
 #endif
@@ -21,6 +22,13 @@
 
 #ifndef VK_USE_PLATFORM_ANDROID_KHR
 #define VK_USE_PLATFORM_ANDROID_KHR
+#endif
+#else
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
+#include <windows.h>
+#include <dwmapi.h>
 #endif
 
 #ifdef WSI_XLIB
@@ -34,6 +42,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#ifndef _WIN32
 #include <xcb/xcb.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
@@ -52,6 +61,12 @@
 #include <sys/eventfd.h>
 #include <dirent.h>
 #include <strings.h>
+#else
+#ifdef _MSC_VER
+#define strcasecmp _stricmp
+#define strtok_r   strtok_s
+#endif
+#endif
 #include <vulkan/vk_layer.h>
 
 #include "mali_loader.h"
@@ -75,20 +90,19 @@ static const char* const wsi_dev_exts[] = {
     "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf" };
 #define WSI_N_DEV_EXTS (sizeof wsi_dev_exts / sizeof *wsi_dev_exts)
 
-/* Cached debug flag check */
 static inline int wsi_dbg_enabled(void) {
     static int v = -1;
     if (v < 0) v = (getenv("VULKAN_DEBUG") != NULL || getenv("VULKAN_LAYER_DEBUG") != NULL) ? 1 : 0;
     return v;
 }
 
-/* Global layer state */
 static mali_ctx*                        g_c;
 static PFN_vkGetInstanceProcAddr        g_real_gipa;
 static PFN_vkGetDeviceProcAddr          g_real_gdpa;
 static VkPhysicalDeviceMemoryProperties g_mp;
 static int                              g_zc_ok;
 
+#ifndef _WIN32
 xcb_special_event_t *xcb_register_for_special_event(xcb_connection_t *c,
                                                     uint8_t extension_major_opcode,
                                                     uint32_t stamp,
@@ -101,6 +115,7 @@ static struct {
     void (*describe)(const AHardwareBuffer*, AHardwareBuffer_Desc*);
     const wsi_nh_t* (*nh)(const AHardwareBuffer*);
 } g_ahb;
+#endif
 
 static struct {
     PFN_vkCreateImage CreateImage;
@@ -137,7 +152,7 @@ static struct {
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAndroidHardwareBufferPropertiesANDROID;
 } w;
 
-/* Optional dma-buf heap and ION allocator table (libdmabufheap.so) */
+#ifndef _WIN32
 static struct {
     void*       (*create)(void);
     int         (*alloc)(void*, const char*, size_t, unsigned, size_t);
@@ -148,23 +163,22 @@ static struct {
     const char* heap;
     int         on;
 } g_dh;
+#endif
 
-/* Surface and swapchain objects */
 #define WSI_SURF_MAGIC 0x57534958u
 
-typedef enum { WSI_XCB = 0, WSI_HEADLESS = 1, WSI_WAYLAND = 2 } wsi_kind;
+typedef enum { WSI_XCB = 0, WSI_HEADLESS = 1, WSI_WAYLAND = 2, WSI_WIN32 = 3 } wsi_kind;
 
 typedef struct {
     uint32_t          magic;
     wsi_kind          kind;
-    /* XCB state */
+#ifndef _WIN32
     xcb_connection_t* conn;
     xcb_window_t      win;
     xcb_gcontext_t    gc;
-    /* Wayland state */
     struct wl_display*          wl_dpy;
-    struct wl_surface*          wl_surf; /* Application surface */
-    struct wl_surface*          wl_sw;   /* Surface proxy bound to private queue */
+    struct wl_surface*          wl_surf;
+    struct wl_surface*          wl_sw;
     struct wl_event_queue*      wl_q;
     struct wl_registry*         wl_reg;
     struct wl_shm*              shm;
@@ -174,9 +188,15 @@ typedef struct {
     uint32_t  mod_hi, mod_lo;
     struct wl_callback*         frame_cb;
     int       frame_pending;
+#else
+    HINSTANCE hinst;
+    HWND      hwnd;
+#endif
 } wsi_surface;
 
+#ifndef _WIN32
 static void wsi_wl_surface_free(wsi_surface* s);
+#endif
 
 static wsi_surface* wsi_surf(VkSurfaceKHR h) {
     wsi_surface* s = (wsi_surface*)(uintptr_t)h;
@@ -187,7 +207,9 @@ static wsi_surface* wsi_surf(VkSurfaceKHR h) {
     return s;
 }
 
+#ifndef _WIN32
 typedef struct { void* s; uint32_t idx; } wsi_wl_bd;
+#endif
 
 typedef struct {
     VkDevice        dev;
@@ -198,49 +220,53 @@ typedef struct {
     int             zc, coherent;
     VkImage         img[WSI_MAX_IMG];
     VkDeviceMemory  imem[WSI_MAX_IMG];
-    /* Zero-copy resources */
+#ifndef _WIN32
     AHardwareBuffer* ahb[WSI_MAX_IMG];
     xcb_pixmap_t    pm[WSI_MAX_IMG];
-    /* CPU readback / copy resources */
+#endif
     VkBuffer        buf[WSI_MAX_IMG];
     VkDeviceMemory  bmem[WSI_MAX_IMG];
     uint8_t*        map[WSI_MAX_IMG];
     VkCommandBuffer cmd[WSI_MAX_IMG];
     VkCommandPool   pool;
     VkFence         fence;
-    /* MIT-SHM shared buffer */
+#ifndef _WIN32
     xcb_shm_seg_t   shm_seg;
     uint8_t*        shm_ptr;
     size_t          shm_size;
-    /* Asynchronous presentation queue */
     int             async, quit;
     pthread_t       th;
     pthread_mutex_t mu;
     pthread_cond_t  cv;
-    int             state[WSI_MAX_IMG]; /* 0: free, 1: acquired, 2: queued, 3: present pending */
+    int             state[WSI_MAX_IMG];
     uint32_t        q[WSI_MAX_IMG], qh, qn;
     VkSemaphore     isemaphore[WSI_MAX_IMG];
     int             sfd[WSI_MAX_IMG];
-    /* Present mode, resize tracking, and worker wakeup fd */
-    VkPresentModeKHR mode;
     int             wfd;
-    VkExtent2D      base;
-    int             stale;
     int             gck_pending;
     xcb_get_geometry_cookie_t gck;
     uint64_t        gck_t;
-    uint32_t        dump_n; /* Frame counter for VULKAN_HEADLESS_DUMP */
-    /* Wayland buffer state */
+#endif
+    VkPresentModeKHR mode;
+    VkExtent2D      base;
+    int             stale;
+    uint32_t        dump_n;
+#ifndef _WIN32
     struct wl_buffer* wl_buf[WSI_MAX_IMG];
     wsi_wl_bd       wl_bd[WSI_MAX_IMG];
-    int             wl_state[WSI_MAX_IMG]; /* 0: free, 1: acquired, 2: owned by compositor */
+    int             wl_state[WSI_MAX_IMG];
     uint8_t*        wl_map;
     size_t          wl_map_size, wl_bsize;
+#endif
 } wsi_swapchain;
 
 #define WSI_H2P(h) ((void*)(uintptr_t)(h))
+#ifndef _WIN32
 #define WSI_HAS_BUF(s, i) ((s)->pm[i] || (s)->wl_buf[i])
 static void wsi_wl_release(wsi_swapchain* s);
+#endif
+
+static VkResult VKAPI_CALL wsi_GetPDSurfaceSupportKHR(VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32*);
 
 static uint32_t wsi_find_mem(uint32_t bits, VkMemoryPropertyFlags want) {
     for (uint32_t i = 0; i < g_mp.memoryTypeCount; i++)
@@ -258,7 +284,6 @@ static PFN_vkGetDeviceProcAddr wsi_real_gdpa_get(void) {
     return g_real_gdpa;
 }
 
-/* Feature clamping against hardware capabilities */
 static const char* const wsi_feat_names[] = {
     "robustBufferAccess","fullDrawIndexUint32","imageCubeArray","independentBlend",
     "geometryShader","tessellationShader","sampleRateShading","dualSrcBlend","logicOp",
@@ -302,7 +327,6 @@ static int wsi_clamp_features(VkPhysicalDeviceFeatures* req, const VkPhysicalDev
     return removed;
 }
 
-/* Chained Vulkan layers */
 #define WSI_MAX_LY 16
 #define WSI_DEFAULT_LAYER_DIR "/data/data/com.termux/files/home/Mali_Desktop/Vulkan/Debug"
 
@@ -319,6 +343,10 @@ static VkResult VKAPI_CALL wsi_set_dev_data(VkDevice d, void* o)    { (void)d; (
 typedef VkResult (VKAPI_PTR *PFN_wsiNegotiate)(VkNegotiateLayerInterface*);
 
 static int wsi_ly_try(const char* dir, const char* want) {
+#ifdef _WIN32
+    (void)dir; (void)want;
+    return 0;
+#else
     if (g_nly >= WSI_MAX_LY) return 0;
     for (int i = 0; i < g_nly; i++) if (!strcmp(g_ly[i].name, want)) return 1;
 
@@ -404,6 +432,7 @@ static int wsi_ly_try(const char* dir, const char* want) {
         fprintf(stderr, "vulkan_debug: Failed to find layer %s in %s\n", want, dir);
     }
     return 0;
+#endif
 }
 
 static void wsi_ly_add(const char* name) {
@@ -436,7 +465,7 @@ static void wsi_ly_load(const VkInstanceCreateInfo* ci) {
     }
 }
 
-/* Surface creation and queries */
+#ifndef _WIN32
 static VkResult VKAPI_CALL wsi_CreateXcbSurfaceKHR(VkInstance i,
         const VkXcbSurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
     (void)i; (void)a;
@@ -452,6 +481,7 @@ static VkResult VKAPI_CALL wsi_CreateXcbSurfaceKHR(VkInstance i,
     *out = (VkSurfaceKHR)(uintptr_t)s;
     return VK_SUCCESS;
 }
+#endif
 
 static VkResult VKAPI_CALL wsi_CreateHeadlessSurfaceEXT(VkInstance i,
         const VkHeadlessSurfaceCreateInfoEXT* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
@@ -464,26 +494,51 @@ static VkResult VKAPI_CALL wsi_CreateHeadlessSurfaceEXT(VkInstance i,
     return VK_SUCCESS;
 }
 
+#ifdef _WIN32
+static VkResult VKAPI_CALL wsi_CreateWin32SurfaceKHR(VkInstance i,
+        const VkWin32SurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    (void)i; (void)a;
+    wsi_surface* s = calloc(1, sizeof *s);
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    s->magic = WSI_SURF_MAGIC;
+    s->kind  = WSI_WIN32;
+    s->hinst = ci->hinstance;
+    s->hwnd  = ci->hwnd;
+    *out = (VkSurfaceKHR)(uintptr_t)s;
+    return VK_SUCCESS;
+}
+
+static VkBool32 VKAPI_CALL wsi_GetWin32PresentationSupportKHR(VkPhysicalDevice pd, uint32_t qf) {
+    VkBool32 sup = VK_FALSE;
+    wsi_GetPDSurfaceSupportKHR(pd, qf, VK_NULL_HANDLE, &sup);
+    return sup;
+}
+#endif
+
 static void VKAPI_CALL wsi_DestroySurfaceKHR(VkInstance i, VkSurfaceKHR surf,
         const VkAllocationCallbacks* a) {
     (void)i; (void)a;
     wsi_surface* s = wsi_surf(surf);
     if (!s) return;
+#ifndef _WIN32
     if (s->kind == WSI_XCB) {
         xcb_free_gc(s->conn, s->gc);
         xcb_flush(s->conn);
     } else if (s->kind == WSI_WAYLAND) {
         wsi_wl_surface_free(s);
     }
+#endif
     s->magic = 0;
     free(s);
 }
 
+#ifndef _WIN32
 static VkBool32 VKAPI_CALL wsi_GetXcbPresentationSupportKHR(VkPhysicalDevice pd,
         uint32_t qf, xcb_connection_t* c, xcb_visualid_t v) {
     (void)pd; (void)qf; (void)c; (void)v;
     return VK_TRUE;
 }
+#endif
 
 static VkResult VKAPI_CALL wsi_GetPDSurfaceSupportKHR(VkPhysicalDevice pd, uint32_t qf,
         VkSurfaceKHR surf, VkBool32* sup) {
@@ -504,14 +559,23 @@ static VkResult VKAPI_CALL wsi_GetPDSurfaceCapabilitiesKHR(VkPhysicalDevice pd,
     if (!s) return VK_ERROR_SURFACE_LOST_KHR;
 
     VkExtent2D e;
-    if (s->kind != WSI_XCB) {
-        e = (VkExtent2D){ 0xFFFFFFFFu, 0xFFFFFFFFu }; /* Extent is chosen by the swapchain */
-    } else {
+    if (s->kind == WSI_HEADLESS || s->kind == WSI_WAYLAND) {
+        e = (VkExtent2D){ 0xFFFFFFFFu, 0xFFFFFFFFu };
+#ifndef _WIN32
+    } else if (s->kind == WSI_XCB) {
         xcb_get_geometry_reply_t* g =
             xcb_get_geometry_reply(s->conn, xcb_get_geometry(s->conn, s->win), NULL);
         if (!g) return VK_ERROR_SURFACE_LOST_KHR;
         e = (VkExtent2D){ g->width, g->height };
         free(g);
+#else
+    } else if (s->kind == WSI_WIN32) {
+        RECT r;
+        if (!GetClientRect(s->hwnd, &r)) return VK_ERROR_SURFACE_LOST_KHR;
+        e = (VkExtent2D){ (uint32_t)(r.right - r.left), (uint32_t)(r.bottom - r.top) };
+#endif
+    } else {
+        return VK_ERROR_SURFACE_LOST_KHR;
     }
 
     memset(caps, 0, sizeof *caps);
@@ -560,13 +624,13 @@ static VkResult VKAPI_CALL wsi_GetPDSurfacePresentModesKHR(VkPhysicalDevice pd,
     return r;
 }
 
-/* Forward declarations for swapchain and Wayland helpers */
+#ifndef _WIN32
 static VkResult wsi_wl_shm_setup(wsi_swapchain* s);
 static int wsi_import_fd(wsi_swapchain* s, uint32_t i, int fd, size_t len, uint32_t stride);
 static VkResult wsi_wl_acquire(wsi_swapchain* s, uint64_t timeout, uint32_t* out);
 static void wsi_wl_present(wsi_swapchain* s, uint32_t idx);
+#endif
 
-/* Swapchain management and presentation */
 static void wsi_setup(wsi_swapchain* s, VkDevice dev, const VkSwapchainCreateInfoKHR* ci) {
     memset(s, 0, sizeof *s);
     s->dev  = dev;
@@ -577,16 +641,25 @@ static void wsi_setup(wsi_swapchain* s, VkDevice dev, const VkSwapchainCreateInf
     if (s->n > WSI_MAX_IMG) s->n = WSI_MAX_IMG;
 
     s->mode = getenv("VULKAN_NOVSYNC") ? VK_PRESENT_MODE_IMMEDIATE_KHR : ci->presentMode;
-    s->wfd  = -1;
     s->base = s->ext;
+#ifndef _WIN32
+    s->wfd  = -1;
     if (s->surf && s->surf->kind == WSI_XCB) {
         xcb_connection_t* cn = s->surf->conn;
         xcb_get_geometry_reply_t* g =
             xcb_get_geometry_reply(cn, xcb_get_geometry(cn, s->surf->win), NULL);
         if (g) { s->base = (VkExtent2D){ g->width, g->height }; free(g); }
     }
+#else
+    if (s->surf && s->surf->kind == WSI_WIN32) {
+        RECT r;
+        if (GetClientRect(s->surf->hwnd, &r))
+            s->base = (VkExtent2D){ (uint32_t)(r.right - r.left), (uint32_t)(r.bottom - r.top) };
+    }
+#endif
 }
 
+#ifndef _WIN32
 static int wsi_memfd(size_t len) {
     int fd = -1;
 #ifdef SYS_memfd_create
@@ -648,50 +721,60 @@ static void wsi_shm_free(wsi_swapchain* s) {
     s->shm_ptr = NULL;
     s->shm_seg = 0;
 }
+#endif
 
 static void wsi_release(wsi_swapchain* s) {
     VkDevice d = s->dev;
     w.DeviceWaitIdle(d);
+#ifndef _WIN32
     wsi_shm_free(s);
     if (s->gck_pending) {
         xcb_discard_reply(s->surf->conn, s->gck.sequence);
         s->gck_pending = 0;
     }
+#endif
     if (s->fence) w.DestroyFence(d, s->fence, NULL);
     if (s->pool)  w.DestroyCommandPool(d, s->pool, NULL);
+#ifndef _WIN32
     int freed_pm = 0;
+#endif
     for (uint32_t i = 0; i < s->n; i++) {
+#ifndef _WIN32
         if (s->isemaphore[i]) w.DestroySemaphore(d, s->isemaphore[i], NULL);
+#endif
         if (s->map[i])  w.UnmapMemory(d, s->bmem[i]);
         if (s->buf[i])  w.DestroyBuffer(d, s->buf[i], NULL);
         if (s->bmem[i]) w.FreeMemory(d, s->bmem[i], NULL);
         if (s->img[i])  w.DestroyImage(d, s->img[i], NULL);
         if (s->imem[i]) w.FreeMemory(d, s->imem[i], NULL);
+#ifndef _WIN32
         if (s->pm[i])   { xcb_free_pixmap(s->surf->conn, s->pm[i]); freed_pm = 1; }
         if (s->ahb[i])  g_ahb.release(s->ahb[i]);
+#endif
     }
+#ifndef _WIN32
     if (freed_pm) xcb_flush(s->surf->conn);
     wsi_wl_release(s);
-}
-
-static void wsi_wake(wsi_swapchain* s) {
-    if (s->wfd < 0) return;
-    uint64_t one = 1;
-    if (write(s->wfd, &one, sizeof one) < 0) { }
+#endif
 }
 
 static void wsi_stop_worker(wsi_swapchain* s) {
+#ifndef _WIN32
     if (!s->async) return;
     pthread_mutex_lock(&s->mu);
     s->quit = 1;
     pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
-    wsi_wake(s);
+    uint64_t one = 1;
+    if (s->wfd >= 0 && write(s->wfd, &one, sizeof one) < 0) { }
     pthread_join(s->th, NULL);
     if (s->wfd >= 0) { close(s->wfd); s->wfd = -1; }
     pthread_mutex_destroy(&s->mu);
     pthread_cond_destroy(&s->cv);
     s->async = 0;
+#else
+    (void)s;
+#endif
 }
 
 static void wsi_free_swapchain(wsi_swapchain* s) {
@@ -700,6 +783,7 @@ static void wsi_free_swapchain(wsi_swapchain* s) {
     free(s);
 }
 
+#ifndef _WIN32
 static VkResult wsi_wait_fd(int fd) {
     struct pollfd p = { fd, POLLIN, 0 };
     int pr;
@@ -938,7 +1022,6 @@ static void* wsi_worker(void* arg) {
     return NULL;
 }
 
-/* Wayland surface, dmabuf, and wl_shm helpers */
 static void wsi_wl_dmabuf_format(void* d, struct zwp_linux_dmabuf_v1* z, uint32_t fmt) {
     (void)z;
     wsi_surface* sf = d;
@@ -952,10 +1035,10 @@ static void wsi_wl_dmabuf_modifier(void* d, struct zwp_linux_dmabuf_v1* z,
     (void)z;
     wsi_surface* sf = d;
     if (fmt != WSI_DRM_XRGB8888) return;
-    if (hi == 0 && lo == 0) { /* Prefer linear modifier */
+    if (hi == 0 && lo == 0) {
         sf->dmabuf_ok = 1; sf->have_linear = 1; sf->mod_hi = 0; sf->mod_lo = 0;
     } else if (hi == 0x00ffffffu && lo == 0xffffffffu && !sf->have_linear) {
-        sf->dmabuf_ok = 1; sf->mod_hi = hi; sf->mod_lo = lo; /* Fallback to implicit modifier */
+        sf->dmabuf_ok = 1; sf->mod_hi = hi; sf->mod_lo = lo;
     }
 }
 
@@ -991,6 +1074,12 @@ static void wsi_wl_surface_free(wsi_surface* s) {
     s->dmabuf = NULL; s->shm = NULL; s->wl_sw = NULL; s->wl_reg = NULL; s->wl_q = NULL;
 }
 
+static VkResult VKAPI_CALL wsi_CreateAndroidSurfaceKHR(VkInstance i,
+        const VkAndroidSurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    (void)ci;
+    return wsi_CreateHeadlessSurfaceEXT(i, NULL, a, out);
+}
+
 static VkResult VKAPI_CALL wsi_CreateWaylandSurfaceKHR(VkInstance i,
         const VkWaylandSurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
     (void)i; (void)a;
@@ -1008,8 +1097,8 @@ static VkResult VKAPI_CALL wsi_CreateWaylandSurfaceKHR(VkInstance i,
     s->wl_reg = wl_display_get_registry(dw);
     wl_proxy_wrapper_destroy(dw);
     wl_registry_add_listener(s->wl_reg, &wsi_wl_reg_lst, s);
-    wl_display_roundtrip_queue(s->wl_dpy, s->wl_q); /* Bind registry globals */
-    wl_display_roundtrip_queue(s->wl_dpy, s->wl_q); /* Receive dmabuf formats and modifiers */
+    wl_display_roundtrip_queue(s->wl_dpy, s->wl_q);
+    wl_display_roundtrip_queue(s->wl_dpy, s->wl_q);
 
     if (!s->shm && !s->dmabuf_ok) {
         fprintf(stderr, "vulkan_error:: Wayland: no wl_shm and no usable linux-dmabuf\n");
@@ -1037,7 +1126,6 @@ static VkBool32 VKAPI_CALL wsi_GetWaylandPresentationSupportKHR(VkPhysicalDevice
     return sup;
 }
 
-/* Dispatch only the private Wayland queue: 1 = progress, 0 = timeout, -1 = error */
 static int wsi_wl_pump(wsi_surface* sf, int ms) {
     struct wl_display* d = sf->wl_dpy;
     if (wl_display_prepare_read_queue(d, sf->wl_q) != 0)
@@ -1080,7 +1168,6 @@ static void wsi_wl_track(wsi_swapchain* s, uint32_t i, struct wl_buffer* b) {
     wl_buffer_add_listener(b, &wsi_wl_buf_lst, &s->wl_bd[i]);
 }
 
-/* Allocate wl_shm buffer pool for CPU copy mode */
 static VkResult wsi_wl_shm_setup(wsi_swapchain* s) {
     wsi_surface* sf = s->surf;
     if (!sf->shm) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1106,7 +1193,6 @@ static VkResult wsi_wl_shm_setup(wsi_swapchain* s) {
     return VK_SUCCESS;
 }
 
-/* Import a dma-buf fd as a Wayland buffer; takes ownership and closes fd */
 static int wsi_wl_import(wsi_swapchain* s, uint32_t i, int fd, uint32_t stride) {
     wsi_surface* sf = s->surf;
     if (!sf->dmabuf || !sf->dmabuf_ok) { close(fd); return -1; }
@@ -1121,7 +1207,6 @@ static int wsi_wl_import(wsi_swapchain* s, uint32_t i, int fd, uint32_t stride) 
     return 0;
 }
 
-/* Import fd into XCB DRI3 pixmap or Wayland dmabuf; takes ownership of fd */
 static int wsi_import_fd(wsi_swapchain* s, uint32_t i, int fd, size_t len, uint32_t stride) {
     wsi_surface* sf = s->surf;
     if (sf->kind == WSI_WAYLAND) return wsi_wl_import(s, i, fd, stride);
@@ -1172,7 +1257,7 @@ static VkResult wsi_wl_acquire(wsi_swapchain* s, uint64_t timeout, uint32_t* out
 static void wsi_wl_present(wsi_swapchain* s, uint32_t idx) {
     wsi_surface* sf = s->surf;
 
-    if (!s->zc) { /* Copy host-visible staging buffer into wl_shm pool */
+    if (!s->zc) {
         if (!s->coherent) {
             VkMappedMemoryRange mr = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                 .memory = s->bmem[idx], .offset = 0, .size = VK_WHOLE_SIZE };
@@ -1186,7 +1271,7 @@ static void wsi_wl_present(wsi_swapchain* s, uint32_t idx) {
     if (vsync) {
         uint64_t t0 = wsi_now_ns();
         while (__atomic_load_n(&sf->frame_pending, __ATOMIC_ACQUIRE) &&
-               wsi_now_ns() - t0 < 100000000ull) /* Bounded wait when surface is hidden */
+               wsi_now_ns() - t0 < 100000000ull)
             if (wsi_wl_pump(sf, 20) < 0) break;
     }
 
@@ -1435,7 +1520,7 @@ static VkResult wsi_build_zc(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* c
         VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
             .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
         VkAndroidHardwareBufferPropertiesANDROID ap = {
-            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &fp };
+            .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID, .pNext = &fp };
         if ((r = w.GetAndroidHardwareBufferPropertiesANDROID(dev, s->ahb[i], &ap))) return r;
         if (!ap.memoryTypeBits)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1498,6 +1583,7 @@ static VkResult wsi_build_zc(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* c
     }
     return VK_SUCCESS;
 }
+#endif
 
 static VkResult wsi_build_cpu(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* ci) {
     VkDevice dev = s->dev;
@@ -1596,12 +1682,13 @@ static VkResult wsi_build_cpu(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* 
         if ((r = w.EndCommandBuffer(s->cmd[i]))) return r;
     }
     s->zc = 0;
+#ifndef _WIN32
     if (s->surf->kind == WSI_XCB) wsi_shm_setup(s);
     else if (s->surf->kind == WSI_WAYLAND && (r = wsi_wl_shm_setup(s))) return r;
+#endif
     return VK_SUCCESS;
 }
 
-/* Allocate swapchain images only for non-dump headless rendering */
 static VkResult wsi_build_headless(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* ci) {
     VkDevice dev = s->dev;
     VkResult r;
@@ -1641,7 +1728,6 @@ static VkResult wsi_build_headless(wsi_swapchain* s, const VkSwapchainCreateInfo
     return VK_SUCCESS;
 }
 
-/* Write mapped BGRA/RGBA frame buffer to a binary PPM file */
 static void wsi_dump_ppm(wsi_swapchain* s, uint32_t idx) {
     const char* dir = getenv("VULKAN_HEADLESS_DUMP");
     if (!dir || !*dir || !s->map[idx]) return;
@@ -1668,6 +1754,24 @@ static void wsi_dump_ppm(wsi_swapchain* s, uint32_t idx) {
     fclose(f);
 }
 
+#ifdef _WIN32
+static void wsi_win32_present(wsi_swapchain* s, uint32_t idx) {
+    /* Top-down 32-bit DIB matches BGRA swapchain memory directly */
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = (LONG)s->ext.width;
+    bi.bmiHeader.biHeight = -(LONG)s->ext.height;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = GetDC(s->surf->hwnd);
+    SetDIBitsToDevice(dc, 0, 0, s->ext.width, s->ext.height, 0, 0, 0,
+                      s->ext.height, s->map[idx], &bi, DIB_RGB_COLORS);
+    ReleaseDC(s->surf->hwnd, dc);
+    if (s->mode == VK_PRESENT_MODE_FIFO_KHR) DwmFlush();
+}
+#endif
+
 static VkResult VKAPI_CALL wsi_CreateSwapchainKHR(VkDevice dev,
         const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
     (void)a;
@@ -1686,8 +1790,11 @@ static VkResult VKAPI_CALL wsi_CreateSwapchainKHR(VkDevice dev,
     int headless = s->surf->kind == WSI_HEADLESS;
     const char* hd = getenv("VULKAN_HEADLESS_DUMP");
     int dump = headless && hd && *hd;
-    int force_cpu = headless || getenv("VULKAN_CPU") != NULL;
-    VkResult r = force_cpu ? VK_ERROR_FEATURE_NOT_PRESENT : wsi_build_zc(s, ci);
+    int force_cpu = headless || s->surf->kind == WSI_WIN32 || getenv("VULKAN_CPU") != NULL;
+    VkResult r = VK_ERROR_FEATURE_NOT_PRESENT;
+#ifndef _WIN32
+    if (!force_cpu) r = wsi_build_zc(s, ci);
+#endif
     if (r) {
         if (!force_cpu && wsi_dbg_enabled()) {
             fprintf(stderr, "vulkan_debug: zero-copy unavailable (%d), falling back to CPU copy\n", r);
@@ -1697,19 +1804,26 @@ static VkResult VKAPI_CALL wsi_CreateSwapchainKHR(VkDevice dev,
         wsi_setup(s, dev, ci);
         r = (headless && !dump) ? wsi_build_headless(s, ci) : wsi_build_cpu(s, ci);
     }
-        if (r) {
+    if (r) {
         fprintf(stderr, "vulkan_error:: CreateSwapchain failed (%d)\n", r);
         wsi_free_swapchain(s);
         return r;
     }
     if (wsi_dbg_enabled()) {
-        const char* src = g_dh.on ? "dma-buf" : "AHB";
-        const char* disp = s->surf->kind == WSI_WAYLAND ? "linux-dmabuf" : "DRI3";
         char mode[64];
         if (headless) snprintf(mode, sizeof mode, "HEADLESS%s", dump ? " (PPM dump)" : "");
-        else if (s->zc) snprintf(mode, sizeof mode, "ZERO-COPY %s (%s + %s)",
-                                 s->async ? "async" : "sync", src, disp);
-        else          snprintf(mode, sizeof mode, "CPU copy%s", s->shm_ptr ? " (MIT-SHM)" : "");
+#ifndef _WIN32
+        else if (s->zc) {
+            const char* src = g_dh.on ? "dma-buf" : "AHB";
+            const char* disp = s->surf->kind == WSI_WAYLAND ? "linux-dmabuf" : "DRI3";
+            snprintf(mode, sizeof mode, "ZERO-COPY %s (%s + %s)",
+                     s->async ? "async" : "sync", src, disp);
+        } else {
+            snprintf(mode, sizeof mode, "CPU copy%s", s->shm_ptr ? " (MIT-SHM)" : "");
+        }
+#else
+        else snprintf(mode, sizeof mode, "CPU copy (Win32 DIB)");
+#endif
         fprintf(stderr, "vulkan_debug: mode %s, %u images %ux%u\n", mode, s->n, s->ext.width, s->ext.height);
     }
     *out = (VkSwapchainKHR)(uintptr_t)s;
@@ -1735,6 +1849,7 @@ static VkResult VKAPI_CALL wsi_GetSwapchainImagesKHR(VkDevice d, VkSwapchainKHR 
     return r;
 }
 
+#ifndef _WIN32
 static int wsi_pick_free(wsi_swapchain* s) {
     for (uint32_t j = 0; j < s->n; j++) {
         uint32_t k = (s->next + j) % s->n;
@@ -1742,13 +1857,15 @@ static int wsi_pick_free(wsi_swapchain* s) {
     }
     return -1;
 }
+#endif
 
 static VkResult VKAPI_CALL wsi_AcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc,
         uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* idx) {
-    (void)d;
+    (void)d; (void)timeout;
     wsi_swapchain* s = (wsi_swapchain*)WSI_H2P(sc);
     if (__atomic_load_n(&s->stale, __ATOMIC_RELAXED)) return VK_ERROR_OUT_OF_DATE_KHR;
 
+#ifndef _WIN32
     if (s->async) {
         pthread_mutex_lock(&s->mu);
         int k = wsi_pick_free(s);
@@ -1775,7 +1892,9 @@ static VkResult VKAPI_CALL wsi_AcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc
     } else if (s->surf->kind == WSI_WAYLAND) {
         VkResult wr = wsi_wl_acquire(s, timeout, idx);
         if (wr) return wr;
-    } else {
+    } else
+#endif
+    {
         *idx = s->next;
         s->next = (s->next + 1) % s->n;
     }
@@ -1787,6 +1906,7 @@ static VkResult VKAPI_CALL wsi_AcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc
     return VK_SUCCESS;
 }
 
+#ifndef _WIN32
 static void wsi_put(wsi_swapchain* s, const uint8_t* px) {
     wsi_surface* sf = s->surf;
 
@@ -1814,6 +1934,7 @@ static void wsi_put(wsi_swapchain* s, const uint8_t* px) {
     }
     xcb_flush(sf->conn);
 }
+#endif
 
 static void wsi_signal_present_fence(VkQueue q, VkFence f) {
     if (!f) return;
@@ -1837,6 +1958,19 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         uint32_t idx = pi->pImageIndices[i];
         VkFence pf = (pfi && pfi->pFences) ? pfi->pFences[i] : VK_NULL_HANDLE;
 
+#ifdef _WIN32
+        /* Detect client resize directly since Win32 has no background worker */
+        if (s->surf && s->surf->kind == WSI_WIN32) {
+            RECT wr;
+            if (GetClientRect(s->surf->hwnd, &wr)) {
+                uint32_t cw = (uint32_t)(wr.right - wr.left);
+                uint32_t ch = (uint32_t)(wr.bottom - wr.top);
+                if (cw != s->base.width || ch != s->base.height)
+                    __atomic_store_n(&s->stale, 1, __ATOMIC_RELAXED);
+            }
+        }
+#endif
+
         if (__atomic_load_n(&s->stale, __ATOMIC_RELAXED)) {
             wsi_signal_present_fence(q, pf);
             if (pi->pResults) pi->pResults[i] = VK_SUBOPTIMAL_KHR;
@@ -1845,15 +1979,23 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         }
 
         VkResult r;
+#ifndef _WIN32
+        int is_async = s->async;
+#else
+        int is_async = 0;
+#endif
         VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .waitSemaphoreCount = i == 0 ? nw : 0,
             .pWaitSemaphores = pi->pWaitSemaphores, .pWaitDstStageMask = stages,
-            .signalSemaphoreCount = s->async ? 1 : 0,
-            .pSignalSemaphores = s->async ? &s->isemaphore[idx] : NULL,
+#ifndef _WIN32
+            .signalSemaphoreCount = is_async ? 1 : 0,
+            .pSignalSemaphores = is_async ? &s->isemaphore[idx] : NULL,
+#endif
             .commandBufferCount = s->cmd[idx] ? 1 : 0,
             .pCommandBuffers = s->cmd[idx] ? &s->cmd[idx] : NULL };
 
-        if (s->async) {
+#ifndef _WIN32
+        if (is_async) {
             VkFence sf = (pi->swapchainCount == 1) ? pf : VK_NULL_HANDLE;
             r = w.QueueSubmit(q, 1, &si, sf);
             s->sfd[idx] = -2;
@@ -1871,7 +2013,8 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
                 s->qn++;
                 pthread_cond_broadcast(&s->cv);
                 pthread_mutex_unlock(&s->mu);
-                wsi_wake(s);
+                uint64_t one = 1;
+                if (s->wfd >= 0 && write(s->wfd, &one, sizeof one) < 0) { }
             } else {
                 pthread_mutex_lock(&s->mu);
                 s->state[idx] = 0;
@@ -1884,6 +2027,7 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
             if (r && (!worst || (r < 0 && worst > 0))) worst = r;
             continue;
         }
+#endif
 
         w.ResetFences(s->dev, 1, &s->fence);
         r = w.QueueSubmit(q, 1, &si, s->fence);
@@ -1898,6 +2042,7 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
                     }
                     wsi_dump_ppm(s, idx);
                 }
+#ifndef _WIN32
             } else if (s->surf->kind == WSI_WAYLAND) {
                 wsi_wl_present(s, idx);
             } else if (s->zc) {
@@ -1912,9 +2057,21 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
                 }
                 wsi_put(s, s->map[idx]);
             }
+#else
+            } else if (s->surf->kind == WSI_WIN32) {
+                if (!s->coherent) {
+                    VkMappedMemoryRange mr = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                        .memory = s->bmem[idx], .offset = 0, .size = VK_WHOLE_SIZE };
+                    w.InvalidateMappedMemoryRanges(s->dev, 1, &mr);
+                }
+                wsi_win32_present(s, idx);
+            }
+#endif
         }
+#ifndef _WIN32
         if (r && s->surf->kind == WSI_WAYLAND)
             __atomic_store_n(&s->wl_state[idx], 0, __ATOMIC_RELEASE);
+#endif
         wsi_signal_present_fence(q, pf);
         if (pi->pResults) pi->pResults[i] = r;
         if (r && (!worst || (r < 0 && worst > 0))) worst = r;
@@ -1922,7 +2079,6 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
     return worst;
 }
 
-/* Extensions and entry points */
 static int wsi_load(mali_ctx* c);
 
 #ifdef WSI_XLIB
@@ -2085,7 +2241,11 @@ static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_EXT_surface_maintenance1", 1 },
     { "VK_KHR_surface", 25 }, { "VK_KHR_xcb_surface", 6 },
     { "VK_KHR_wayland_surface", 6 },
+    { "VK_KHR_android_surface", 6 },
     { "VK_EXT_headless_surface", 1 },
+#ifdef _WIN32
+    { "VK_KHR_win32_surface", 6 },
+#endif
     { "VK_KHR_get_surface_capabilities2", 1 },
     { "VK_EXT_debug_report", 10 }, { "VK_EXT_debug_utils", 2 },
     { "VK_EXT_tooling_info", 1 },
@@ -2246,6 +2406,7 @@ static VkResult VKAPI_CALL wsi_CreateInstance(const VkInstanceCreateInfo* ci,
         return g_real_gdpa ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
     }
 
+#ifndef _WIN32
     VkLayerInstanceLink lk[WSI_MAX_LY];
     for (int i = 0; i < g_nly; i++) {
         lk[i].pfnNextGetInstanceProcAddr = (i + 1 < g_nly) ? g_ly[i + 1].gipa : wsi_real_driver_gipa;
@@ -2275,6 +2436,9 @@ static VkResult VKAPI_CALL wsi_CreateInstance(const VkInstanceCreateInfo* ci,
         g_real_gdpa = wsi_real_gdpa_get();
     }
     return r;
+#else
+    return VK_ERROR_INITIALIZATION_FAILED;
+#endif
 }
 
 static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, VkDevice dev) {
@@ -2344,6 +2508,7 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         return wsi_device_created(pd, ci, *out);
     }
 
+#ifndef _WIN32
     for (int i = 0; i < g_nly; i++) {
         PFN_vkGetDeviceProcAddr g = (PFN_vkGetDeviceProcAddr)g_ly[i].gipa(g_ly_inst, "vkGetDeviceProcAddr");
         if (g) g_ly[i].gdpa = g;
@@ -2377,6 +2542,9 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         return r;
     }
     return wsi_device_created(pd, ci, *out);
+#else
+    return VK_ERROR_INITIALIZATION_FAILED;
+#endif
 }
 
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceToolPropertiesEXT(
@@ -2386,7 +2554,6 @@ static VkResult VKAPI_CALL wsi_GetPhysicalDeviceToolPropertiesEXT(
     return VK_SUCCESS;
 }
 
-/* Vulkan 1.2 timeline semaphore entry point aliases */
 typedef VkResult (VKAPI_PTR *PFN_vkWaitSemaphoresKHR)(VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout);
 typedef VkResult (VKAPI_PTR *PFN_vkSignalSemaphoreKHR)(VkDevice device, const VkSemaphoreSignalInfo* pSignalInfo);
 typedef VkResult (VKAPI_PTR *PFN_vkGetSemaphoreCounterValueKHR)(VkDevice device, VkSemaphore semaphore, uint64_t* pValue);
@@ -2434,6 +2601,7 @@ static VkResult VKAPI_CALL wsi_ReleaseSwapchainImagesKHR(VkDevice d,
     (void)d;
     wsi_swapchain* s = (wsi_swapchain*)WSI_H2P(ri->swapchain);
     if (!s) return VK_SUCCESS;
+#ifndef _WIN32
     if (s->surf && s->surf->kind == WSI_WAYLAND) {
         for (uint32_t i = 0; i < ri->imageIndexCount; i++) {
             uint32_t idx = ri->pImageIndices[i];
@@ -2452,10 +2620,12 @@ static VkResult VKAPI_CALL wsi_ReleaseSwapchainImagesKHR(VkDevice d,
     }
     pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
+#else
+    (void)ri;
+#endif
     return VK_SUCCESS;
 }
 
-/* Dispatch tables */
 typedef struct { const char* n; PFN_vkVoidFunction f; } wsi_ov;
 
 #define OV(name, fn) { name, (PFN_vkVoidFunction)(fn) }
@@ -2463,10 +2633,16 @@ typedef struct { const char* n; PFN_vkVoidFunction f; } wsi_ov;
 static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetInstanceProcAddr",                      wsi_core_gipa),
     OV("vkGetDeviceProcAddr",                        wsi_core_gdpa),
+#ifndef _WIN32
     OV("vkCreateXcbSurfaceKHR",                      wsi_CreateXcbSurfaceKHR),
     OV("vkCreateWaylandSurfaceKHR",                       wsi_CreateWaylandSurfaceKHR),
     OV("vkGetPhysicalDeviceWaylandPresentationSupportKHR", wsi_GetWaylandPresentationSupportKHR),
+#endif
     OV("vkCreateHeadlessSurfaceEXT",                 wsi_CreateHeadlessSurfaceEXT),
+#ifdef _WIN32
+    OV("vkCreateWin32SurfaceKHR",                    wsi_CreateWin32SurfaceKHR),
+    OV("vkGetPhysicalDeviceWin32PresentationSupportKHR", wsi_GetWin32PresentationSupportKHR),
+#endif
     OV("vkCreateInstance",                           wsi_CreateInstance),
     OV("vkGetPhysicalDeviceToolPropertiesEXT",       wsi_GetPhysicalDeviceToolPropertiesEXT),
     OV("vkGetPhysicalDeviceToolProperties",          wsi_GetPhysicalDeviceToolPropertiesEXT),
@@ -2490,7 +2666,9 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceXlibPresentationSupportKHR", wsi_GetXlibPresentationSupportKHR),
 #endif
     OV("vkDestroySurfaceKHR",                        wsi_DestroySurfaceKHR),
+#ifndef _WIN32
     OV("vkGetPhysicalDeviceXcbPresentationSupportKHR", wsi_GetXcbPresentationSupportKHR),
+#endif
     OV("vkGetPhysicalDeviceSurfaceSupportKHR",       wsi_GetPDSurfaceSupportKHR),
     OV("vkGetPhysicalDeviceSurfaceCapabilitiesKHR",  wsi_GetPDSurfaceCapabilitiesKHR),
     OV("vkGetPhysicalDeviceSurfaceFormatsKHR",       wsi_GetPDSurfaceFormatsKHR),
@@ -2499,6 +2677,7 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceSurfaceFormats2KHR",      wsi_GetPDSurfaceFormats2KHR),
     OV("vkGetPhysicalDeviceFeatures2",    wsi_GetPhysicalDeviceFeatures2),
     OV("vkGetPhysicalDeviceFeatures2KHR", wsi_GetPhysicalDeviceFeatures2),
+  OV("vkCreateAndroidSurfaceKHR", wsi_CreateAndroidSurfaceKHR),
     { NULL, NULL }
 };
 
@@ -2627,6 +2806,7 @@ static int wsi_load(mali_ctx* c) {
         fprintf(stderr, "vulkan_debug: semaphore fd export = %d\n", w.GetSemaphoreFdKHR != NULL);
     }
 
+#ifndef _WIN32
     const char* ahb_lib = getenv("HYBRIS_AHB_LIBRARY");
     void* l = shim_dlopen(ahb_lib && *ahb_lib ? ahb_lib : "libnativewindow.so", RTLD_NOW);
     if (l) {
@@ -2643,6 +2823,9 @@ static int wsi_load(mali_ctx* c) {
 
     wsi_dh_init();
     if (g_dh.on) g_zc_ok = 1;
+#else
+    g_zc_ok = 0;
+#endif
     if (wsi_dbg_enabled()) {
         fprintf(stderr, "vulkan_debug: zero-copy available = %d\n", g_zc_ok);
     }

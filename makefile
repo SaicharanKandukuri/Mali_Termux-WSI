@@ -24,7 +24,7 @@ VK_OUT  := $(BUILD)/libvulkan.so.1
 VK_WL_SRC := $(BUILD)/wayland/linux-dmabuf-protocol.c
 VK_WL_HDR := $(BUILD)/wayland/linux-dmabuf-client.h
 VK_CFLAGS := -I$(BUILD)/wayland
-VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-client
+VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-client 
 
 # make XLIB=1  -> Xlib support
 ifeq ($(XLIB),1)

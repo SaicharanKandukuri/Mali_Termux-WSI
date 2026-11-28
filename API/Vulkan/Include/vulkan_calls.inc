@@ -777,3 +777,7 @@ F(vkWriteResourceDescriptorsEXT, 775)
 F(vkWriteSamplerDescriptorsEXT, 776)
 F(vkCreateWaylandSurfaceKHR, 777)
 F(vkGetPhysicalDeviceWaylandPresentationSupportKHR, 778)
+#ifdef _WIN32
+F(vkCreateWin32SurfaceKHR, 779)
+F(vkGetPhysicalDeviceWin32PresentationSupportKHR, 780)
+#endif

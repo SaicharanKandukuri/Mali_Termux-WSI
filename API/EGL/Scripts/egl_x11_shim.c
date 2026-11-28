@@ -80,6 +80,10 @@
 #define EGL_SWAP_TEARING_HINT_ASYNC_EXT    0x35A2
 #define EGL_SWAP_TEARING_HINT_DEFAULT_EXT  0x35A3
 
+#ifndef EGL_DEFAULT_DISPLAY
+#define EGL_DEFAULT_DISPLAY ((void*)0)
+#endif
+
 #define MAX_BUFFERS 8
 #define GBM_MAX_SLOTS 6
 #define KIND_X11 0
@@ -1836,13 +1840,6 @@ static int api_mode(void) {
     return api_mode_env();
 }
 
-EXPORT void* eglGetDisplay(void* native) {
-    T_gles_only = 0;
-            if (getenv("SHIM_WAYLAND") || wl_wsi_is_wl_display(native)) return shim_wl_display(native);
-    if (getenv("SHIM_GBM")) return gbm_display(native);
-    return shim_display(native, -1, 0);
-}
-
 static void* surfaceless_display(void* native) {
     if (native) { SET_ERR(E_BAD_PARAMETER); return NULL; }
     if (shim_init()) { SET_ERR(E_BAD_DISPLAY); return NULL; }
@@ -1851,6 +1848,22 @@ static void* surfaceless_display(void* native) {
     if (!d) SET_ERR(E_BAD_DISPLAY);
     DBG("[shim] surfaceless platform display %p\n", d);
     return d;
+}
+
+EXPORT void* eglGetDisplay(void* native) {
+    T_gles_only = 0;
+    if (getenv("SHIM_WAYLAND") || wl_wsi_is_wl_display(native)) return shim_wl_display(native);
+    if (getenv("SHIM_GBM")) return gbm_display(native);
+
+    if (!native) {
+        const char* p = getenv("EGL_PLATFORM");
+        if (p) {
+            if (!strcmp(p, "wayland")) return shim_wl_display(NULL);
+            if (!strcmp(p, "gbm"))     return gbm_display(NULL);
+            if (!strcmp(p, "surfaceless")) return surfaceless_display(NULL);
+        }
+    }
+    return shim_display(native, -1, 0);
 }
 
 static void* android_display(void* native) {
@@ -3129,6 +3142,7 @@ EXPORT unsigned eglQueryDisplayAttribKHR(void* d, int attr, intptr_t* value) {
 }
 
 EXPORT unsigned eglQueryDeviceAttribEXT(void* dev, int attr, intptr_t* value) {
+  DBG("[shim] eglQueryDeviceAttribEXT attr=0x%x\n", attr);
     (void)attr; (void)value;
     if (!is_valid_device(dev)) { SET_ERR(E_BAD_DEVICE_EXT); return 0; }
     SET_ERR(E_BAD_ATTRIBUTE);
@@ -3397,12 +3411,13 @@ static void drm_probe(void) {
 }
 
 EXPORT const char* eglQueryDeviceStringEXT(void* dev, int name) {
+  DBG("[shim] eglQueryDeviceStringEXT dev=%p name=0x%x\n", dev, name);
     if (!is_valid_device(dev)) { SET_ERR(E_BAD_DEVICE_EXT); return NULL; }
     if (shim_init()) { SET_ERR(E_BAD_DEVICE_EXT); return NULL; }
     switch (name) {
     case 0x3055:
-        return "EGL_EXT_device_query_name EGL_EXT_device_persistent_id "
-               "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+    return "EGL_EXT_device_query_name EGL_EXT_device_persistent_id "
+           "EGL_EXT_device_drm EGL_EXT_device_drm_render_node ";
     case 0x3053: {
         const char* v = drv_vendor();
         return v[0] ? v : "ARM";

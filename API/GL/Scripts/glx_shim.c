@@ -16,9 +16,15 @@
  */
 #include <pthread.h>
 #include <xcb/xcb.h>
+#include <xcb/dri3.h>
+#include <xcb/xcbext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 /* Functions overridden by gl_compat.c / gl_es_emul.c / gl_desktop_ext.c (wrapper with display list recording / GL_FRONT_AND_BACK)
    that Mali already exports: their trampolines get an alternative name, pointer p_<name> remains. */
@@ -203,6 +209,8 @@ extern unsigned eglQuerySurface(void*, void*, int, int*);
 extern unsigned eglWaitClient(void);
 extern void*    eglGetProcAddress(const char*);
 extern int      eglGetError(void);
+extern void*    eglCreateImageKHR(void*, void*, unsigned, void*, const int*);
+extern unsigned eglDestroyImageKHR(void*, void*);
 
 typedef unsigned long glx_xid;
 typedef struct { void* ectx; void* cfg; int ver; int want4; int want_ver; int es_native;
@@ -247,17 +255,84 @@ static struct { glx_xid id; void* surf; int is_pix, w, h; unsigned gc; int depth
 static glx_xid glx_next_pb = 0x7e000000UL;
 static __thread struct { glx_ctx* ctx; glx_xid draw, read; void* dpy; int is_pix; } T_glx;
 static int glx_fbattr(void* ed, void* cfg, int attr, int* v);
+static int glx_tfp_enabled(void);
 
 #include "../Include/glx_autoes.h"  
 #include "gl_compat.c"      
+#define glNamedRenderbufferStorage glx_ovr_glNamedRenderbufferStorage
+#define glNamedRenderbufferStorageMultisample glx_ovr_glNamedRenderbufferStorageMultisample
 #include "gl_es_emul.c"     
+#undef glNamedRenderbufferStorage
+#undef glNamedRenderbufferStorageMultisample
 #include "gl_drawlog.c"
 #include "gl_atlasdump.c"
 #include "gl_desktop_ext.c" 
 #include "gl_clipdist.c"
 #define GL_ALIAS_IMPL
 #define g_mali_handle G_mali
+#define glRenderbufferStorageEXT glx_ovr_glRenderbufferStorageEXT
 #include "../Include/gl_alias.h"       /* core->OES->EXT->KHR, glMapBuffer, glDrawBuffer, TexGen */
+#undef glRenderbufferStorageEXT
+
+static void (*glx_real_renderbuffer_storage)(unsigned, unsigned, int, int);
+static void (*glx_real_renderbuffer_storage_oes)(unsigned, unsigned, int, int);
+static void (*glx_real_renderbuffer_storage_ms)(unsigned, int, unsigned, int, int);
+static void (*glx_real_renderbuffer_storage_ms_ext)(unsigned, int, unsigned, int, int);
+static pthread_once_t glx_renderbuffer_once = PTHREAD_ONCE_INIT;
+
+static unsigned glx_renderbuffer_format(unsigned format) {
+    /* Desktop GL accepts these base formats; GLES requires sized renderbuffer formats. */
+    if (format == 0x1902) return 0x81A5; /* DEPTH_COMPONENT -> DEPTH_COMPONENT16 */
+    if (format == 0x1901) return 0x8D48; /* STENCIL_INDEX -> STENCIL_INDEX8 */
+    return format;
+}
+
+GLC void glNamedRenderbufferStorage(unsigned rb, unsigned format, int width, int height) {
+    glx_ovr_glNamedRenderbufferStorage(rb, glx_renderbuffer_format(format), width, height);
+}
+
+GLC void glNamedRenderbufferStorageMultisample(unsigned rb, int samples, unsigned format, int width, int height) {
+    glx_ovr_glNamedRenderbufferStorageMultisample(rb, samples, glx_renderbuffer_format(format), width, height);
+}
+
+static void glx_renderbuffer_storage(unsigned target, unsigned format, int width, int height) {
+    glx_real_renderbuffer_storage(target, glx_renderbuffer_format(format), width, height);
+}
+
+GLC void glRenderbufferStorageEXT(unsigned target, unsigned format, int width, int height) {
+    glx_ovr_glRenderbufferStorageEXT(target, glx_renderbuffer_format(format), width, height);
+}
+
+static void glx_renderbuffer_storage_oes(unsigned target, unsigned format, int width, int height) {
+    glx_real_renderbuffer_storage_oes(target, glx_renderbuffer_format(format), width, height);
+}
+
+static void glx_renderbuffer_storage_ms(unsigned target, int samples, unsigned format, int width, int height) {
+    glx_real_renderbuffer_storage_ms(target, samples, glx_renderbuffer_format(format), width, height);
+}
+
+static void glx_renderbuffer_storage_ms_ext(unsigned target, int samples, unsigned format, int width, int height) {
+    glx_real_renderbuffer_storage_ms_ext(target, samples, glx_renderbuffer_format(format), width, height);
+}
+
+static void glx_install_renderbuffer_formats(void) {
+    if (p_glRenderbufferStorage && !glx_real_renderbuffer_storage) {
+        *(void**)&glx_real_renderbuffer_storage = p_glRenderbufferStorage;
+        p_glRenderbufferStorage = (void*)glx_renderbuffer_storage;
+    }
+    if (p_glRenderbufferStorageOES && !glx_real_renderbuffer_storage_oes) {
+        *(void**)&glx_real_renderbuffer_storage_oes = p_glRenderbufferStorageOES;
+        p_glRenderbufferStorageOES = (void*)glx_renderbuffer_storage_oes;
+    }
+    if (p_glRenderbufferStorageMultisample && !glx_real_renderbuffer_storage_ms) {
+        *(void**)&glx_real_renderbuffer_storage_ms = p_glRenderbufferStorageMultisample;
+        p_glRenderbufferStorageMultisample = (void*)glx_renderbuffer_storage_ms;
+    }
+    if (p_glRenderbufferStorageMultisampleEXT && !glx_real_renderbuffer_storage_ms_ext) {
+        *(void**)&glx_real_renderbuffer_storage_ms_ext = p_glRenderbufferStorageMultisampleEXT;
+        p_glRenderbufferStorageMultisampleEXT = (void*)glx_renderbuffer_storage_ms_ext;
+    }
+}
 
 /* ---------- Xlib via dlsym (no direct libX11 linking) ---------- */
 static struct {
@@ -417,6 +492,11 @@ case 0x800B: {
     case 0x8016: case 0x8017: *v = 4096; return 0;       /* MAX_PBUFFER_WIDTH/HEIGHT */
     case 0x8018: *v = 4096 * 4096; return 0;             /* MAX_PBUFFER_PIXELS */
     case 0x20B2: *v = 0; return 0;                       /* FRAMEBUFFER_SRGB_CAPABLE */
+    case 0x20D0: *v = glx_tfp_enabled() && glx_cfg_depth(ed, cfg) == 24; return 0; /* BIND_TO_TEXTURE_RGB */
+    case 0x20D1: *v = glx_tfp_enabled() && glx_cfg_depth(ed, cfg) == 32; return 0; /* BIND_TO_TEXTURE_RGBA */
+    case 0x20D2: *v = 0; return 0;                       /* BIND_TO_MIPMAP_TEXTURE */
+    case 0x20D3: *v = glx_tfp_enabled() ? 2 : 0; return 0; /* TEXTURE_2D_BIT */
+    case 0x20D4: *v = glx_tfp_enabled() ? 1 : 0; return 0; /* Y_INVERTED for AHB-backed pixmaps */
     case 100000: return EGLA(0x3032);                    /* SAMPLE_BUFFERS */
     case 100001: return EGLA(0x3031);                    /* SAMPLES */
     default: if (glx_debug_enabled()) fprintf(stderr,"[glx] FBattr 0x%x unsupported\n",attr); return 2;
@@ -474,6 +554,117 @@ static xcb_connection_t* glx_xcb(void* xdpy) {
         if (h) *(void**)&f = dlsym(h, "XGetXCBConnection");
     }
     return f ? f(xdpy) : NULL;
+}
+
+/* Lorie's private DRI3 request exports the backing AHardwareBuffer to a socket FD. */
+typedef struct { unsigned char major, minor; unsigned short length; unsigned pixmap; } glx_ahb_request;
+typedef struct {
+    glx_xid id, pixmap;
+    void* ahb;
+    void* image;
+    glx_ctx* bound_ctx;
+    unsigned bound_texture, bound_unit;
+    int width, height, depth, format;
+    int bound;
+} glx_texpix;
+static glx_texpix glx_texpixmaps[64];
+static int (*glx_ahb_recv)(int, void**);
+static void* (*glx_native_client_buffer)(const void*);
+static void (*glx_image_target)(unsigned, void*);
+
+static int glx_tfp_enabled(void) {
+    const char* enabled = getenv("GLX_LORIE_AHB");
+    return enabled && enabled[0] && enabled[0] != '0';
+}
+
+static int glx_tfp_ready(void) {
+    static void* android_egl;
+    if (!glx_tfp_enabled() || ahb_init()) return 0;
+    if (!glx_ahb_recv)
+        *(void**)&glx_ahb_recv = shim_dlsym(ahb_lib, "AHardwareBuffer_recvHandleFromUnixSocket");
+    if (!android_egl) android_egl = shim_dlopen("/system/lib64/libEGL.so", RTLD_NOW | RTLD_LOCAL);
+    if (android_egl && !glx_native_client_buffer)
+        *(void**)&glx_native_client_buffer = shim_dlsym(android_egl, "eglGetNativeClientBufferANDROID");
+    if (!glx_image_target)
+        *(void**)&glx_image_target = eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    return glx_ahb_recv && ahb_desc && ahb_release && glx_native_client_buffer && glx_image_target;
+}
+
+static void* glx_tfp_export(void* dpy, glx_xid pixmap) {
+    xcb_connection_t* conn = glx_xcb(dpy);
+    int sockets[2] = {-1, -1};
+    void* buffer = NULL;
+    if (!conn || socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return NULL;
+    struct timeval timeout = {.tv_sec = 2};
+    setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    int transfer = dup(sockets[0]);
+    if (transfer >= 0) {
+        glx_ahb_request request = {.pixmap = (unsigned)pixmap};
+        struct iovec parts[4] = {{0}, {0}, {&request, sizeof(request)}, {NULL, 0}};
+        static const xcb_protocol_request_t protocol = {
+            .count = 2, .ext = &xcb_dri3_id, .opcode = 200, .isvoid = 1
+        };
+        xcb_void_cookie_t cookie = {.sequence = xcb_send_request_with_fds(conn,
+            XCB_REQUEST_CHECKED, parts + 2, &protocol, 1, &transfer)};
+        xcb_flush(conn);
+        xcb_generic_error_t* error = xcb_request_check(conn, cookie);
+        if (!error) glx_ahb_recv(sockets[1], &buffer);
+        else if (glx_debug_enabled())
+            fprintf(stderr, "[glx] AHB export of pixmap 0x%lx failed: X error %u\n",
+                    (unsigned long)pixmap, error->error_code);
+        free(error);
+    }
+    close(sockets[0]);
+    close(sockets[1]);
+    return buffer;
+}
+
+static glx_texpix* glx_tfp_find(glx_xid id) {
+    for (int i = 0; i < 64; i++)
+        if (glx_texpixmaps[i].id == id) return &glx_texpixmaps[i];
+    return NULL;
+}
+
+static glx_xid glx_tfp_create(void* dpy, glx_xid pixmap, const int* attrs) {
+    void* ed = glx_display(dpy);
+    xcb_connection_t* conn = glx_xcb(dpy);
+    if (!ed || !conn || !glx_tfp_ready()) return 0;
+    int format = 0, target = 0, mipmap = 0;
+    for (const int* a = attrs; a && a[0]; a += 2) {
+        if (a[0] == 0x20D5) format = a[1];
+        else if (a[0] == 0x20D6) target = a[1];
+        else if (a[0] == 0x20D7) mipmap = a[1];
+        else return 0;
+    }
+    if ((format != 0x20D9 && format != 0x20DA) ||
+        (target && target != 0x20DC) || mipmap) return 0;
+    xcb_get_geometry_reply_t* geometry = xcb_get_geometry_reply(conn,
+        xcb_get_geometry(conn, (xcb_drawable_t)pixmap), NULL);
+    if (!geometry) return 0;
+    int width = geometry->width, height = geometry->height, depth = geometry->depth;
+    free(geometry);
+    if (!width || !height || (depth == 24 ? format != 0x20D9 :
+                             depth == 32 ? format != 0x20DA : 1)) return 0;
+    void* buffer = glx_tfp_export(dpy, pixmap);
+    if (!buffer) return 0;
+    AHBDesc desc = {0};
+    ahb_desc(buffer, &desc);
+    if (desc.width != (unsigned)width || desc.height != (unsigned)height ||
+        desc.layers != 1 || desc.format != (depth == 24 ? 2u : 5u)) {
+        ahb_release(buffer);
+        return 0;
+    }
+    glx_xid id = 0;
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < 64; i++) if (!glx_texpixmaps[i].id) {
+        id = glx_next_pb++;
+        glx_texpixmaps[i] = (glx_texpix){.id = id, .pixmap = pixmap, .ahb = buffer,
+            .width = width, .height = height, .depth = depth, .format = format};
+        break;
+    }
+    pthread_mutex_unlock(&glx_mu);
+    if (!id) ahb_release(buffer);
+    return id;
 }
 
 static int glx_is_pixmap(glx_xid id) {
@@ -737,6 +928,7 @@ GLX_EXPORT int glXMakeContextCurrent(void* dpy, glx_xid draw, glx_xid read, void
     if (!eglMakeCurrent(ed, s, s, c->ectx)) return 0;
     T_glx.ctx = c; T_glx.draw = draw; T_glx.read = read ? read : draw; T_glx.dpy = dpy;
     T_glx.is_pix = glx_is_pixmap(draw);
+    pthread_once(&glx_renderbuffer_once, glx_install_renderbuffer_formats);
       gl_crash_install();
     return 1;
 }
@@ -777,11 +969,15 @@ GLX_EXPORT int glXQueryVersion(void* dpy, int* maj, int* min) {
 }
 #define GLX_EXTS "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile " \
     "GLX_EXT_create_context_es_profile GLX_EXT_create_context_es2_profile GLX_EXT_swap_control " \
-    "GLX_SGI_swap_control GLX_MESA_swap_control GLX_EXT_visual_info GLX_ARB_multisample GLX_MESA_query_renderer"
-GLX_EXPORT const char* glXQueryExtensionsString(void* dpy, int screen) { (void)dpy; (void)screen; return GLX_EXTS; }
+    "GLX_SGI_swap_control GLX_MESA_swap_control GLX_EXT_visual_info GLX_ARB_multisample " \
+    "GLX_MESA_query_renderer GLX_EXT_buffer_age"
+static const char* glx_extensions(void) {
+    return glx_tfp_enabled() ? GLX_EXTS " GLX_EXT_texture_from_pixmap" : GLX_EXTS;
+}
+GLX_EXPORT const char* glXQueryExtensionsString(void* dpy, int screen) { (void)dpy; (void)screen; return glx_extensions(); }
 GLX_EXPORT const char* glXQueryServerString(void* dpy, int screen, int name) {
     (void)dpy; (void)screen;
-    return name == 1 ? "ARM" : (name == 2 ? "1.4" : GLX_EXTS);
+    return name == 1 ? "ARM" : (name == 2 ? "1.4" : glx_extensions());
 }
 GLX_EXPORT const char* glXGetClientString(void* dpy, int name) { return glXQueryServerString(dpy, 0, name); }
 
@@ -876,9 +1072,95 @@ GLX_EXPORT glx_xid glXCreatePbuffer(void* dpy, void* cfg, const int* at) {
 GLX_EXPORT void glXDestroyPbuffer(void* dpy, glx_xid pb) { glXDestroyWindow(dpy, pb); }
 
 GLX_EXPORT glx_xid glXCreateGLXPixmap(void* d, void* v, unsigned long p) { (void)v; return glx_pixmap_create(d, NULL, p); }
-GLX_EXPORT glx_xid glXCreatePixmap(void* d, void* c, unsigned long p, const int* a) { (void)a; return glx_pixmap_create(d, c, p); }
+GLX_EXPORT glx_xid glXCreatePixmap(void* d, void* c, unsigned long p, const int* a) {
+    for (const int* attr = a; attr && attr[0]; attr += 2)
+        if (attr[0] == 0x20D5 && attr[1] != 0x20D8) return glx_tfp_create(d, p, a);
+    return glx_pixmap_create(d, c, p);
+}
 GLX_EXPORT void glXDestroyGLXPixmap(void* d, glx_xid p) { glXDestroyWindow(d, p); }
-GLX_EXPORT void glXDestroyPixmap(void* d, glx_xid p) { glXDestroyWindow(d, p); }
+
+/* Release the GL texture's image, not just the EGLImage handle.  GLX TFP makes
+ * the texture image NULL at Release; eglDestroyImageKHR alone leaves it live. */
+static int glx_tfp_detach(glx_texpix* texture) {
+    if (!texture->bound) return 1;
+    if (!T_glx.ctx || T_glx.ctx != texture->bound_ctx) {
+        fprintf(stderr, "[glx] TFP release needs the context used at bind (pixmap 0x%lx)\n",
+                (unsigned long)texture->id);
+        return 0;
+    }
+    int old_unit = 0, old_texture = 0;
+    glGetIntegerv(0x84E0, &old_unit);       /* GL_ACTIVE_TEXTURE */
+    if (!p_glActiveTexture) {
+        fprintf(stderr, "[glx] TFP release cannot select the bound texture unit (pixmap 0x%lx)\n",
+                (unsigned long)texture->id);
+        return 0;
+    }
+    ((void (*)(unsigned))p_glActiveTexture)(texture->bound_unit);
+    glGetIntegerv(0x8069, &old_texture);    /* GL_TEXTURE_BINDING_2D */
+    if ((unsigned)old_texture != texture->bound_texture)
+        glBindTexture(0x0DE1, texture->bound_texture);
+    glTexImage2D(0x0DE1, 0, 0x1908, 0, 0, 0, 0x1908, 0x1401, NULL);
+    if ((unsigned)old_texture != texture->bound_texture)
+        glBindTexture(0x0DE1, (unsigned)old_texture);
+    ((void (*)(unsigned))p_glActiveTexture)((unsigned)old_unit);
+    texture->bound = 0;
+    return 1;
+}
+
+GLX_EXPORT void glXDestroyPixmap(void* d, glx_xid p) {
+    glx_texpix* texture = glx_tfp_find(p);
+    if (!texture) { glXDestroyWindow(d, p); return; }
+    /* Keep the backing AHB alive if the importing context cannot detach it.
+     * The caller can retry destruction with that context current. */
+    if (!glx_tfp_detach(texture)) return;
+    if (texture->image) eglDestroyImageKHR(glx_display(d), texture->image);
+    ahb_release(texture->ahb);
+    pthread_mutex_lock(&glx_mu);
+    memset(texture, 0, sizeof(*texture));
+    pthread_mutex_unlock(&glx_mu);
+}
+
+GLX_EXPORT void glXBindTexImageEXT(void* dpy, glx_xid drawable, int buffer, const int* attrs) {
+    glx_texpix* texture = glx_tfp_find(drawable);
+    if (!texture || !T_glx.ctx || buffer != 0x20DE || (attrs && attrs[0])) return;
+    if (texture->bound) {
+        /* shortcut: Multiple simultaneous TFP texture siblings need a registry. */
+        fprintf(stderr, "[glx] TFP bind without release is unsupported (pixmap 0x%lx)\n",
+                (unsigned long)drawable);
+        return;
+    }
+    int unit = 0, name = 0;
+    glGetIntegerv(0x84E0, &unit);       /* GL_ACTIVE_TEXTURE */
+    glGetIntegerv(0x8069, &name);       /* GL_TEXTURE_BINDING_2D */
+    void* ed = glx_display(dpy);
+    void* client = glx_native_client_buffer(texture->ahb);
+    static const int image_attrs[] = {0x3038};
+    void* image = client ? eglCreateImageKHR(ed, NULL, 0x3140, client, image_attrs) : NULL;
+    if (!image) {
+        if (glx_debug_enabled()) fprintf(stderr, "[glx] EGLImage import failed: 0x%x\n", eglGetError());
+        return;
+    }
+    glx_image_target(0x0DE1, image);
+    if (texture->depth == 24) {
+        glTexParameteri(0x0DE1, 0x8E42, 0x1905); /* swizzle R <- B */
+        glTexParameteri(0x0DE1, 0x8E44, 0x1903); /* swizzle B <- R */
+        glTexParameteri(0x0DE1, 0x8E45, 1);      /* XRGB alpha = 1 */
+    }
+    /* A pending GL error may predate this GLX call; it cannot diagnose the image bind. */
+    if (texture->image) eglDestroyImageKHR(ed, texture->image);
+    texture->image = image;
+    texture->bound_ctx = T_glx.ctx;
+    texture->bound_texture = (unsigned)name;
+    texture->bound_unit = (unsigned)unit;
+    texture->bound = 1;
+}
+
+GLX_EXPORT void glXReleaseTexImageEXT(void* dpy, glx_xid drawable, int buffer) {
+    glx_texpix* texture = glx_tfp_find(drawable);
+    if (!texture || buffer != 0x20DE || !texture->image || !glx_tfp_detach(texture)) return;
+    eglDestroyImageKHR(glx_display(dpy), texture->image);
+    texture->image = NULL;
+}
 
 /* glFlush/glFinish: if rendering into a GLX pixmap, synchronize it with the X pixmap */
 GLX_EXPORT void glFlush(void)  { ((F_v)p_glFlush)();  if (T_glx.is_pix) glx_pixmap_sync_current(); }
@@ -886,11 +1168,23 @@ GLX_EXPORT void glFinish(void) { ((F_v)p_glFinish)(); if (T_glx.is_pix) glx_pixm
 
 GLX_EXPORT void glXQueryDrawable(void* dpy, glx_xid d, int attr, unsigned* v) {
     (void)dpy;
+    glx_texpix* texture = glx_tfp_find(d);
+    if (texture) {
+        if (attr == 0x801D) *v = texture->width;
+        else if (attr == 0x801E) *v = texture->height;
+        else if (attr == 0x20D5) *v = texture->format;
+        else if (attr == 0x20D6) *v = 0x20DC;
+        else if (attr == 0x20D7) *v = 0;
+        else *v = 0;
+        return;
+    }
     void* ed = glx_edpy;
     void* s = glx_surface_find(d);
     int e = 0;
     *v = 0;
     if (!ed || !s) return;
+    /* shortcut: Force full redraw; validate preserved backbuffers before reporting age 1. */
+    if (attr == 0x20F4) return; /* GLX_BACK_BUFFER_AGE_EXT */
     if (attr == 0x801D && eglQuerySurface(ed, s, 0x3057, &e)) *v = (unsigned)e;      /* GLX_WIDTH */
     else if (attr == 0x801E && eglQuerySurface(ed, s, 0x3056, &e)) *v = (unsigned)e; /* GLX_HEIGHT */
 }
@@ -986,6 +1280,7 @@ static void* glx_gpa(const char* name) {
         GPA(glXGetVisualFromFBConfig), GPA(glXCreateWindow), GPA(glXDestroyWindow),
         GPA(glXCreatePbuffer), GPA(glXDestroyPbuffer), GPA(glXCreateGLXPixmap),
         GPA(glXCreatePixmap), GPA(glXDestroyGLXPixmap), GPA(glXDestroyPixmap),
+        GPA(glXBindTexImageEXT), GPA(glXReleaseTexImageEXT),
         GPA(glXQueryDrawable), GPA(glXQueryContext), GPA(glXSelectEvent), GPA(glXGetSelectedEvent),
         GPA(glXSwapIntervalEXT), GPA(glXSwapIntervalMESA), GPA(glXGetSwapIntervalMESA), GPA(glXSwapIntervalSGI), GPA(glXGetScreenDriver), GPA(glXGetDriverConfig),
         GPA(glXQueryRendererIntegerMESA), GPA(glXQueryCurrentRendererIntegerMESA),

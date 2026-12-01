@@ -47,6 +47,7 @@ typedef void (*D_vu2)(unsigned, unsigned);
 typedef void (*D_bbb)(unsigned, unsigned, unsigned);
 typedef void (*D_bbr)(unsigned, unsigned, unsigned, long, long);
 typedef void (*D_bsm)(unsigned, unsigned);
+GLC void glTexSubImage2D(unsigned, int, int, int, int, int, unsigned, unsigned, const void*);
 
 /* ---------- Textures: name -> target tables ---------- */
 #define DSA_MAXTEX 65536
@@ -127,19 +128,19 @@ GLC void glTextureStorage3DEXT(unsigned tex, unsigned tgt, int lv, unsigned f, i
 /* ---------- Textures: upload / copy / mipmap / parameters ---------- */
 GLC void glTextureSubImage1D(unsigned tex, int lv, int xo, int w, unsigned f, unsigned ty, const void* px) {
     dsa_b b = dsa_in(tex, 0x0DE1);
-    DP(glTexSubImage2D, F_teximg)(0x0DE1, lv, xo, 0, w, 1, f, ty, px);
+    glTexSubImage2D(0x0DE1, lv, xo, 0, w, 1, f, ty, px);
     dsa_out(b);
 }
 GLC void glTextureSubImage2D(unsigned tex, int lv, int xo, int yo, int w, int h, unsigned f, unsigned ty, const void* px) {
     dsa_b b = dsa_in(tex, 0x0DE1);
-    DP(glTexSubImage2D, F_teximg)(b.tgt, lv, xo, yo, w, h, f, ty, px);
+    glTexSubImage2D(b.tgt, lv, xo, yo, w, h, f, ty, px);
     dsa_out(b);
 }
 GLC void glTextureSubImage3D(unsigned tex, int lv, int xo, int yo, int zo, int w, int h, int d,
                              unsigned f, unsigned ty, const void* px) {
     dsa_b b = dsa_in(tex, 0x806F);
     if (b.tgt == 0x8513) {                                   /* cubemap: zo = face */
-        if (d == 1) DP(glTexSubImage2D, F_teximg)(0x8515 + (unsigned)zo, lv, xo, yo, w, h, f, ty, px);
+        if (d == 1) glTexSubImage2D(0x8515 + (unsigned)zo, lv, xo, yo, w, h, f, ty, px);
         else if (gl_emul_debug_enabled()) fprintf(stderr, "[dsa] glTextureSubImage3D cubemap with depth>1 unsupported\n");
     } else DP(glTexSubImage3D, F_tsi3)(b.tgt, lv, xo, yo, zo, w, h, d, f, ty, px);
     dsa_out(b);

@@ -506,10 +506,10 @@ the reported version up to GL 4.6.
 - GLX pixmaps are EGL pbuffers copied back to the X pixmap with `xcb_put_image`
   on `glFlush`/`glFinish`/`glXWaitGL`/`glXSwapBuffers`/context switch.
   This is slow for large pixmaps and not suited to per-frame use.
-- `GLX_EXT_buffer_age` is reported only on the dmabuf present path (age 1,
-  since the swap acts as a copy). The legacy WSI fallback, pixmaps and
-  pbuffers report 0, so applications redraw the whole frame. Querying a
-  drawable that is not current returns 0 instead of raising `GLXBadDrawable`.
+- `GLX_EXT_buffer_age` reports age 0 on every path, so applications redraw
+  the whole frame. Partial redraw with age 1 is pending backbuffer validation.
+  Querying a drawable that is not current returns 0 instead of raising
+  `GLXBadDrawable`.
 - `GLX_EXT_swap_control_tear` is advertised but adaptive vsync does not exist:
   a negative interval behaves as plain vsync. The swap interval applies to the
   current surface, not to the drawable passed to `glXSwapIntervalEXT`, so call

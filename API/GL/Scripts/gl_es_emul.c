@@ -91,8 +91,6 @@ static int gl_emu_profile(int g) {
 }
 
 static const char* gl_glsl_for(int g) {
-    if (ae_detect() == 1) return "";
-    
     switch (g) { 
         case 11:  return "";
         case 12:  return "";
@@ -121,6 +119,8 @@ static int gl43(void) { return gl_emu_ver() >= 43; }
 
 /* ===== B) ARB extensions genuinely covered by ES 3.2 ===== */
 static const char* const emu_arb3[] = {
+    "GL_ARB_shader_objects", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader",
+    "GL_ARB_shading_language_100",
     "GL_ARB_vertex_array_object", "GL_ARB_framebuffer_object", "GL_ARB_texture_storage",
     "GL_ARB_draw_elements_base_vertex", "GL_ARB_copy_image", "GL_ARB_buffer_storage", "GL_ARB_multi_bind",
     "GL_ARB_ES2_compatibility", "GL_ARB_ES3_compatibility", "GL_ARB_vertex_buffer_object",
@@ -703,8 +703,11 @@ GLC const unsigned char* glGetString(unsigned name) {
                 
                 if (ver == 1) 
                     snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb1);
-                else if (ver == 2) 
-                    snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb2);
+                else if (ver == 2) {
+                    n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb2);
+                    if (n < sizeof ext[ver] && strstr((const char*)r, "GL_OES_packed_depth_stencil"))
+                        snprintf(ext[ver] + n, sizeof ext[ver] - n, " GL_EXT_packed_depth_stencil");
+                }
                 else 
                     for (int i = 0; i < EMU_N3 && n < sizeof ext[ver] - 48; i++)
                         n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, " %s", emu_arb3[i]);
@@ -1092,8 +1095,6 @@ static char* xs_rewrite(const char* src);
 
 #include "gl_dsb.c"
 
-static __thread int gl_last_dsb;
-
 /* ===== E7) Fixed-function GLSL 1.10/1.20 built-ins -> xl_* ===== */
 static const char* const leg_nm[][3] = {
     { "gl_Vertex",                   "xl_Vertex",                   "attribute vec4 xl_Vertex;" },
@@ -1263,6 +1264,10 @@ char* r = xs_rewrite(body);
     }
 
     size_t on = (size_t)sprintf(out, legacy ? "#version 100\n" : "#version 320 es\n");
+    if (legacy && !gl_has(hdr, hn, "GL_OES_standard_derivatives") &&
+        (gl_word(body, bn, "dFdx") || gl_word(body, bn, "dFdy") || gl_word(body, bn, "fwidth"))) {
+        on += (size_t)sprintf(out + on, "#extension GL_OES_standard_derivatives : enable\n");
+    }
     if (dsb) {
         on += (size_t)sprintf(out + on, "#extension GL_ARM_shader_framebuffer_fetch : require\n");
     }
@@ -2146,7 +2151,7 @@ GLC void glDrawBuffers(int n, const unsigned* b) {
     if (n > 16) n = 16;
     for (int i = 0; i < n; i++) {
         unsigned m = b[i];
-        if (is_def && (m == 0x0405 || m == 0x0404 || m == 0x0400 || m == 0x0401))
+        if (is_def && m >= 0x0400 /*FRONT_LEFT*/ && m <= 0x0408 /*FRONT_AND_BACK*/)
             m = 0x8CE0;
         t[i] = m;
     }

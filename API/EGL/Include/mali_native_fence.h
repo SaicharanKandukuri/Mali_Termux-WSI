@@ -158,13 +158,13 @@ static inline int mali_fence_init(mali_fence_ctx_t* ctx, void* mali_dl_handle) {
     ctx->anwb_handle_offset = -1;
 
     PFN_eglGetProcAddress_t gpa =
-        (PFN_eglGetProcAddress_t)dlsym(mali_dl_handle, "eglGetProcAddress");
+        (PFN_eglGetProcAddress_t)shim_dlsym(mali_dl_handle, "eglGetProcAddress");
 
-    ctx->eglCreateSyncKHR  = (PFN_eglCreateSyncKHR_t)dlsym(mali_dl_handle, "eglCreateSyncKHR");
-    ctx->eglDestroySyncKHR = (PFN_eglDestroySyncKHR_t)dlsym(mali_dl_handle, "eglDestroySyncKHR");
+    ctx->eglCreateSyncKHR  = (PFN_eglCreateSyncKHR_t)shim_dlsym(mali_dl_handle, "eglCreateSyncKHR");
+    ctx->eglDestroySyncKHR = (PFN_eglDestroySyncKHR_t)shim_dlsym(mali_dl_handle, "eglDestroySyncKHR");
 
     /* glFlush is usually exported, but on some DDKs it only appears via gpa. */
-    ctx->glFlush = (PFN_glFlush_t)dlsym(mali_dl_handle, "glFlush");
+    ctx->glFlush = (PFN_glFlush_t)shim_dlsym(mali_dl_handle, "glFlush");
     if (!ctx->glFlush && gpa) ctx->glFlush = (PFN_glFlush_t)gpa("glFlush");
 
     /* Hidden symbol: MUST go through eglGetProcAddress (not in .dynsym). */
@@ -174,10 +174,10 @@ static inline int mali_fence_init(mali_fence_ctx_t* ctx, void* mali_dl_handle) {
     }
 
     /* C++ mangled symbol for AHB -> ANativeWindowBuffer. */
-    void* libnative = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
-    if (!libnative) libnative = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
+    void* libnative = shim_dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
+    if (!libnative) libnative = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
     if (libnative) {
-        ctx->to_anwb = (PFN_AHardwareBuffer_to_ANativeWindowBuffer_t)dlsym(
+        ctx->to_anwb = (PFN_AHardwareBuffer_to_ANativeWindowBuffer_t)shim_dlsym(
             libnative,
             "_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer");
     }

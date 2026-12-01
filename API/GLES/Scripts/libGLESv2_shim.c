@@ -126,14 +126,14 @@ static void* ahb_lib;
 
 static int ahb_init(void) {
     if (ahb_state) return ahb_state > 0 ? 0 : -1;
-    void* h = dlopen("libnativewindow.so", RTLD_NOW);
-    if (!h) h = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
+    void* h = shim_dlopen("libnativewindow.so", RTLD_NOW);
+    if (!h) h = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
     if (h) {
         ahb_lib = h;
-        *(void**)&ahb_alloc   = dlsym(h, "AHardwareBuffer_allocate");
-        *(void**)&ahb_desc    = dlsym(h, "AHardwareBuffer_describe");
-        *(void**)&ahb_handle  = dlsym(h, "AHardwareBuffer_getNativeHandle");
-        *(void**)&ahb_release = dlsym(h, "AHardwareBuffer_release");
+        *(void**)&ahb_alloc   = shim_dlsym(h, "AHardwareBuffer_allocate");
+        *(void**)&ahb_desc    = shim_dlsym(h, "AHardwareBuffer_describe");
+        *(void**)&ahb_handle  = shim_dlsym(h, "AHardwareBuffer_getNativeHandle");
+        *(void**)&ahb_release = shim_dlsym(h, "AHardwareBuffer_release");
     }
     ahb_state = (ahb_alloc && ahb_desc && ahb_handle && ahb_release) ? 1 : -1;
     if (ahb_state < 0 && gles_debug_enabled()) {
@@ -383,7 +383,7 @@ static gl_fns GL;
 static int gl_loaded;
 
 static void* glp(const char* n) {
-    void* p = G_mali ? dlsym(G_mali, n) : NULL;
+    void* p = G_mali ? shim_dlsym(G_mali, n) : NULL;
     if (!p && real_gpa) p = real_gpa(n);
     return p;
 }
@@ -483,8 +483,8 @@ static void present_slot(int slot) {
 
 static void* present_worker(void* arg) {
     (void)arg;
-    int (*wait_sync)(void*, void*, int, uint64_t) = (int (*)(void*, void*, int, uint64_t))dlsym(G_mali, "eglClientWaitSyncKHR");
-    unsigned (*destroy_sync)(void*, void*) = (unsigned (*)(void*, void*))dlsym(G_mali, "eglDestroySyncKHR");
+    int (*wait_sync)(void*, void*, int, uint64_t) = (int (*)(void*, void*, int, uint64_t))shim_dlsym(G_mali, "eglClientWaitSyncKHR");
+    unsigned (*destroy_sync)(void*, void*) = (unsigned (*)(void*, void*))shim_dlsym(G_mali, "eglDestroySyncKHR");
 
     pthread_mutex_lock(&g_mu);
     while (!g_stop) {
@@ -543,7 +543,7 @@ static void worker_stop(void) {
     pthread_cond_broadcast(&g_cv_free);
     pthread_mutex_unlock(&g_mu);
     pthread_join(g_th, NULL);
-    unsigned (*destroy_sync)(void*, void*) = (unsigned (*)(void*, void*))dlsym(G_mali, "eglDestroySyncKHR");
+    unsigned (*destroy_sync)(void*, void*) = (unsigned (*)(void*, void*))shim_dlsym(G_mali, "eglDestroySyncKHR");
     while (g_qcount > 0) {
         if (g_q[g_qhead].sync && destroy_sync) destroy_sync(g_dpy, g_q[g_qhead].sync);
         g_qhead = (g_qhead + 1) % NUM_BUF; g_qcount--;
@@ -764,15 +764,15 @@ static void wsi_teardown(int with_gl) {
 /* Try Android native buffer import variants first, then Linux dma-buf import */
 static void* make_egl_image(void* ab, void* (*get_cb)(void*), int fd, int w, int h,
                             uint32_t stride, int fmt, int verbose) {
-    int (*get_err)(void) = (int (*)(void))dlsym(G_mali, "eglGetError");
+    int (*get_err)(void) = (int (*)(void))shim_dlsym(G_mali, "eglGetError");
     if (verbose && gles_debug_enabled()) {
-        const char* (*qs)(void*, int) = (const char* (*)(void*, int))dlsym(G_mali, "eglQueryString");
+        const char* (*qs)(void*, int) = (const char* (*)(void*, int))shim_dlsym(G_mali, "eglQueryString");
         const char* ex = qs ? qs(g_dpy, 0x3055) : NULL;
         fprintf(stderr, "[gles-shim] EGL ext: native_buffer=%d dma_buf_import=%d\n",
                 ex && strstr(ex, "EGL_ANDROID_image_native_buffer") != NULL,
                 ex && strstr(ex, "EGL_EXT_image_dma_buf_import") != NULL);
     }
-    void* (*to_anwb)(void*) = ahb_lib ? (void* (*)(void*))dlsym(ahb_lib, "AHardwareBuffer_to_ANativeWindowBuffer") : NULL;
+    void* (*to_anwb)(void*) = ahb_lib ? (void* (*)(void*))shim_dlsym(ahb_lib, "AHardwareBuffer_to_ANativeWindowBuffer") : NULL;
     void* cbs[3]; const char* names[3]; int n = 0;
     if (get_cb)  { cbs[n] = get_cb(ab);  names[n++] = "eglGetNativeClientBufferANDROID"; }
     if (to_anwb) { cbs[n] = to_anwb(ab); names[n++] = "AHardwareBuffer_to_ANativeWindowBuffer"; }
@@ -978,8 +978,8 @@ static void wsi_swap(void) {
         const char* v = getenv("SHIM_SYNC");
         mode = (v && !strcmp(v, "finish")) ? 1 : (v && !strcmp(v, "flush")) ? 2 :
                (v && !strcmp(v, "implicit")) ? 3 : 0;
-        create_sync = (void* (*)(void*, unsigned, const int*))dlsym(G_mali, "eglCreateSyncKHR");
-        if ((mode == 0 || mode == 3) && (!create_sync || !dlsym(G_mali, "eglClientWaitSyncKHR"))) mode = 1;
+        create_sync = (void* (*)(void*, unsigned, const int*))shim_dlsym(G_mali, "eglCreateSyncKHR");
+        if ((mode == 0 || mode == 3) && (!create_sync || !shim_dlsym(G_mali, "eglClientWaitSyncKHR"))) mode = 1;
         if (gles_debug_enabled()) {
             fprintf(stderr, "[gles-shim] sync: %s, Present on worker thread\n",
                     mode == 0 ? "EGL fence (full)" : mode == 1 ? "glFinish" : mode == 2 ? "glFlush"
@@ -1026,7 +1026,7 @@ static void wsi_swap(void) {
     }
     pthread_mutex_unlock(&g_mu);
     if (dropped) {
-        unsigned (*ds)(void*, void*) = (unsigned (*)(void*, void*))dlsym(G_mali, "eglDestroySyncKHR");
+        unsigned (*ds)(void*, void*) = (unsigned (*)(void*, void*))shim_dlsym(G_mali, "eglDestroySyncKHR");
         if (sync && ds) ds(g_dpy, sync);
         return;
     }
@@ -1039,32 +1039,32 @@ static void gles_shim_init(void) {
     G_mali = mali_sphal_load(MALI_SPHAL_DEFAULT);
     if (!G_mali) return;
 
-#define X(n) p_##n = dlsym(G_mali, #n);
+#define X(n) p_##n = shim_dlsym(G_mali, #n);
 #include "../Include/gles_list.h"
 #undef X
     essl_install_hooks();
 
-    *(void**)&real_bind                  = dlsym(G_mali, "glBindFramebuffer");
-    *(void**)&real_bind_oes              = dlsym(G_mali, "glBindFramebufferOES");
-    *(void**)&real_swap_buffers          = dlsym(G_mali, "eglSwapBuffers");
-    *(void**)&real_gpa                   = dlsym(G_mali, "eglGetProcAddress");
-    *(void**)&m_eglGetCurrentContext     = dlsym(G_mali, "eglGetCurrentContext");
-    *(void**)&m_eglGetCurrentDisplay     = dlsym(G_mali, "eglGetCurrentDisplay");
-    *(void**)&m_eglCreateImageKHR        = dlsym(G_mali, "eglCreateImageKHR");
-    *(void**)&m_eglDestroyImageKHR       = dlsym(G_mali, "eglDestroyImageKHR");
-    *(void**)&real_glGetString           = dlsym(G_mali, "glGetString");
-    *(void**)&real_glGetStringi          = dlsym(G_mali, "glGetStringi");
-    *(void**)&real_glGetIntegerv         = dlsym(G_mali, "glGetIntegerv");
-    *(void**)&real_glGetError            = dlsym(G_mali, "glGetError");
-    *(void**)&real_glPixelStorei         = dlsym(G_mali, "glPixelStorei");
-    *(void**)&real_glTexImage2D          = dlsym(G_mali, "glTexImage2D");
-    *(void**)&real_glTexSubImage2D       = dlsym(G_mali, "glTexSubImage2D");
-    *(void**)&real_glTexImage3D          = dlsym(G_mali, "glTexImage3D");
-    *(void**)&real_glTexSubImage3D       = dlsym(G_mali, "glTexSubImage3D");
-    *(void**)&real_glTexStorage2D        = dlsym(G_mali, "glTexStorage2D");
-    *(void**)&real_glTexStorage3D        = dlsym(G_mali, "glTexStorage3D");
-    *(void**)&real_glRenderbufferStorage = dlsym(G_mali, "glRenderbufferStorage");
-    *(void**)&real_glReadPixels          = dlsym(G_mali, "glReadPixels");
+    *(void**)&real_bind                  = shim_dlsym(G_mali, "glBindFramebuffer");
+    *(void**)&real_bind_oes              = shim_dlsym(G_mali, "glBindFramebufferOES");
+    *(void**)&real_swap_buffers          = shim_dlsym(G_mali, "eglSwapBuffers");
+    *(void**)&real_gpa                   = shim_dlsym(G_mali, "eglGetProcAddress");
+    *(void**)&m_eglGetCurrentContext     = shim_dlsym(G_mali, "eglGetCurrentContext");
+    *(void**)&m_eglGetCurrentDisplay     = shim_dlsym(G_mali, "eglGetCurrentDisplay");
+    *(void**)&m_eglCreateImageKHR        = shim_dlsym(G_mali, "eglCreateImageKHR");
+    *(void**)&m_eglDestroyImageKHR       = shim_dlsym(G_mali, "eglDestroyImageKHR");
+    *(void**)&real_glGetString           = shim_dlsym(G_mali, "glGetString");
+    *(void**)&real_glGetStringi          = shim_dlsym(G_mali, "glGetStringi");
+    *(void**)&real_glGetIntegerv         = shim_dlsym(G_mali, "glGetIntegerv");
+    *(void**)&real_glGetError            = shim_dlsym(G_mali, "glGetError");
+    *(void**)&real_glPixelStorei         = shim_dlsym(G_mali, "glPixelStorei");
+    *(void**)&real_glTexImage2D          = shim_dlsym(G_mali, "glTexImage2D");
+    *(void**)&real_glTexSubImage2D       = shim_dlsym(G_mali, "glTexSubImage2D");
+    *(void**)&real_glTexImage3D          = shim_dlsym(G_mali, "glTexImage3D");
+    *(void**)&real_glTexSubImage3D       = shim_dlsym(G_mali, "glTexSubImage3D");
+    *(void**)&real_glTexStorage2D        = shim_dlsym(G_mali, "glTexStorage2D");
+    *(void**)&real_glTexStorage3D        = shim_dlsym(G_mali, "glTexStorage3D");
+    *(void**)&real_glRenderbufferStorage = shim_dlsym(G_mali, "glRenderbufferStorage");
+    *(void**)&real_glReadPixels          = shim_dlsym(G_mali, "glReadPixels");
     { const char* t = getenv("GLX_LASTFN"); gl_trace_flag = t && atoi(t); gl_crash_install(); }
 }
 

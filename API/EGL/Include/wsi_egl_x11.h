@@ -63,7 +63,7 @@ typedef struct wsi_x11 {
     xcb_window_t win;
     xcb_special_event_t* se;
     uint32_t eid, serial;
-    int w, h, nbuf, cur, flags, gles;
+    int w, h, nbuf, cur, flags, gles, depth;
     int blit, y_inverted, forced;
     int fps; int64_t next_ns;           /* Frame pacing: fps=0 => rely only on Present vsync */
     wsi_x11_buf buf[WSI_X11_MAX_BUF];
@@ -141,7 +141,7 @@ static inline int wsi_debug_enabled(void) {
 
 /* ---------- helpers ---------- */
 static inline void* wsi_x11__sym(wsi_x11* w, const char* n) {
-    void* p = dlsym(w->egl, n);
+    void* p = shim_dlsym(w->egl, n);
     return p ? p : (w->gpa ? w->gpa(n) : NULL);
 }
 
@@ -149,7 +149,7 @@ static inline void* wsi_x11__glsym(wsi_x11* w, const char* n) {
     if (w->gles == 1) {                        /* ES1: glGenFramebuffers -> glGenFramebuffersOES */
         char b[96];
         snprintf(b, sizeof b, "%sOES", n);
-        void* p = dlsym(w->egl, b);
+        void* p = shim_dlsym(w->egl, b);
         if (p) return p;
     }
     return wsi_x11__sym(w, n);
@@ -293,7 +293,7 @@ static inline int wsi_x11__buf_create(wsi_x11* w, wsi_x11_buf* b) {
     xcb_pixmap_t pix = xcb_generate_id(w->c);
     xcb_generic_error_t* err = xcb_request_check(w->c,
         xcb_dri3_pixmap_from_buffer_checked(w->c, pix, w->win, (uint32_t)b->size, w->w, w->h,
-                                            (uint16_t)b->stride, 24, 32, dfd));
+                                            (uint16_t)b->stride, (uint8_t)w->depth, 32, dfd));
     if (err) {
         if (wsi_debug_enabled()) fprintf(stderr, "[wsi] pixmap_from_buffer failed, err=%u\n", err->error_code);
         free(err);
@@ -523,34 +523,44 @@ static inline wsi_x11* wsi_x11_create_ex(xcb_connection_t* c, xcb_window_t win,
     w->c = c; w->win = win; w->w = width; w->h = height; w->flags = flags;
     w->nbuf = nbuf < 2 ? 2 : (nbuf > WSI_X11_MAX_BUF ? WSI_X11_MAX_BUF : nbuf);
 
-    void* nw = dlopen("libnativewindow.so", RTLD_NOW);
-    if (!nw) nw = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);     /* FIX G */
+    xcb_get_geometry_reply_t* geometry = xcb_get_geometry_reply(
+        c, xcb_get_geometry(c, win), NULL);
+    if (!geometry) goto fail;
+    w->depth = geometry->depth;
+    free(geometry);
+    if (w->depth != 24 && w->depth != 32) {
+        if (debug) fprintf(stderr, "[wsi] unsupported window depth %d\n", w->depth);
+        goto fail;
+    }
+
+    void* nw = shim_dlopen("libnativewindow.so", RTLD_NOW);
+    if (!nw) nw = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);     /* FIX G */
     if (!nw) {
         if (debug) fprintf(stderr, "[wsi] Failed to open libnativewindow.so\n");
         goto fail;
     }
-    *(void**)&w->ahb_alloc = dlsym(nw, "AHardwareBuffer_allocate");
-    *(void**)&w->ahb_desc  = dlsym(nw, "AHardwareBuffer_describe");
-    *(void**)&w->ahb_gnh   = dlsym(nw, "AHardwareBuffer_getNativeHandle");
-    *(void**)&w->ahb_rel   = dlsym(nw, "AHardwareBuffer_release");
+    *(void**)&w->ahb_alloc = shim_dlsym(nw, "AHardwareBuffer_allocate");
+    *(void**)&w->ahb_desc  = shim_dlsym(nw, "AHardwareBuffer_describe");
+    *(void**)&w->ahb_gnh   = shim_dlsym(nw, "AHardwareBuffer_getNativeHandle");
+    *(void**)&w->ahb_rel   = shim_dlsym(nw, "AHardwareBuffer_release");
     if (!w->ahb_alloc || !w->ahb_desc || !w->ahb_gnh || !w->ahb_rel) goto fail;
 
     if (egl_in) {
         w->egl = egl_in; w->dpy = dpy_in; w->gles = gles_in;
-        *(void**)&w->gpa = dlsym(w->egl, "eglGetProcAddress");
+        *(void**)&w->gpa = shim_dlsym(w->egl, "eglGetProcAddress");
         goto have_ctx;
     }
     w->egl = mali_sphal_load(MALI_SPHAL_DEFAULT);
     if (!w->egl) goto fail;
     if (debug) fprintf(stderr, "[wsi] Mali driver loaded via SPHAL\n");
 
-    void* (*gd)(void*)            = dlsym(w->egl, "eglGetDisplay");
-    unsigned (*ini)(void*, int*, int*) = dlsym(w->egl, "eglInitialize");
-    unsigned (*bapi)(unsigned)    = dlsym(w->egl, "eglBindAPI");
-    unsigned (*chs)(void*, const int*, void**, int, int*) = dlsym(w->egl, "eglChooseConfig");
-    void* (*mkc)(void*, void*, void*, const int*) = dlsym(w->egl, "eglCreateContext");
-    unsigned (*cur)(void*, void*, void*, void*)   = dlsym(w->egl, "eglMakeCurrent");
-    *(void**)&w->gpa = dlsym(w->egl, "eglGetProcAddress");
+    void* (*gd)(void*)            = shim_dlsym(w->egl, "eglGetDisplay");
+    unsigned (*ini)(void*, int*, int*) = shim_dlsym(w->egl, "eglInitialize");
+    unsigned (*bapi)(unsigned)    = shim_dlsym(w->egl, "eglBindAPI");
+    unsigned (*chs)(void*, const int*, void**, int, int*) = shim_dlsym(w->egl, "eglChooseConfig");
+    void* (*mkc)(void*, void*, void*, const int*) = shim_dlsym(w->egl, "eglCreateContext");
+    unsigned (*cur)(void*, void*, void*, void*)   = shim_dlsym(w->egl, "eglMakeCurrent");
+    *(void**)&w->gpa = shim_dlsym(w->egl, "eglGetProcAddress");
     if (!gd || !ini || !bapi || !chs || !mkc || !cur) goto fail;
 
     w->dpy = gd(NULL);
@@ -659,13 +669,17 @@ have_ctx:
         if (cp) {
             w->pcaps = cp->capabilities;
             if (debug) {
-                fprintf(stderr, "[wsi] Present capabilities 0x%x: async=%d fence=%d ust=%d may_tear=%d syncobj=%d\n",
+                fprintf(stderr, "[wsi] Present capabilities 0x%x: async=%d fence=%d ust=%d",
                         cp->capabilities,
                         !!(cp->capabilities & XCB_PRESENT_CAPABILITY_ASYNC),
                         !!(cp->capabilities & XCB_PRESENT_CAPABILITY_FENCE),
-                        !!(cp->capabilities & XCB_PRESENT_CAPABILITY_UST),
+                        !!(cp->capabilities & XCB_PRESENT_CAPABILITY_UST));
+#if XCB_PRESENT_MAJOR_VERSION > 1 || XCB_PRESENT_MINOR_VERSION >= 4
+                fprintf(stderr, " may_tear=%d syncobj=%d",
                         !!(cp->capabilities & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR),
                         !!(cp->capabilities & XCB_PRESENT_CAPABILITY_SYNCOBJ));
+#endif
+                fputc('\n', stderr);
             }
             free(cp);
         }

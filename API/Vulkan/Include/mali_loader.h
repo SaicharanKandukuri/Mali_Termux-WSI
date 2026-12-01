@@ -115,8 +115,6 @@ static hwvulkan_device_t* mali_hal_open(void* h) {
 }
 
 /* ---- 3. Pointer Verification (/proc/self/maps) ---- */
-static char g_mali_name[128] = "libGLES_mali";
-
 static int mali_find_map(const void* p, char* perms, char* path, size_t plen) {
     FILE* f = fopen("/proc/self/maps", "r");
     if (!f) return 0;
@@ -140,28 +138,31 @@ static int mali_find_map(const void* p, char* perms, char* path, size_t plen) {
     return found;
 }
 
+static int mali_ptr_in_vendor_text(const void* p, char* path, size_t plen) {
+    char pr[8];
+    if (!p || !mali_find_map(p, pr, path, plen) || pr[1] == 'w' || pr[2] != 'x')
+        return 0;
+    if (strstr(path, " (deleted)"))
+        return 0;
+    return !strncmp(path, "/vendor/", 8) || !strncmp(path, "/odm/", 5);
+}
+
 static int mali_ptr_in_text(const void* p) {
-    char pr[8], path[512];
-    return p && mali_find_map(p, pr, path, sizeof path)
-             && pr[2] == 'x' && strstr(path, g_mali_name);
+    char path[512];
+    return mali_ptr_in_vendor_text(p, path, sizeof path);
 }
 
 static PFN_vkGetInstanceProcAddr mali_resolve_gipa(hwvulkan_device_t* dev) {
-    uintptr_t* vt = (uintptr_t*)dev;
-    static const int idxs[] = { 17, 18, 19 };
-    for (size_t i = 0; i < sizeof idxs / sizeof idxs[0]; i++) {
-        void* p = (void*)vt[idxs[i]];
-        if (!mali_ptr_in_text(p)) continue;
-        PFN_vkGetInstanceProcAddr cand = (PFN_vkGetInstanceProcAddr)p;
-        void* f = (void*)cand(NULL, "vkCreateInstance");
-        if (f && mali_ptr_in_text(f)) {
-            if (mali_dbg_enabled()) {
-                fprintf(stderr, "GIPA found at slot %d\n", idxs[i]);
-            }
-            return cand;
-        }
-    }
-    return NULL;
+    PFN_vkGetInstanceProcAddr cand = dev->GetInstanceProcAddr;
+    char path[512], fpath[512];
+    if (!mali_ptr_in_vendor_text((void*)cand, path, sizeof path)) return NULL;
+
+    void* f = (void*)cand(NULL, "vkCreateInstance");
+    if (!mali_ptr_in_vendor_text(f, fpath, sizeof fpath) || strcmp(path, fpath)) return NULL;
+    if (cand(NULL, "vkZenFoxInvalidFunction")) return NULL;
+
+    if (mali_dbg_enabled()) fprintf(stderr, "GIPA found at standard HAL field (%s)\n", path);
+    return cand;
 }
 
 static const char* mali_classify(const void* p) {
@@ -182,10 +183,6 @@ static void mali_report(mali_ctx* c, const char* const* names, size_t n, int dev
    4 instance creation error, 5 no GPU found, 6 no graphics queue, 7 device creation error */
 static int mali_load(mali_ctx* c, const char* path) {
     memset(c, 0, sizeof *c);
-
-    const char* b = strrchr(path, '/');
-    b = b ? b + 1 : path;
-    snprintf(g_mali_name, sizeof g_mali_name, "%s", b);
 
     void* h = mali_sphal_load(path);
     if (!h) return 1;

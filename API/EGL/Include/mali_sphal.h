@@ -4,7 +4,10 @@
 #include <stdint.h>
 #include <dlfcn.h>
 #include <sys/types.h>
+#include "../../Vulkan/Include/shim_dl.h"
+#ifndef SHIM_GLIBC
 #include <android/dlext.h>
+#endif
 
 #define MALI_SPHAL_DEFAULT "/vendor/lib64/egl/libGLES_mali.so"
 
@@ -18,6 +21,9 @@ static inline int mali_debug_enabled(void) {
 }
 
 static inline void* mali_sphal_load(const char* path) {
+#ifdef SHIM_GLIBC
+    return shim_dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#else
     const int debug = mali_debug_enabled();
 
     
@@ -59,4 +65,5 @@ static inline void* mali_sphal_load(const char* path) {
 
     if (debug) fprintf(stderr, "[shim] SPHAL completely unavailable\n");
     return NULL;
+#endif
 }

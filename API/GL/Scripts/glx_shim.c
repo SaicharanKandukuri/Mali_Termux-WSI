@@ -9,8 +9,8 @@
  *
  * Context: Mali only has GLES. ES version is selected as follows:
  *   GLX_ES=1|2|3 (env)              -> forced
- *   glXCreateContextAttribsARB      -> ES profile (0x4): major 1/2/3; no profile: major>=3 => ES3
- *   glXCreateContext (legacy)       -> ES2 (upgraded to ES3 by EGL shim)
+ *   Explicit context version        -> ES1 for GL 1.x, ES2 for GL 2.x, ES3 for GL 3.x+
+ *   No explicit version             -> infer from imports; default to ES2 if inconclusive
  * Desktop GL 1.x (glBegin/glEnd, display lists, glFrustum...) is emulated over GLES 1.1 in gl_compat.c;
  * run fixed-function applications with GLX_ES=1.
  */
@@ -627,6 +627,8 @@ static int glx_es_version(int major, int profile, int have_attribs) {
         v = mj >= 3 ? 3 : (mj == 1 ? 1 : 2); why = "explicit ES profile requested";
     } else if (have_attribs && major == 1) {
         v = 1; why = "app requested GL 1.x";
+    } else if (have_attribs && major == 2) {
+        v = 2; why = "app requested GL 2.x";
     } else if (have_attribs && major >= 3) {
         v = 3; why = "app requested GL 3.x+";
     } else if ((a = ae_detect()) == 1) {

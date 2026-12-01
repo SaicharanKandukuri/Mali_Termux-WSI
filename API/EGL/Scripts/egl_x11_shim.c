@@ -169,22 +169,22 @@ static inline int shim_debug_enabled(void) {
 
 static int ahb_init(void) {
     if (ahb_state) return ahb_state > 0 ? 0 : -1;
-    void* h = dlopen("libnativewindow.so", RTLD_NOW);
-    if (!h) h = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
+    void* h = shim_dlopen("libnativewindow.so", RTLD_NOW);
+    if (!h) h = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
     if (h) {
         ahb_lib = h;
-        *(void**)&ahb_alloc   = dlsym(h, "AHardwareBuffer_allocate");
-        *(void**)&ahb_desc    = dlsym(h, "AHardwareBuffer_describe");
-        *(void**)&ahb_handle  = dlsym(h, "AHardwareBuffer_getNativeHandle");
-        *(void**)&ahb_release = dlsym(h, "AHardwareBuffer_release");
-        *(void**)&ahb_acquire = dlsym(h, "AHardwareBuffer_acquire");
+        *(void**)&ahb_alloc   = shim_dlsym(h, "AHardwareBuffer_allocate");
+        *(void**)&ahb_desc    = shim_dlsym(h, "AHardwareBuffer_describe");
+        *(void**)&ahb_handle  = shim_dlsym(h, "AHardwareBuffer_getNativeHandle");
+        *(void**)&ahb_release = shim_dlsym(h, "AHardwareBuffer_release");
+        *(void**)&ahb_acquire = shim_dlsym(h, "AHardwareBuffer_acquire");
         static const char* mangled =
             "_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer";
-        *(void**)&ahb_to_anwb = dlsym(h, mangled);
+        *(void**)&ahb_to_anwb = shim_dlsym(h, mangled);
         if (!ahb_to_anwb) *(void**)&ahb_to_anwb = dlsym(RTLD_DEFAULT, mangled);
         if (!ahb_to_anwb) {
-            void* h2 = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
-            if (h2) *(void**)&ahb_to_anwb = dlsym(h2, mangled);
+            void* h2 = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
+            if (h2) *(void**)&ahb_to_anwb = shim_dlsym(h2, mangled);
         }
         DBG("[shim] AHardwareBuffer_to_ANativeWindowBuffer: %s\n", ahb_to_anwb ? "found" : "NOT found");
     }
@@ -331,6 +331,11 @@ static struct {
     int fctx_ok;
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
+/* Serializes display acquisition, initialization, and terminal teardown.
+ * Lock order is L, then G.mu.  Never hold G.mu across worker joins, vendor
+ * calls, or native transport disconnects. */
+static pthread_mutex_t L = PTHREAD_MUTEX_INITIALIZER;
+
 static __thread int T_err;
 static __thread shim_surf* T_surf;
 static __thread int T_cur_gl;   /* API of the current context */
@@ -461,7 +466,7 @@ static int shim_init(void) {
     if (!G.ready) {
         G.mali = mali_sphal_load(MALI_SPHAL_DEFAULT);
         if (G.mali) {
-            *(void**)&G.gpa = dlsym(G.mali, "eglGetProcAddress");
+            *(void**)&G.gpa = shim_dlsym(G.mali, "eglGetProcAddress");
             G.ready = 1;
         } else {
             DBG("[shim] Failed to load Mali driver\n");
@@ -471,7 +476,7 @@ static int shim_init(void) {
     return G.ready ? 0 : -1;
 }
 
-static void* rsym(const char* n) { return dlsym(G.mali, n); }
+static void* rsym(const char* n) { return shim_dlsym(G.mali, n); }
 
 static __thread int T_ctx_e;
 
@@ -584,47 +589,63 @@ static int xlib_default_screen(void* xdpy) {
 
 static void* shim_display(void* native, int scr, int is_xcb) {
     if (shim_init()) return NULL;
+    pthread_mutex_lock(&L);
     pthread_mutex_lock(&G.mu);
-    if (!G.dpy) {
-        xcb_connection_t* xc = NULL;
-        int own = 0, dscr = 0;
-        if (native) {
-            if (is_xcb) {
-                xc = (xcb_connection_t*)native;
-                if (scr < 0) scr = 0;
-            } else {
-                xc = xlib_to_xcb(native);
-                if (scr < 0) scr = xlib_default_screen(native);
-            }
-        } else {
-            xc = xcb_connect(NULL, &dscr);
-            own = 1;
-            if (scr < 0) scr = dscr;
-        }
-        if (!xc || xcb_connection_has_error(xc)) {
-            DBG("[shim] No X11 connection (native=%p, xcb=%d)\n", native, is_xcb);
-            if (own && xc) xcb_disconnect(xc);
-            pthread_mutex_unlock(&G.mu);
-            SET_ERR(E_BAD_DISPLAY);
-            return NULL;
-        }
-        xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(xc));
-        for (int i = 0; i < scr && it.rem; i++) xcb_screen_next(&it);
-        if (scr < 0 || !it.rem) {
-            DBG("[shim] Invalid X11 screen %d\n", scr);
-            if (own) xcb_disconnect(xc);
-            pthread_mutex_unlock(&G.mu);
-            SET_ERR(E_BAD_ATTRIBUTE);
-            return NULL;
-        }
-        G.root_visual = it.data ? it.data->root_visual : 0;
-        G.xc = xc; G.own_xc = own; G.xcb = is_xcb;
-        G.dpy = ((void* (*)(void*))rsym("eglGetDisplay"))(NULL);
-        DBG("[shim] X11 %s (%s), screen %d, root visual 0x%x\n",
-            own ? "own connection" : "shared connection", is_xcb ? "xcb" : "Xlib", scr, G.root_visual);
-    }
     void* d = G.dpy;
     pthread_mutex_unlock(&G.mu);
+    if (d) {
+        pthread_mutex_unlock(&L);
+        return d;
+    }
+
+    xcb_connection_t* xc = NULL;
+    int own = 0, dscr = 0;
+    if (native) {
+        if (is_xcb) {
+            xc = (xcb_connection_t*)native;
+            if (scr < 0) scr = 0;
+        } else {
+            xc = xlib_to_xcb(native);
+            if (scr < 0) scr = xlib_default_screen(native);
+        }
+    } else {
+        xc = xcb_connect(NULL, &dscr);
+        own = 1;
+        if (scr < 0) scr = dscr;
+    }
+    if (!xc || xcb_connection_has_error(xc)) {
+        DBG("[shim] No X11 connection (native=%p, xcb=%d)\n", native, is_xcb);
+        if (own && xc) xcb_disconnect(xc);
+        pthread_mutex_unlock(&L);
+        SET_ERR(E_BAD_DISPLAY);
+        return NULL;
+    }
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(xc));
+    for (int i = 0; i < scr && it.rem; i++) xcb_screen_next(&it);
+    if (scr < 0 || !it.rem) {
+        DBG("[shim] Invalid X11 screen %d\n", scr);
+        if (own) xcb_disconnect(xc);
+        pthread_mutex_unlock(&L);
+        SET_ERR(E_BAD_ATTRIBUTE);
+        return NULL;
+    }
+    unsigned root_visual = it.data ? it.data->root_visual : 0;
+    void* (*gd)(void*) = (void* (*)(void*))rsym("eglGetDisplay");
+    d = gd ? gd(NULL) : NULL;
+    if (!d) {
+        if (own) xcb_disconnect(xc);
+        pthread_mutex_unlock(&L);
+        SET_ERR(E_BAD_DISPLAY);
+        return NULL;
+    }
+    pthread_mutex_lock(&G.mu);
+    G.root_visual = root_visual;
+    G.xc = xc; G.own_xc = own; G.xcb = is_xcb;
+    G.dpy = d;
+    pthread_mutex_unlock(&G.mu);
+    DBG("[shim] X11 %s (%s), screen %d, root visual 0x%x\n",
+        own ? "own connection" : "shared connection", is_xcb ? "xcb" : "Xlib", scr, root_visual);
+    pthread_mutex_unlock(&L);
     return d;
 }
 
@@ -1586,13 +1607,20 @@ static int gbm_load(void) {
 static void* gbm_display(void* native) {
     (void)native;
     if (shim_init()) { SET_ERR(E_BAD_DISPLAY); return NULL; }
+    pthread_mutex_lock(&L);
     pthread_mutex_lock(&G.mu);
-    if (!G.gdpy) {
-        void* (*gd)(void*) = (void* (*)(void*))rsym("eglGetDisplay");
-        G.gdpy = gd ? gd(NULL) : NULL;
-    }
     void* d = G.gdpy;
     pthread_mutex_unlock(&G.mu);
+    if (!d) {
+        void* (*gd)(void*) = (void* (*)(void*))rsym("eglGetDisplay");
+        d = gd ? gd(NULL) : NULL;
+        if (d) {
+            pthread_mutex_lock(&G.mu);
+            G.gdpy = d;
+            pthread_mutex_unlock(&G.mu);
+        }
+    }
+    pthread_mutex_unlock(&L);
     if (!d) SET_ERR(E_BAD_DISPLAY);
     DBG("[shim] GBM platform display %p\n", d);
     return d;
@@ -1843,8 +1871,10 @@ static int api_mode(void) {
 static void* surfaceless_display(void* native) {
     if (native) { SET_ERR(E_BAD_PARAMETER); return NULL; }
     if (shim_init()) { SET_ERR(E_BAD_DISPLAY); return NULL; }
+    pthread_mutex_lock(&L);
     void* (*gd)(void*) = (void* (*)(void*))rsym("eglGetDisplay");
     void* d = gd ? gd(NULL) : NULL;
+    pthread_mutex_unlock(&L);
     if (!d) SET_ERR(E_BAD_DISPLAY);
     DBG("[shim] surfaceless platform display %p\n", d);
     return d;
@@ -3170,6 +3200,8 @@ static pthread_once_t g_renderer_once = PTHREAD_ONCE_INIT;
 
 static void* renderer_probe(void* arg) {
     (void)arg;
+    if (shim_init()) return NULL;
+    pthread_mutex_lock(&L);
     void* (*gd)(void*)  = rsym("eglGetDisplay");
     unsigned (*init)(void*, int*, int*) = rsym("eglInitialize");
     unsigned (*choose)(void*, const int*, void**, int, int*) = rsym("eglChooseConfig");
@@ -3179,14 +3211,14 @@ static void* renderer_probe(void* arg) {
     unsigned (*dctx)(void*, void*) = rsym("eglDestroyContext");
     unsigned (*dsurf)(void*, void*) = rsym("eglDestroySurface");
     const unsigned char* (*gs)(unsigned) = glp("glGetString");
-    if (!gd || !init || !choose || !mkpb || !mkctx || !mc || !dctx || !dsurf || !gs) return NULL;
+    if (!gd || !init || !choose || !mkpb || !mkctx || !mc || !dctx || !dsurf || !gs) goto out;
 
     void* d = gd(NULL);
-    if (!d || !init(d, NULL, NULL)) return NULL;
+    if (!d || !init(d, NULL, NULL)) goto out;
 
     static const int cattr[] = { 0x3040, 0x4, 0x3033, 0x1, E_NONE };
     void* cfg = NULL; int n = 0;
-    if (!choose(d, cattr, &cfg, 1, &n) || n < 1) return NULL;
+    if (!choose(d, cattr, &cfg, 1, &n) || n < 1) goto out;
 
     static const int pattr[] = { 0x3057, 1, 0x3056, 1, E_NONE };
     static const int xattr[] = { 0x3098, 2, E_NONE };
@@ -3201,6 +3233,8 @@ static void* renderer_probe(void* arg) {
     }
     if (ctx) dctx(d, ctx);
     if (surf) dsurf(d, surf);
+out:
+    pthread_mutex_unlock(&L);
     return NULL;
 }
 
@@ -3219,11 +3253,14 @@ static const char* device_renderer(void) {
 static const char* drv_vendor(void) {
     static const char* v;
     if (!v) {
+        if (shim_init()) return "";
+        pthread_mutex_lock(&L);
         const char* (*qs)(void*, int) = rsym("eglQueryString");
         void* (*gd)(void*) = rsym("eglGetDisplay");
         unsigned (*init)(void*, int*, int*) = rsym("eglInitialize");
         void* d = gd ? gd(NULL) : NULL;
         if (d && init && qs && init(d, NULL, NULL)) v = qs(d, 0x3053);
+        pthread_mutex_unlock(&L);
     }
     return v ? v : "";
 }
@@ -3231,11 +3268,14 @@ static const char* drv_vendor(void) {
 static const char* drv_egl_version(void) {
     static const char* ver;
     if (!ver) {
+        if (shim_init()) return "";
+        pthread_mutex_lock(&L);
         void* (*gd)(void*) = rsym("eglGetDisplay");
         unsigned (*init)(void*, int*, int*) = rsym("eglInitialize");
         const char* (*qs)(void*, int) = rsym("eglQueryString");
         void* d = gd ? gd(NULL) : NULL;
         if (d && init && qs && init(d, NULL, NULL)) ver = qs(d, 0x3054);
+        pthread_mutex_unlock(&L);
     }
     return ver ? ver : "";
 }
@@ -3488,11 +3528,41 @@ static int dref_total(void) {          /* Called with G.mu held */
     return t;
 }
 
+typedef struct {
+    xcb_connection_t* xc;
+    void* wl;
+    int own_xc, own_wl;
+} native_cache;
+
+static native_cache detach_native_cache_locked(void* d) {
+    native_cache old = {0};
+    if (G.dpy == d) {
+        old.xc = G.xc;
+        old.own_xc = G.own_xc;
+        G.dpy = NULL;
+        G.xc = NULL;
+        G.own_xc = 0;
+        G.xcb = 0;
+        G.root_visual = 0;
+    }
+    if (G.gdpy == d) G.gdpy = NULL;
+    if (G.wdpy == d) {
+        old.wl = G.wl_native;
+        old.own_wl = G.own_wl;
+        G.wdpy = NULL;
+        G.wl_native = NULL;
+        G.own_wl = 0;
+        G.plat_wl = 0;
+    }
+    return old;
+}
+
 EXPORT unsigned eglInitialize(void* d, int* maj, int* min) {
     if (shim_init()) return 0;
     static unsigned (*f)(void*, int*, int*);
     if (!f) *(void**)&f = rsym("eglInitialize");
     if (!f) return 0;
+    pthread_mutex_lock(&L);
     unsigned r = f(d, maj, min);
     if (r) {
         pthread_mutex_lock(&G.mu);
@@ -3505,6 +3575,7 @@ EXPORT unsigned eglInitialize(void* d, int* maj, int* min) {
         else DBG("[shim] eglInitialize: MAX_DPY (%d) reached, display %p not tracked\n", MAX_DPY, d);
         pthread_mutex_unlock(&G.mu);
     }
+    pthread_mutex_unlock(&L);
     return r;
 }
 
@@ -3571,18 +3642,59 @@ EXPORT unsigned eglTerminate(void* d) {
     if (!f) *(void**)&f = rsym("eglTerminate");
     if (!f) return 0;
 
+    pthread_mutex_lock(&L);
     pthread_mutex_lock(&G.mu);
     int k = -1;
     for (int i = 0; i < MAX_DPY; i++)
         if (g_dref[i].d == d && g_dref[i].refs) { k = i; break; }
-    if (k < 0) { pthread_mutex_unlock(&G.mu); return f(d); }
-    if (g_dref[k].refs > 1) { g_dref[k].refs--; pthread_mutex_unlock(&G.mu); return 1; }
+    if (k < 0) {
+        pthread_mutex_unlock(&G.mu);
+        unsigned r = f(d);
+        pthread_mutex_unlock(&L);
+        return r;
+    }
+    if (g_dref[k].refs > 1) {
+        g_dref[k].refs--;
+        pthread_mutex_unlock(&G.mu);
+        pthread_mutex_unlock(&L);
+        return 1;
+    }
     g_dref[k].refs = 0; g_dref[k].d = NULL;
     int last = (dref_total() == 0);
     pthread_mutex_unlock(&G.mu);
 
     shim_cleanup(d, last);
-    return f(d);
+    unsigned r = f(d);
+    if (!r) {
+        /* This preserves the pre-existing cleanup-before-terminate behavior:
+         * shim objects are already released, so only the display ref can be
+         * restored for a caller that retries vendor termination. */
+        pthread_mutex_lock(&G.mu);
+        g_dref[k].d = d;
+        g_dref[k].refs = 1;
+        pthread_mutex_unlock(&G.mu);
+        pthread_mutex_unlock(&L);
+        return 0;
+    }
+
+    native_cache old = {0};
+    if (last) {
+        /* shortcut: platform caches alias process-global vendor EGLDisplay
+         * handles.  Reset only at global tracked-ref zero.  Concurrent mixed
+         * native platforms remain unsupported, and an EGLDisplay retained
+         * past successful terminal eglTerminate must be reacquired.  The
+         * serialized metadata probes still retain raw, untracked vendor init. */
+        pthread_mutex_lock(&G.mu);
+        old = detach_native_cache_locked(d);
+        pthread_mutex_unlock(&G.mu);
+    }
+
+    struct zwp_linux_dmabuf_v1* dmabuf = old.wl ? swl_dmabuf_detach(old.wl) : NULL;
+    if (dmabuf) zwp_linux_dmabuf_v1_destroy(dmabuf);
+    if (old.own_wl && old.wl) wl_wsi_disconnect(old.wl);
+    if (old.own_xc && old.xc) xcb_disconnect(old.xc);
+    pthread_mutex_unlock(&L);
+    return r;
 }
 
 EXPORT unsigned eglExportDMABUFImageQueryMESA(void* d, void* image, int* fourcc,

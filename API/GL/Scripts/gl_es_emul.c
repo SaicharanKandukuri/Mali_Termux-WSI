@@ -424,7 +424,7 @@ typedef void (*F_cpimg)(unsigned, unsigned, int, int, int, int,
                         unsigned, unsigned, int, int, int, int, int, int, int);
 
 static void* cs_gp(const char* n) {
-    void* r = G_mali ? dlsym(G_mali, n) : NULL;   
+    void* r = G_mali ? shim_dlsym(G_mali, n) : NULL;
     return r ? r : eglGetProcAddress(n);
 }
 

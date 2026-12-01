@@ -13,12 +13,20 @@
 #define SHIM_UNUSED __attribute__((unused))
 static void* (*shim_h_open)(const char*, int) SHIM_UNUSED;
 static void* (*shim_h_sym)(void*, const char*) SHIM_UNUSED;
+static void* (*shim_h_vsym)(void*, const char*, const char*) SHIM_UNUSED;
 static char* (*shim_h_err)(void) SHIM_UNUSED;
 
 static SHIM_UNUSED int shim_dl_ready(void) {
-    if (shim_h_open && shim_h_sym && shim_h_err) return 1;
+    if (shim_h_open && shim_h_sym && shim_h_err) {
+        if (!shim_h_vsym)
+            shim_h_vsym = (void* (*)(void*, const char*, const char*))
+                dlsym(RTLD_DEFAULT, "hybris_dlvsym");
+        return 1;
+    }
     shim_h_open = (void* (*)(const char*, int))dlsym(RTLD_DEFAULT, "hybris_dlopen");
     shim_h_sym  = (void* (*)(void*, const char*))dlsym(RTLD_DEFAULT, "hybris_dlsym");
+    shim_h_vsym = (void* (*)(void*, const char*, const char*))
+        dlsym(RTLD_DEFAULT, "hybris_dlvsym");
     shim_h_err  = (char* (*)(void))dlsym(RTLD_DEFAULT, "hybris_dlerror");
     if (!shim_h_open || !shim_h_sym || !shim_h_err) {
         fprintf(stderr, "shim: libhybris-common not loaded; start through "
@@ -29,6 +37,9 @@ static SHIM_UNUSED int shim_dl_ready(void) {
 }
 static SHIM_UNUSED void* shim_dlopen(const char* p, int f) { return shim_dl_ready() ? shim_h_open(p, f) : NULL; }
 static SHIM_UNUSED void* shim_dlsym(void* h, const char* s) { return shim_dl_ready() ? shim_h_sym(h, s) : NULL; }
+static SHIM_UNUSED void* shim_dlvsym(void* h, const char* s, const char* v) {
+    return shim_dl_ready() && shim_h_vsym ? shim_h_vsym(h, s, v) : NULL;
+}
 static SHIM_UNUSED const char* shim_dlerror(void) {
     const char* e = shim_dl_ready() ? shim_h_err() : "libhybris unavailable";
     return e ? e : "(no error)";
@@ -36,6 +47,7 @@ static SHIM_UNUSED const char* shim_dlerror(void) {
 #else
 #define shim_dlopen  dlopen
 #define shim_dlsym   dlsym
+#define shim_dlvsym  dlvsym
 #define shim_dlerror dlerror
 #endif
 #endif

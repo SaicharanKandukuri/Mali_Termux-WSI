@@ -57,14 +57,16 @@ GLUT_CFLAGS := -I$(GLUT_DIR)/Include
 GLFW_DIR    := API/GL/GLFW
 GLFW_SRC    := $(wildcard $(GLFW_DIR)/Scripts/*.c)
 GLFW_OUT    := $(BUILD)/libglfw.so.3
-GLFW_CFLAGS := -Isrc/glfw/include
+GLFW_CFLAGS := -Isrc/glfw
 GLFW_LIBS   := -lxcb -lxcb-randr -lxcb-xkb -lxkbcommon -lxkbcommon-x11 -lEGL -ldl -lm -lpthread
 
 # ---- GBM ----
 GBM_DIR  := API/EGL/GBM
 GBM_SRC  := $(wildcard $(GBM_DIR)/Scripts/*.c)
+GBM_DEPS := API/Vulkan/Include/shim_dl.h
 GBM_OUT  := $(BUILD)/libgbm.so.1
-GBM_DEFS := 
+GBM_DEFS := -IAPI/Vulkan/Include
+GBM_LIBS := -ldl -lnativewindow
 
 # ---- DRM ----
 PREFIX     ?= /data/data/com.termux/files/usr
@@ -84,7 +86,7 @@ DRI_CFLAGS := -D_GNU_SOURCE -I$(DRI_DIR)/Include -I$(PREFIX)/include
 GLES_DIR      := API/GLES
 GLES_SRC      := $(GLES_DIR)/Scripts/libGLESv2_shim.c
 GLES_CM_SRC   := $(GLES_SRC) # sau un fișier separat dacă ai unul dedicat
-GLES_DEPS     := $(wildcard $(GLES_DIR)/Include/*) $(wildcard API/EGL/Include/*)
+GLES_DEPS     := $(wildcard $(GLES_DIR)/Include/*) $(wildcard API/EGL/Include/*) API/Vulkan/Include/shim_dl.h
 GLES_OUT      := $(BUILD)/libGLESv2.so.2
 GLES_CM_OUT   := $(BUILD)/libGLESv1_CM.so.1
 GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include
@@ -114,7 +116,7 @@ EGL_SRC    := $(EGL_DIR)/Scripts/egl_x11_shim.c \
               $(EGL_DIR)/Scripts/wl_server.c
 EGL_OBJ    := $(patsubst $(EGL_DIR)/Scripts/%.c,$(BUILD)/egl/%.o,$(EGL_SRC)) \
               $(patsubst $(WL_GEN)/%.c,$(BUILD)/egl/%.o,$(EGL_GEN_C))
-EGL_DEPS   := $(wildcard $(EGL_DIR)/Include/*)
+EGL_DEPS   := $(wildcard $(EGL_DIR)/Include/*) API/Vulkan/Include/shim_dl.h
 EGL_OUT    := $(BUILD)/libEGL.so.1
 EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include
 EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lwayland-client -lwayland-server -ldl -lpthread
@@ -146,15 +148,28 @@ GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include \
 # SPV_LIBS comes before -lc++: the SPIRV-Cross archives need libc++ symbols
 GL_LIBS       := -lxcb -lxcb-dri3 -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++ 
 
+ifeq ($(GLIBC),1)
+CFLAGS += -D_GNU_SOURCE= -DSHIM_GLIBC
+GL_LIBS := $(filter-out -lc++,$(GL_LIBS))
+GBM_LIBS := -ldl -lpthread
+endif
+
 # ---- OpenCL ----
 CL_DIR      := API/CL
 CL_SRC      := $(CL_DIR)/Scripts/libOpenCL_shim.c
 CL_OUT      := $(BUILD)/libOpenCL.so.1
 CL_MAP      := $(BUILD)/cl/cl.map
-CL_LIST_H   := $(BUILD)/cl/cl_list.h
-CL_GEN_SH   := $(BUILD)/cl/gen_cl_exports.sh
-CL_CFLAGS   := -I$(CL_DIR)/Include -I$(BUILD)/cl -IAPI/EGL/Include
+CL_MAP_SRC  := $(CL_DIR)/Include/cl.map
+CL_LIST_H   := $(CL_DIR)/Include/cl_list.h
+CL_CFLAGS   := -I$(CL_DIR)/Include -IAPI/EGL/Include
 CL_LIBS     := -ldl
+ifeq ($(GLIBC),1)
+CL_SONAME   := libOpenCL.so.1
+CL_ALIAS    := ln -sf libOpenCL.so.1 $(BUILD)/libOpenCL.so
+else
+CL_SONAME   := libOpenCL.so
+CL_ALIAS    := cp $(CL_OUT) $(BUILD)/libOpenCL.so
+endif
 
 
 .PHONY: all vulkan glu glut glfw gbm drm dri gles gles1 egl gl cl protocols clean
@@ -197,14 +212,14 @@ $(GLUT_OUT): $(GLUT_OBJ) | $(GL_OUT)
 	$(CC) $(LDFLAGS) -shared -Wl,-soname,libglut.so.3 $^ -o $@ -lGL -lX11 -lm -ldl
 	cp $(GLUT_OUT) $(BUILD)/libglut.so
 
-$(GLFW_OUT): $(GLFW_SRC) $(wildcard src/glfw/include/GLFW/*.h) | $(EGL_OUT)
+$(GLFW_OUT): $(GLFW_SRC) $(wildcard src/glfw/GLFW/*.h) | $(EGL_OUT)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(GLFW_CFLAGS) -shared -Wl,-soname,libglfw.so.3 $(GLFW_SRC) -o $@ $(LDFLAGS) $(GLFW_LIBS)
 	cp $(GLFW_OUT) $(BUILD)/libglfw.so
 
-$(GBM_OUT): $(GBM_SRC)
+$(GBM_OUT): $(GBM_SRC) $(GBM_DEPS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GBM_DEFS) -shared -Wl,-soname,libgbm.so.1 $^ -o $@ $(LDFLAGS) -ldl -lnativewindow
+	$(CC) $(CFLAGS) $(GBM_DEFS) -shared -Wl,-soname,libgbm.so.1 $(GBM_SRC) -o $@ $(LDFLAGS) $(GBM_LIBS)
 	cp $(GBM_OUT) $(BUILD)/libgbm.so
 
 $(DRM_OUT): $(DRM_SRC)
@@ -218,14 +233,14 @@ $(DRI_OUT): $(DRI_SRC) $(DRI_DEPS)
 
 $(GLES_OUT): $(GLES_SRC) $(GLES_DEPS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so $< -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so.2 $< -o $@ $(LDFLAGS) $(GLES_LIBS)
 	cp $(GLES_OUT) $(BUILD)/libGLESv2.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so.3
   
 $(GLES_CM_OUT): $(GLES_CM_SRC) $(GLES_DEPS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so $< -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so.1 $< -o $@ $(LDFLAGS) $(GLES_LIBS)
 	cp $(GLES_CM_OUT) $(BUILD)/libGLESv1_CM.so
 
 # ---- wayland-scanner: client protocols ----
@@ -279,40 +294,30 @@ $(GL_OUT): $(GL_SHIM_OBJ) $(GL_BRIDGE_OBJ) | $(EGL_OUT)
 	cp $(GL_OUT) $(BUILD)/libGLX.so
 	cp $(GL_OUT) $(BUILD)/libGLX.so.0
 
-$(CL_LIST_H) $(CL_MAP): $(CL_SRC)
+$(CL_MAP): $(CL_LIST_H) $(CL_MAP_SRC)
 	@mkdir -p $(@D)
-	@printf '%s\n' \
-		'#!/bin/sh' \
-		'set -e' \
-		'LIB="$$1"; LIST_H="$$2"; MAP_F="$$3"' \
-		'"$(NM)" -D --defined-only "$$LIB" | grep -E " T cl[A-Z]" | sed -E "s/.* T (cl[A-Za-z0-9_]+).*/X(\1)/" | sort -u > "$$LIST_H"' \
-		'echo "OpenCL symbols found: $$(wc -l < "$$LIST_H")"' \
-		'emit() {' \
-		'  ver="$$1"; prev="$$2"; shift 2' \
-		'  echo "$$ver {"' \
-		'  echo "  global:"' \
-		'  for s in "$$@"; do grep -qxF "X($$s)" "$$LIST_H" && echo "    $$s;"; done' \
-		'  if [ -n "$$prev" ]; then echo "} $$prev;"; else echo "};"; fi' \
-		'}' \
-		'{' \
-		'  emit OPENCL_1.0 "" clGetPlatformIDs clGetPlatformInfo clGetDeviceIDs clGetDeviceInfo clCreateContext clCreateContextFromType clRetainContext clReleaseContext clGetContextInfo clCreateCommandQueue clRetainCommandQueue clReleaseCommandQueue clGetCommandQueueInfo clCreateBuffer clRetainMemObject clReleaseMemObject clGetSupportedImageFormats clGetMemObjectInfo clGetImageInfo clCreateSampler clRetainSampler clReleaseSampler clGetSamplerInfo clCreateProgramWithSource clCreateProgramWithBinary clRetainProgram clReleaseProgram clBuildProgram clUnloadCompiler clGetProgramInfo clGetProgramBuildInfo clCreateKernel clCreateKernelsInProgram clRetainKernel clReleaseKernel clSetKernelArg clGetKernelInfo clGetKernelWorkGroupInfo clWaitForEvents clGetEventInfo clRetainEvent clReleaseEvent clGetEventProfilingInfo clFlush clFinish clEnqueueReadBuffer clEnqueueWriteBuffer clEnqueueCopyBuffer clEnqueueReadImage clEnqueueWriteImage clEnqueueCopyImage clEnqueueMapBuffer clEnqueueMapImage clEnqueueUnmapMemObject clEnqueueNDRangeKernel clEnqueueTask clEnqueueNativeKernel clEnqueueMarker clEnqueueWaitForEvents clEnqueueBarrier clGetExtensionFunctionAddress' \
-		'  emit OPENCL_1.1 OPENCL_1.0 clCreateSubBuffer clSetMemObjectDestructorCallback clEnqueueReadBufferRect clEnqueueWriteBufferRect clEnqueueCopyBufferRect clCreateUserEvent clSetUserEventStatus clSetEventCallback clGetGLObjectInfo clGetGLTextureInfo clEnqueueAcquireGLObjects clEnqueueReleaseGLObjects clCreateEventFromGLsyncKHR' \
-		'  emit OPENCL_1.2 OPENCL_1.1 clCreateSubDevices clRetainDevice clReleaseDevice clCreateImage clCreateProgramWithBuiltInKernels clCompileProgram clLinkProgram clUnloadPlatformCompiler clGetKernelArgInfo clEnqueueFillBuffer clEnqueueFillImage clEnqueueMigrateMemObjects clEnqueueMarkerWithWaitList clEnqueueBarrierWithWaitList clGetExtensionFunctionAddressForPlatform' \
-		'  emit OPENCL_2.0 OPENCL_1.2 clCreateCommandQueueWithProperties clCreatePipe clGetPipeInfo clSVMAlloc clSVMFree clEnqueueSVMFree clEnqueueSVMMemcpy clEnqueueSVMMemFill clEnqueueSVMMap clEnqueueSVMUnmap clCreateSamplerWithProperties clSetKernelArgSVMPointer clSetKernelExecInfo clEnqueueSVMigrateMem' \
-		'  emit OPENCL_2.1 OPENCL_2.0 clSetDefaultDeviceCommandQueue clGetDeviceAndHostTimer clGetHostTimer clCreateProgramWithIL clCloneKernel clGetKernelSubGroupInfo clEnqueueSVMMigrateMem' \
-		'  emit OPENCL_2.2 OPENCL_2.1 clSetProgramReleaseCallback clSetProgramSpecializationConstant' \
-		'  emit OPENCL_3.0 OPENCL_2.2 clCreateBufferWithProperties clCreateImageWithProperties clSetContextDestructorCallback' \
-		'} > "$$MAP_F"' \
-		> "$(CL_GEN_SH)"
-	@chmod +x "$(CL_GEN_SH)"
-	@"$(CL_GEN_SH)" "$(MALI_CL_LIB)" "$(CL_LIST_H)" "$(CL_MAP)"
+	@tmp="$@.tmp"; rm -f "$$tmp"; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; { \
+		echo 'OPENCL_1.0 {'; \
+		echo '  global:'; \
+		sed -n 's/^X(\(cl[A-Za-z0-9_]*\))$$/    \1;/p' "$(CL_LIST_H)"; \
+		echo '  local:'; \
+		echo '    *;'; \
+		echo '};'; \
+	} > "$$tmp"; \
+	if ! cmp -s "$$tmp" "$(CL_MAP_SRC)"; then \
+		echo "OpenCL manifest/map mismatch: regenerate $(CL_MAP_SRC)" >&2; \
+		diff -u "$(CL_MAP_SRC)" "$$tmp" >&2; \
+		rm -f "$$tmp"; \
+		exit 1; \
+	fi; \
+	mv -f "$$tmp" "$@"; trap - EXIT HUP INT TERM
 
 $(CL_OUT): $(CL_SRC) $(CL_LIST_H) $(CL_MAP)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(CL_CFLAGS) -fvisibility=hidden -shared \
-		-Wl,-soname,libOpenCL.so -Wl,--version-script=$(CL_MAP) \
+		-Wl,-soname,$(CL_SONAME) -Wl,--version-script=$(CL_MAP) \
 		$< -o $@ $(LDFLAGS) $(CL_LIBS)
-	cp $(CL_OUT) $(BUILD)/libOpenCL.so
+	$(CL_ALIAS)
 
 
 clean:

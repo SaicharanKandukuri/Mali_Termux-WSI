@@ -96,25 +96,32 @@ static void swl_present(shim_surf* s, int slot) {
 
 static void* shim_wl_display(void* native) {
     if (shim_init()) { SET_ERR(E_BAD_DISPLAY); return NULL; }
+    pthread_mutex_lock(&L);
     pthread_mutex_lock(&G.mu);
-    if (!G.wdpy) {
-        void* wd = native;
-        int own = 0;
-        if (!wd) { wd = wl_wsi_connect(); own = 1; }
-        void* (*gd)(void*) = (void* (*)(void*))rsym("eglGetDisplay");
-        void* d = (wd && gd) ? gd(NULL) : NULL;
-        if (!d) {
-            if (own && wd) wl_wsi_disconnect(wd);
-            pthread_mutex_unlock(&G.mu);
-            SET_ERR(E_BAD_DISPLAY);
-            return NULL;
-        }
-        G.wl_native = wd; G.own_wl = own; G.wdpy = d; G.plat_wl = 1;
-        if (!G.dpy) G.dpy = d;          /* the dmabuf/fence code uses G.dpy for driver calls */
-        DBG("[shim] Wayland %s, display %p\n", own ? "own connection" : "app connection", d);
-    }
     void* d = G.wdpy;
     pthread_mutex_unlock(&G.mu);
+    if (d) {
+        pthread_mutex_unlock(&L);
+        return d;
+    }
+
+    void* wd = native;
+    int own = 0;
+    if (!wd) { wd = wl_wsi_connect(); own = 1; }
+    void* (*gd)(void*) = (void* (*)(void*))rsym("eglGetDisplay");
+    d = (wd && gd) ? gd(NULL) : NULL;
+    if (!d) {
+        if (own && wd) wl_wsi_disconnect(wd);
+        pthread_mutex_unlock(&L);
+        SET_ERR(E_BAD_DISPLAY);
+        return NULL;
+    }
+    pthread_mutex_lock(&G.mu);
+    G.wl_native = wd; G.own_wl = own; G.wdpy = d; G.plat_wl = 1;
+    if (!G.dpy) G.dpy = d;          /* the dmabuf/fence code uses G.dpy for driver calls */
+    pthread_mutex_unlock(&G.mu);
+    DBG("[shim] Wayland %s, display %p\n", own ? "own connection" : "app connection", d);
+    pthread_mutex_unlock(&L);
     return d;
 }
 
@@ -196,6 +203,22 @@ static struct zwp_linux_dmabuf_v1* swl_dmabuf_get(void) {
     pthread_mutex_unlock(&SD.mu);
     if (!r) DBG("[shim] wayland: zwp_linux_dmabuf_v1 (v>=2) unavailable\n");
     return r;
+}
+
+/* Detach the proxy while its wl_display is still alive.  Call only after all
+ * surfaces and their worker threads have been released. */
+static struct zwp_linux_dmabuf_v1* swl_dmabuf_detach(void* wd) {
+    struct zwp_linux_dmabuf_v1* dmabuf = NULL;
+    pthread_mutex_lock(&SD.mu);
+    if (SD.wd == wd) {
+        dmabuf = SD.dmabuf;
+        SD.wd = NULL;
+        SD.dmabuf = NULL;
+        SD.tried = 0;
+        if (swl_bound == dmabuf) swl_bound = NULL;
+    }
+    pthread_mutex_unlock(&SD.mu);
+    return dmabuf;
 }
 
 static void* swl_buffer_from_dmabuf(void* d, uint32_t fourcc, int w, int h,

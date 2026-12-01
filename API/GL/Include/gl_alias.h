@@ -46,7 +46,7 @@ static inline void* gla_sym(const char* base) {
     if (g_mali_handle)
         for (int i = 0; i < 4; i++) {
             snprintf(n, sizeof n, "%s%s", base, suf[i]);
-            void* p = dlsym(g_mali_handle, n);
+            void* p = shim_dlsym(g_mali_handle, n);
             if (p) return p;
         }
     for (int i = 0; i < 4; i++) {

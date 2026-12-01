@@ -125,8 +125,11 @@ static struct {
     int r, gr, b, a, depth, stencil, samples, srgb, doublebuf, refresh, stereo, aux;
     int client, source, major, minor, robust, fwd, debug, profile, release, noerror;
     char cls[64], inst[64];
-    int platform, hatButtons;
 } H;
+
+static struct {
+    int platform, hatButtons;
+} I = { GLFW_ANY_PLATFORM, GLFW_TRUE };
 
 static struct {
     xcb_atom_t WM_PROTOCOLS, WM_DELETE_WINDOW, NET_WM_PING, NET_WM_NAME, NET_WM_ICON_NAME, UTF8_STRING,
@@ -719,19 +722,15 @@ static void default_hints(void) {
     H.samples = 0; H.refresh = GLFW_DONT_CARE;
     H.client = GLFW_OPENGL_API; H.source = GLFW_NATIVE_CONTEXT_API; H.major = 1; H.minor = 0;
     H.release = GLFW_ANY_RELEASE_BEHAVIOR;
-    H.hatButtons = 1;
-    if (!H.platform) H.platform = GLFW_ANY_PLATFORM;
 }
 
 GLFWAPI int glfwInit(void) {
     if (g.init) return GLFW_TRUE;
-    int plat = H.platform;
+    int plat = I.platform;
     memset(&g, 0, sizeof g);
-    H.platform = plat;
     if (plat && plat != GLFW_ANY_PLATFORM && plat != GLFW_PLATFORM_X11) {
         ferr(GLFW_PLATFORM_UNAVAILABLE, "Only the X11 platform is supported"); return GLFW_FALSE;
     }
-    int hp = H.hatButtons;
     g.debug = getenv("GLFW_DEBUG") != NULL;
     g.c = xcb_connect(NULL, &g.scrNum);
     if (!g.c || xcb_connection_has_error(g.c)) {
@@ -794,7 +793,7 @@ GLFWAPI int glfwInit(void) {
     init_monitors();
     xcb_flush(g.c);
     g.init = 1;
-    H.hatButtons = hp;
+    default_hints();
     return GLFW_TRUE;
 }
 
@@ -820,11 +819,11 @@ GLFWAPI void glfwTerminate(void) {
 }
 
 GLFWAPI void glfwInitHint(int hint, int value) {
-    if (hint == GLFW_JOYSTICK_HAT_BUTTONS) H.hatButtons = value;
+    if (hint == GLFW_JOYSTICK_HAT_BUTTONS) I.hatButtons = value;
     else if (hint == GLFW_PLATFORM) {
         if (value == GLFW_ANY_PLATFORM || value == GLFW_PLATFORM_X11 || value == GLFW_PLATFORM_WIN32 ||
             value == GLFW_PLATFORM_COCOA || value == GLFW_PLATFORM_WAYLAND || value == GLFW_PLATFORM_NULL)
-            H.platform = value;
+            I.platform = value;
         else ferr(GLFW_INVALID_ENUM, "Invalid platform 0x%08X", value);
     }
 }

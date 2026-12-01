@@ -36,7 +36,7 @@ extern void* G_mali;   /* din libGLESv2_shim.c */
 GLC void glLogicOp(unsigned op) {
     static void (*real)(unsigned);
     if (!real && G_mali)
-        real = (void (*)(unsigned))dlsym(G_mali, "glLogicOp");
+        real = (void (*)(unsigned))shim_dlsym(G_mali, "glLogicOp");
     if (real) { real(op); return; }
 
     if (dx_emulated()) {

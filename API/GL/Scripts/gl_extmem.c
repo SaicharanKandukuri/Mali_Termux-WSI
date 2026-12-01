@@ -31,9 +31,9 @@ typedef void     (*X_bse)(unsigned, long, long, void*, unsigned);
 
 static void* xm_nw(const char* s) {
     static void* h;
-    if (!h) h = dlopen("libnativewindow.so", RTLD_NOW);
-    if (!h) h = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
-    return h ? dlsym(h, s) : NULL;
+    if (!h) h = shim_dlopen("libnativewindow.so", RTLD_NOW);
+    if (!h) h = shim_dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
+    return h ? shim_dlsym(h, s) : NULL;
 }
 
 /* AHardwareBuffer* -> ANativeWindowBuffer* (same object, no separate refcount) */

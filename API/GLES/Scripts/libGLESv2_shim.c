@@ -26,6 +26,8 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <poll.h>
 
 typedef unsigned int EGLBoolean;
 typedef void* EGLDisplay;
@@ -121,6 +123,7 @@ static int  (*ahb_alloc)(const AHBDesc*, void**);
 static void (*ahb_desc)(const void*, AHBDesc*);
 static const native_handle_t* (*ahb_handle)(const void*);
 static void (*ahb_release)(void*);
+static int (*ahb_send_handle)(const void*, int);
 static int ahb_state;
 static void* ahb_lib;
 
@@ -134,6 +137,7 @@ static int ahb_init(void) {
         *(void**)&ahb_desc    = shim_dlsym(h, "AHardwareBuffer_describe");
         *(void**)&ahb_handle  = shim_dlsym(h, "AHardwareBuffer_getNativeHandle");
         *(void**)&ahb_release = shim_dlsym(h, "AHardwareBuffer_release");
+        *(void**)&ahb_send_handle = shim_dlsym(h, "AHardwareBuffer_sendHandleToUnixSocket");
     }
     ahb_state = (ahb_alloc && ahb_desc && ahb_handle && ahb_release) ? 1 : -1;
     if (ahb_state < 0 && gles_debug_enabled()) {
@@ -883,15 +887,40 @@ static int wsi_build(void) {
 
         uint32_t stride = d.stride * 4;
         uint32_t size = stride * g_h;
-        sl->pixmap = xcb_generate_id(g_conn);
-        xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffer_checked(
-            g_conn, sl->pixmap, g_win, size, g_w, g_h, (uint16_t)stride, 24, 32, dup(fd));
-        xcb_generic_error_t* err = xcb_request_check(g_conn, ck);
-        if (err) {
-            if (gles_debug_enabled()) {
-                fprintf(stderr, "[gles-shim] DRI3 pixmap_from_buffer rejected (error %d)\n", err->error_code);
+        int imported = 0;
+        int sockets[2];
+        const char* ahb_socket = getenv("SHIM_AHB_SOCKET");
+        if (ahb_socket && strcmp(ahb_socket, "1") == 0 && ahb_send_handle &&
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0) {
+            sl->pixmap = xcb_generate_id(g_conn);
+            int32_t buffer_fd = sockets[1];
+            xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffers_checked(
+                g_conn, sl->pixmap, g_win, 1, g_w, g_h, stride,
+                0, 0, 0, 0, 0, 0, 0, 24, 32, 1255, &buffer_fd);
+            xcb_flush(g_conn);
+            struct pollfd ready = { .fd = sockets[0], .events = POLLIN };
+            int polled;
+            do { polled = poll(&ready, 1, 3000); } while (polled < 0 && errno == EINTR);
+            uint8_t request = 0;
+            int sent = polled == 1 && (ready.revents & POLLIN) &&
+                       read(sockets[0], &request, 1) == 1 && request == 1 &&
+                       ahb_send_handle(sl->ab, sockets[0]) == 0;
+            close(sockets[0]);
+            xcb_generic_error_t* err = xcb_request_check(g_conn, ck);
+            imported = sent && !err;
+            free(err);
+        }
+        if (!imported) {
+            sl->pixmap = xcb_generate_id(g_conn);
+            xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffer_checked(
+                g_conn, sl->pixmap, g_win, size, g_w, g_h, (uint16_t)stride, 24, 32, dup(fd));
+            xcb_generic_error_t* err = xcb_request_check(g_conn, ck);
+            if (err) {
+                if (gles_debug_enabled()) {
+                    fprintf(stderr, "[gles-shim] DRI3 pixmap_from_buffer rejected (error %d)\n", err->error_code);
+                }
+                free(err); sl->pixmap = 0; return -1;
             }
-            free(err); sl->pixmap = 0; return -1;
         }
 
         sl->image = make_egl_image(sl->ab, get_cb, fd, g_w, g_h, stride, g_fmt, i == 0);

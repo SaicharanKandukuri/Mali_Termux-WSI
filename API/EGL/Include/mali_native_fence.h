@@ -253,7 +253,9 @@ static inline int mali_fence_wait(int fd, int timeout_ms) {
     int r;
     do { r = poll(&p, 1, timeout_ms); } while (r < 0 && errno == EINTR);
     if (r < 0) return -1;
-    return (r > 0) ? 1 : 0;
+    if (!r) return 0;
+    if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    return (p.revents & POLLIN) ? 1 : -1;
 }
 
 /* ============================================================================

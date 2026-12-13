@@ -727,6 +727,11 @@ static int present_setup(shim_surf* s) {
         xcb_present_query_version_reply(G.xc, xcb_present_query_version(G.xc, 1, 0), NULL);
     if (!rp) { DBG("[shim] dmabuf: Present query_version failed\n"); return -1; }
     free(rp);
+    /* Present requests from the worker can outlive the client window during
+     * teardown; ignore that benign BadWindow instead of letting Xlib's default
+     * handler terminate the app. */
+    wsi_x11_present_op = ep->major_opcode;
+    wsi_x11_track_window(G.dpy, s->win);
 
     xcb_connection_t* c = G.xc;
     const char* ne = getenv("SHIM_EVENT_THREAD");

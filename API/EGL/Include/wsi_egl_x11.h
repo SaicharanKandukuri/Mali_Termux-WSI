@@ -514,6 +514,61 @@ static inline int wsi_x11_resize(wsi_x11* w, int width, int height) {
     return wsi_x11_acquire(w);
 }
 
+/* Present requests can still be in flight when a client destroys its window
+ * during teardown. Xlib's default handler treats that BadWindow as fatal and
+ * terminates an otherwise successful client (glmark2 exits 1 after printing
+ * its score). Swallow Present BadWindow/BadDrawable for windows owned by this
+ * WSI and chain every other error to the previous handler. */
+typedef struct {
+    int type;
+    void* display;
+    unsigned long resourceid;
+    unsigned long serial;
+    unsigned char error_code;
+    unsigned char request_code;
+    unsigned char minor_code;
+} wsi_x11_xerror;
+
+static xcb_window_t wsi_x11_wins[128];
+static int wsi_x11_nwins;
+static unsigned char wsi_x11_present_op;
+typedef int (*wsi_x11_errfn)(void*, wsi_x11_xerror*);
+static wsi_x11_errfn wsi_x11_prev_err;
+
+static int wsi_x11_error(void* dpy, wsi_x11_xerror* e) {
+    if (wsi_debug_enabled())
+        fprintf(stderr, "[wsi] xerror req=%u err=%u res=0x%lx present_op=%u\n",
+                e->request_code, e->error_code, e->resourceid, wsi_x11_present_op);
+    if (wsi_x11_present_op && e->request_code == wsi_x11_present_op &&
+        (e->error_code == 3 /* BadWindow */ || e->error_code == 9 /* BadDrawable */)) {
+        for (int i = 0; i < wsi_x11_nwins; i++)
+            if (wsi_x11_wins[i] == (xcb_window_t)e->resourceid) return 0;
+    }
+    return wsi_x11_prev_err ? wsi_x11_prev_err(dpy, e) : 0;
+}
+
+static inline void wsi_x11_track_window(void* dpy, xcb_window_t win) {
+    static int installed;
+    if (!dpy) return;
+    for (int i = 0; i < wsi_x11_nwins; i++) if (wsi_x11_wins[i] == win) return;
+    if (wsi_x11_nwins < (int)(sizeof wsi_x11_wins / sizeof *wsi_x11_wins))
+        wsi_x11_wins[wsi_x11_nwins++] = win;
+    if (!installed) {
+        void* h = dlopen("libX11.so.6", RTLD_NOW | RTLD_NOLOAD);
+        if (!h) h = dlopen("libX11.so.6", RTLD_NOW | RTLD_GLOBAL);
+        if (h) {
+            wsi_x11_errfn (*set)(wsi_x11_errfn) =
+                (wsi_x11_errfn (*)(wsi_x11_errfn))dlsym(h, "XSetErrorHandler");
+            if (wsi_debug_enabled())
+                fprintf(stderr, "[wsi] xerror install win=0x%x set=%p\n", win, (void*)set);
+            if (set) {
+                wsi_x11_prev_err = set(wsi_x11_error);
+                installed = 1;
+            }
+        }
+    }
+}
+
 static inline wsi_x11* wsi_x11_create_ex(xcb_connection_t* c, xcb_window_t win,
                                          int width, int height, int nbuf, int flags,
                                          void* egl_in, void* dpy_in, int gles_in) {
@@ -521,6 +576,11 @@ static inline wsi_x11* wsi_x11_create_ex(xcb_connection_t* c, xcb_window_t win,
     wsi_x11* w = calloc(1, sizeof *w);
     if (!w) return NULL;
     w->c = c; w->win = win; w->w = width; w->h = height; w->flags = flags;
+    {
+        const xcb_query_extension_reply_t* pe = xcb_get_extension_data(c, &xcb_present_id);
+        if (pe && pe->present) wsi_x11_present_op = pe->major_opcode;
+        wsi_x11_track_window(dpy_in, win);
+    }
     w->nbuf = nbuf < 2 ? 2 : (nbuf > WSI_X11_MAX_BUF ? WSI_X11_MAX_BUF : nbuf);
 
     void* nw = dlopen("libnativewindow.so", RTLD_NOW);

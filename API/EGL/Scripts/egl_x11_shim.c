@@ -1816,6 +1816,11 @@ static struct {
     void* (*deq)(void*);
     void  (*enq)(void*, void*);
     int   (*size)(void*, uint32_t*, uint32_t*);
+    int   (*get_fd)(void*);
+    uint32_t (*width)(void*);
+    uint32_t (*height)(void*);
+    uint32_t (*stride)(void*);
+    uint32_t (*format)(void*);
 } GB;
 
 static int gbm_load(void) {
@@ -1826,6 +1831,11 @@ static int gbm_load(void) {
         *(void**)&GB.deq  = dlsym(h, "gbm_surface_ahb_dequeue");
         *(void**)&GB.enq  = dlsym(h, "gbm_surface_ahb_queue");
         *(void**)&GB.size = dlsym(h, "gbm_surface_ahb_size");
+        *(void**)&GB.get_fd = dlsym(h, "gbm_bo_get_fd");
+        *(void**)&GB.width  = dlsym(h, "gbm_bo_get_width");
+        *(void**)&GB.height = dlsym(h, "gbm_bo_get_height");
+        *(void**)&GB.stride = dlsym(h, "gbm_bo_get_stride");
+        *(void**)&GB.format = dlsym(h, "gbm_bo_get_format");
     }
     GB.state = (GB.anwb && GB.deq && GB.enq && GB.size) ? 1 : -1;
     if (GB.state < 0) DBG("[shim] gbm: libgbm.so.1 (AHB) missing or incomplete\n");
@@ -2568,14 +2578,48 @@ EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int*
     if (!b) { SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL; }
     if (gbm_load() == 0) {
         void* anwb = GB.anwb(b);
-        if (!anwb) { SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL; }
-        t = 0x3140; b = anwb; c = NULL;
+        if (anwb) {
+            t = 0x3140; b = anwb; c = NULL;
+        } else if (GB.get_fd && GB.width && GB.height && GB.stride && GB.format) {
+            /* Imported GBM BO (for example an Xwayland DRI3 pixmap): it has
+             * no ANativeWindowBuffer, but it does have a dma-buf fd. Import
+             * it through EGL_LINUX_DMA_BUF_EXT instead of failing the pixmap. */
+            int fd = GB.get_fd(b);
+            if (fd < 0) { SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL; }
+            int da[] = { 0x3057, (int)GB.width(b), 0x3056, (int)GB.height(b),
+                         0x3271, (int)GB.format(b), 0x3272, fd, 0x3273, 0,
+                         0x3274, (int)GB.stride(b), 0x30D2, 1, 0x3038 };
+            static void* (*mkimg)(void*, void*, unsigned, void*, const int*);
+            if (!mkimg) *(void**)&mkimg = rsym("eglCreateImageKHR");
+            void* img = mkimg ? mkimg(d, NULL, 0x3270, NULL, da) : NULL;
+            close(fd);
+            if (img) { img_record(img, da); return img; }
+            SET_ERR(E_BAD_NATIVE_PIXMAP);
+            return NULL;
+        } else {
+            SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL;
+        }
     }
 }
     static void* (*f)(void*, void*, unsigned, void*, const int*);
     if (!f) *(void**)&f = rsym("eglCreateImageKHR");
     if (t == EGL_VG_PARENT_IMAGE_KHR) return vg_parent_image(d, c, b, f);
     void* img = f ? f(d, c, t, b, a) : NULL;
+    if (t == 0x3270) {
+        int fourcc = 0, fd = -1, stride = 0;
+        long long mod = -1;
+        for (const int* p = a; p && p[0] != E_NONE; p += 2) {
+            if (p[0] == 0x3271) fourcc = p[1];
+            else if (p[0] == 0x3272) fd = p[1];
+            else if (p[0] == 0x3274) stride = p[1];
+            else if (p[0] == 0x3275) mod = (unsigned)p[1];
+            else if (p[0] == 0x3276) mod |= (long long)(unsigned)p[1] << 32;
+        }
+        unsigned (*ge)(void) = rsym("eglGetError");
+        int ie = (!img && ge) ? (int)ge() : 0;
+        DBG("[shim] dma_buf image fourcc=0x%x fd=%d stride=%d mod=0x%llx -> %p (err=0x%x)\n",
+            fourcc, fd, stride, mod, img, ie);
+    }
     if (img && t == 0x3270) img_record(img, a);
     if (imp_ab) {
         drm_img* r = img ? calloc(1, sizeof *r) : NULL;
@@ -2969,8 +3013,9 @@ EXPORT unsigned eglGetConfigAttrib(void* d, void* cfg, int attr, int* v) {
             }
         }
         if (attr == 0x3040 || attr == 0x3042) {
-            if (api_mode() == 1) {
-                /* Desktop GL was explicitly requested: present the config as GL. */
+            if (api_mode() == 1 || g_gl_mapped) {
+                /* Desktop GL was explicitly requested or bound (for example by
+                 * Xwayland's glamor): present the config as GL. */
                 *v = (*v & 0x45) ? 0x8 : 0;
             } else if (api_mode() == 0) {
                 /* Auto mode must not claim desktop GL: Qt and other clients use

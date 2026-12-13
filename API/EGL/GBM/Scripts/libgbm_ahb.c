@@ -200,7 +200,9 @@ struct gbm_bo* gbm_bo_import(struct gbm_device* d, uint32_t t, void* data, uint3
     if (t == GBM_BO_IMPORT_FD) {
         const struct gbm_import_fd_data* i = data;
         fd = i->fd; w = i->width; h = i->height; fmt = i->format; stride = i->stride;
-        mod = 0x00ffffffffffffffULL;                /* INVALID */
+        /* AHardwareBuffer dma-bufs are linear; Mali rejects EGL imports that
+         * carry DRM_FORMAT_MOD_INVALID, so report LINEAR. */
+        mod = 0;
     } else if (t == GBM_BO_IMPORT_FD_MODIFIER) {
         const struct gbm_import_fd_modifier_data* i = data;
         if (i->num_fds != 1 || i->offsets[0] != 0) { errno = ENOTSUP; return NULL; }

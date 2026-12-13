@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <android/hardware_buffer.h>
 
@@ -16,6 +17,12 @@ struct gbm_bo {
     void* anwb;
     uint32_t w, h, fmt, flags, stride, bpp;
     int linear;
+    int dmafd;
+    int imported;
+    uint32_t drm_handle;
+    uint64_t modifier;
+    void* ext_map;
+    size_t ext_map_len;
     void* ud; void (*ud_destroy)(struct gbm_bo*, void*);
 };
 
@@ -28,8 +35,12 @@ static gnh_fn get_nh;
 /* DRM-AHB: hooks into libdrm_ahb (resolved via LD_PRELOAD) */
 typedef int  (*drm_reg_fn)(AHardwareBuffer*, uint32_t);
 typedef void (*drm_unreg_fn)(AHardwareBuffer*);
+typedef int  (*drm_reg_fd_fn)(int, uint32_t, uint32_t, uint32_t, uint64_t);
+typedef void (*drm_unreg_fd_fn)(uint32_t);
 static drm_reg_fn drm_reg;
 static drm_unreg_fn drm_unreg;
+static drm_reg_fd_fn drm_reg_fd;
+static drm_unreg_fd_fn drm_unreg_fd;
 
 #include <pthread.h>
 
@@ -66,6 +77,16 @@ static void init_syms(void) {
     /* DRM-AHB: symbols exist only if the shim's libdrm.so.2 is loaded */
     drm_reg   = (drm_reg_fn)dlsym(RTLD_DEFAULT, "drm_ahb_register");
     drm_unreg = (drm_unreg_fn)dlsym(RTLD_DEFAULT, "drm_ahb_unregister");
+    drm_reg_fd = (drm_reg_fd_fn)dlsym(RTLD_DEFAULT, "drm_ahb_register_fd");
+    drm_unreg_fd = (drm_unreg_fd_fn)dlsym(RTLD_DEFAULT, "drm_ahb_unregister_fd");
+    if (!drm_reg_fd || !drm_unreg_fd) {
+        void* l = dlopen("libdrm.so.2", RTLD_NOW);
+        if (!l) l = dlopen("libdrm.so", RTLD_NOW);
+        if (l) {
+            if (!drm_reg_fd) drm_reg_fd = (drm_reg_fd_fn)dlsym(l, "drm_ahb_register_fd");
+            if (!drm_unreg_fd) drm_unreg_fd = (drm_unreg_fd_fn)dlsym(l, "drm_ahb_unregister_fd");
+        }
+    }
 
     void* h = dlopen("libnativewindow.so", RTLD_NOW);
     if (!h) h = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
@@ -170,12 +191,53 @@ struct gbm_bo* gbm_bo_create_with_modifiers2(struct gbm_device* d, uint32_t w, u
         uint32_t f, const uint64_t* m, const unsigned c, uint32_t fl) {
     (void)m; (void)c; return bo_new(d, w, h, f, fl | GBM_BO_USE_SCANOUT);
 }
-struct gbm_bo* gbm_bo_import(struct gbm_device* d, uint32_t t, void* b, uint32_t fl) {
-    (void)d; (void)t; (void)b; (void)fl; errno = ENOSYS; return NULL;
+struct gbm_bo* gbm_bo_import(struct gbm_device* d, uint32_t t, void* data, uint32_t fl) {
+    if (!data) { errno = EINVAL; return NULL; }
+    init_syms();
+    int fd = -1;
+    uint32_t w = 0, h = 0, fmt = 0, stride = 0;
+    uint64_t mod = 0;
+    if (t == GBM_BO_IMPORT_FD) {
+        const struct gbm_import_fd_data* i = data;
+        fd = i->fd; w = i->width; h = i->height; fmt = i->format; stride = i->stride;
+        mod = 0x00ffffffffffffffULL;                /* INVALID */
+    } else if (t == GBM_BO_IMPORT_FD_MODIFIER) {
+        const struct gbm_import_fd_modifier_data* i = data;
+        if (i->num_fds != 1 || i->offsets[0] != 0) { errno = ENOTSUP; return NULL; }
+        fd = i->fds[0]; w = i->width; h = i->height; fmt = i->format;
+        stride = (uint32_t)i->strides[0]; mod = i->modifier;
+    } else {
+        errno = ENOSYS; return NULL;
+    }
+    if (fd < 0 || !w || !h || !stride) { errno = EINVAL; return NULL; }
+    int dfd = dup(fd);
+    if (dfd < 0) return NULL;
+    struct gbm_bo* bo = calloc(1, sizeof *bo);
+    if (!bo) { close(dfd); errno = ENOMEM; return NULL; }
+    bo->dev = d; bo->w = w; bo->h = h; bo->fmt = fmt; bo->flags = fl;
+    bo->stride = stride; bo->bpp = 4; bo->linear = (mod == 0 || mod == 0x00ffffffffffffffULL);
+    bo->modifier = mod; bo->imported = 1; bo->ahb = NULL; bo->dmafd = dfd;
+    if (drm_reg_fd) {
+        int hd = drm_reg_fd(dfd, w, h, stride, mod);
+        if (hd > 0) bo->drm_handle = (uint32_t)hd;
+    }
+    if (!bo_reg(bo)) {
+        if (drm_unreg_fd && bo->drm_handle) drm_unreg_fd(bo->drm_handle);
+        close(dfd); free(bo); errno = ENOMEM; return NULL;
+    }
+    return bo;
 }
 void gbm_bo_destroy(struct gbm_bo* bo) {
     if (!bo) return;
     if (bo->ud_destroy) bo->ud_destroy(bo, bo->ud);
+    if (bo->imported) {
+        if (bo->ext_map) munmap(bo->ext_map, bo->ext_map_len);
+        if (drm_unreg_fd && bo->drm_handle) drm_unreg_fd(bo->drm_handle);
+        if (bo->dmafd >= 0) close(bo->dmafd);
+        bo_unreg(bo);
+        free(bo);
+        return;
+    }
     if (drm_unreg) drm_unreg(bo->ahb);   /* DRM-AHB */
     AHardwareBuffer_release(bo->ahb);
       bo_unreg(bo);
@@ -193,12 +255,14 @@ uint32_t gbm_bo_get_offset(struct gbm_bo* b, int p) { (void)b; (void)p; return 0
 struct gbm_device* gbm_bo_get_device(struct gbm_bo* b) { return b->dev; }
 int gbm_bo_get_plane_count(struct gbm_bo* b) { (void)b; return 1; }
 uint64_t gbm_bo_get_modifier(struct gbm_bo* b) {
+    if (b->imported) return b->modifier;
     return b->linear ? 0 /* LINEAR */ : 0x00ffffffffffffffULL /* INVALID */;
 }
 
 union gbm_bo_handle gbm_bo_get_handle(struct gbm_bo* b) {
     union gbm_bo_handle h; memset(&h, 0, sizeof h);
-    h.ptr = b->anwb;               /* for the EGL shim; .u32 = key registered in drm_ahb_register */
+    if (b->imported) h.u32 = b->drm_handle;
+    else h.ptr = b->anwb;          /* for the EGL shim; .u32 = key registered in drm_ahb_register */
     return h;
 }
 union gbm_bo_handle gbm_bo_get_handle_for_plane(struct gbm_bo* b, int p) {
@@ -206,6 +270,7 @@ union gbm_bo_handle gbm_bo_get_handle_for_plane(struct gbm_bo* b, int p) {
 }
 int gbm_bo_get_fd(struct gbm_bo* b) {
     init_syms();
+    if (b->imported) return dup(b->dmafd);
     if (!get_nh) return -1;
     const nh_t* h = get_nh(b->ahb);
     if (!h || h->numFds <= 0) return -1;
@@ -245,6 +310,16 @@ int gbm_bo_get_fd_for_plane(struct gbm_bo* b, int p) { (void)p; return gbm_bo_ge
 void* gbm_bo_map(struct gbm_bo* bo, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                  uint32_t flags, uint32_t* stride, void** map_data) {
     uint64_t u = 0; void* p = NULL; (void)w; (void)h;
+    if (bo->imported) {
+        if (!bo->ext_map) {
+            bo->ext_map_len = (size_t)bo->stride * bo->h;
+            bo->ext_map = mmap(NULL, bo->ext_map_len, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, bo->dmafd, 0);
+            if (bo->ext_map == MAP_FAILED) { bo->ext_map = NULL; errno = EINVAL; return NULL; }
+        }
+        *stride = bo->stride; *map_data = bo;
+        return (uint8_t*)bo->ext_map + (size_t)y * bo->stride + (size_t)x * bo->bpp;
+    }
     if (flags & GBM_BO_TRANSFER_READ)  u |= AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
     if (flags & GBM_BO_TRANSFER_WRITE) u |= AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
     if (!u || AHardwareBuffer_lock(bo->ahb, u, -1, NULL, &p) || !p) {
@@ -254,10 +329,23 @@ void* gbm_bo_map(struct gbm_bo* bo, uint32_t x, uint32_t y, uint32_t w, uint32_t
     return (uint8_t*)p + (size_t)y * bo->stride + (size_t)x * bo->bpp;
 }
 void gbm_bo_unmap(struct gbm_bo* bo, void* map_data) {
-    (void)map_data; AHardwareBuffer_unlock(bo->ahb, NULL);
+    (void)map_data;
+    if (bo->imported) {
+        if (bo->ext_map) { munmap(bo->ext_map, bo->ext_map_len); bo->ext_map = NULL; }
+        return;
+    }
+    AHardwareBuffer_unlock(bo->ahb, NULL);
 }
 int gbm_bo_write(struct gbm_bo* bo, const void* buf, size_t n) {
     void* p = NULL;
+    if (bo->imported) {
+        uint32_t st = 0; void* md = NULL;
+        p = gbm_bo_map(bo, 0, 0, bo->w, bo->h, GBM_BO_TRANSFER_WRITE, &st, &md);
+        if (!p) return -1;
+        memcpy(p, buf, n);
+        gbm_bo_unmap(bo, md);
+        return 0;
+    }
     if (AHardwareBuffer_lock(bo->ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &p) || !p)
         return -1;
     memcpy(p, buf, n);

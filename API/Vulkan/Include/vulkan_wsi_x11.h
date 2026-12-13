@@ -1300,15 +1300,13 @@ static void wsi_wl_release(wsi_swapchain* s) {
     if (!s->surf || s->surf->kind != WSI_WAYLAND) return;
     /* A compositor may still hold a buffer from the last commit. Freeing its
      * backing memory here would corrupt the frame it is reading. */
-    wsi_surface* sf = s->surf;
     uint64_t deadline = wsi_now_ns() + 250000000ull;
     int held = wsi_wl_presented(s);
-    if (held && sf->wl_sw) {
-        /* The last committed buffer stays attached until replaced. */
-        wl_surface_attach(sf->wl_sw, NULL, 0, 0);
-        wl_surface_commit(sf->wl_sw);
-        wl_display_flush(sf->wl_dpy);
-    }
+    /* Do not detach the old buffer here. A NULL attach+commit makes the
+     * compositor reset the xdg-surface configure state; the next swapchain's
+     * first buffer then arrives before a new configure and the connection is
+     * killed with XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER. Leave the last buffer
+     * attached until the new swapchain replaces it. */
     while (held && wsi_now_ns() < deadline) {
         if (wsi_wl_pump(s->surf, 10) < 0) break;
         held = wsi_wl_presented(s);

@@ -83,7 +83,13 @@ static drm_ahb_sink_fn g_sink; static void* g_sink_ud;
 static uint32_t g_last_fmt;
 
 /* Forward declarations */
+/* connector properties (drmModeObjectGetProperties / drmModeGetProperty) */
+#define CN_EDID_PROP 20
+#define CN_DPMS_PROP 21
+#define CN_LINK_PROP 22
+
 static int node_for(const char* prefix, const char* dflt, char* out, size_t n);
+static uint32_t edid_blob_id(void);
 static int fake_stat(const char* p, struct stat* st);
 int open(const char* p, int fl, ...);
 int openat(int dfd, const char* p, int fl, ...);
@@ -226,12 +232,14 @@ static char* dev_name_t(int t) {
     return r;
 }
 
-static bo_t* bo_get(uint32_t h) { return (h >= 1 && h <= MAX_BO && bos[h].ahb) ? &bos[h] : NULL; }
+static int bo_used(const bo_t* b) { return b->ahb != NULL || b->dmafd > 0; }
+static bo_t* bo_get(uint32_t h) { return (h >= 1 && h <= MAX_BO && bo_used(&bos[h])) ? &bos[h] : NULL; }
 /* own GEM handle or GBM key; called under mutex */
 static bo_t* bo_lookup(uint32_t h) {
     bo_t* b = bo_get(h);
     if (b) return b;
-    for (int i = 1; i <= MAX_BO; i++) if (bos[i].ahb && bos[i].foreign && bos[i].key == h) return &bos[i];
+    for (int i = 1; i <= MAX_BO; i++)
+        if (bo_used(&bos[i]) && bos[i].foreign && bos[i].key == h) return &bos[i];
     return NULL;
 }
 static fb_t* fb_get(uint32_t id) {
@@ -286,12 +294,14 @@ static int bo_close(uint32_t h) {
     memset(b, 0, sizeof *b);
     pthread_mutex_unlock(&mu);
     in_ahb = 1;
-    if (c.map) AHardwareBuffer_unlock(c.ahb, NULL);
-    AHardwareBuffer_release(c.ahb);
+    if (c.map && c.ahb) AHardwareBuffer_unlock(c.ahb, NULL);
+    if (c.ahb) AHardwareBuffer_release(c.ahb);
     in_ahb = 0;
     if (c.dmafd >= 0) close(c.dmafd);
     return 0;
 }
+static struct { AHardwareBuffer* ahb; uint32_t handle; } g_present_cache[16];
+
 /* libgbm_ahb calls these (dlsym RTLD_DEFAULT) so AddFB finds the bo by gbm_bo_get_handle().u32 */
 int drm_ahb_register(AHardwareBuffer* ahb, uint32_t key) {
     AHardwareBuffer_Desc d; AHardwareBuffer_describe(ahb, &d);
@@ -306,12 +316,46 @@ int drm_ahb_register(AHardwareBuffer* ahb, uint32_t key) {
     pthread_mutex_unlock(&mu);
     AHardwareBuffer_release(ahb); errno = ENOMEM; return -1;
 }
+/* Register an external dmabuf (GBM import path). The shim owns a dup of the
+ * fd; the returned handle is used as the GEM handle for AddFB. */
+int drm_ahb_register_fd(int fd, uint32_t w, uint32_t h, uint32_t stride, uint64_t modifier) {
+    (void)modifier;
+    if (fd < 0 || !w || !h || !stride) { errno = EINVAL; return -1; }
+    int dfd = (int)syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0);
+    if (dfd < 0) return -1;
+    struct stat st; memset(&st, 0, sizeof st);
+    if (fstat(dfd, &st)) { close(dfd); return -1; }
+    pthread_mutex_lock(&mu);
+    for (uint32_t i = 1; i <= MAX_BO; i++)
+        if (bo_used(&bos[i]) && bos[i].dmafd >= 0 && bos[i].dev == st.st_dev && bos[i].ino == st.st_ino) {
+            pthread_mutex_unlock(&mu);
+            close(dfd);
+            return (int)i;
+        }
+    for (uint32_t i = 1; i <= MAX_BO; i++) if (!bos[i].ahb && bos[i].dmafd <= 0) {
+        bos[i].ahb = NULL; bos[i].w = w; bos[i].h = h; bos[i].bpp = 32;
+        bos[i].pitch = stride; bos[i].dmafd = dfd; bos[i].dev = st.st_dev;
+        bos[i].ino = st.st_ino; bos[i].map = NULL; bos[i].key = i;
+        bos[i].foreign = 1;
+        pthread_mutex_unlock(&mu);
+        return (int)i;
+    }
+    pthread_mutex_unlock(&mu);
+    close(dfd);
+    errno = ENOMEM;
+    return -1;
+}
+void drm_ahb_unregister_fd(uint32_t handle) { bo_close(handle); }
+
 void drm_ahb_unregister(AHardwareBuffer* ahb) {
     uint32_t h = 0;
     pthread_mutex_lock(&mu);
     for (uint32_t i = 1; i <= MAX_BO; i++) if (bos[i].ahb == ahb && bos[i].foreign) { h = i; break; }
     pthread_mutex_unlock(&mu);
     if (h) bo_close(h);
+    for (int i = 0; i < 16; i++)
+        if (g_present_cache[i].ahb == ahb)
+            g_present_cache[i].ahb = NULL, g_present_cache[i].handle = 0;
 }
 
 static int prime_to_fd(uint32_t h, uint32_t flags, int* out) {
@@ -440,8 +484,134 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
     case DRM_IOCTL_GET_MAGIC:  ((struct drm_auth*)arg)->magic = 1; return 0;
     case DRM_IOCTL_AUTH_MAGIC: return 0;
     case DRM_IOCTL_SET_CLIENT_CAP: case DRM_IOCTL_SET_MASTER: case DRM_IOCTL_DROP_MASTER: return 0;
+    case DRM_IOCTL_WAIT_VBLANK: {
+        union drm_wait_vblank* v = arg;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        v->reply.type = 0; /* relative */
+        v->reply.sequence = ++vseq;
+        v->reply.tval_sec = (uint32_t)ts.tv_sec;
+        v->reply.tval_usec = (uint32_t)(ts.tv_nsec / 1000);
+        return 0;
+    }
     }
     errno = ENOTTY; return -1;
+}
+
+/* libdrm 2.4.125 symbols used by KWin's DRM backend. The fake KMS has one
+ * CRTC and no leases; provide compatible no-ops. */
+int drmModeCloseFB(int fd, uint32_t buffer_id) { (void)fd; (void)buffer_id; return 0; }
+uint32_t drmModeConnectorGetPossibleCrtcs(int fd, const drmModeConnector* c) {
+    (void)fd; (void)c; return 1;
+}
+int drmModeCrtcSetGamma(int fd, uint32_t crtc, uint32_t size,
+        const uint16_t* r, const uint16_t* g, const uint16_t* b) {
+    (void)fd; (void)crtc; (void)size; (void)r; (void)g; (void)b; return 0;
+}
+bool drmModeFormatModifierBlobIterNext(const drmModePropertyBlobRes* blob,
+        drmModeFormatModifierIterator* it) { (void)blob; (void)it; return false; }
+drmModeLesseeListPtr drmModeListLessees(int fd) {
+    (void)fd;
+    drmModeLesseeListPtr p = calloc(1, sizeof *p);
+    return p;
+}
+int drmModeObjectSetProperty(int fd, uint32_t obj, uint32_t type,
+        uint32_t prop, uint64_t val) {
+    (void)fd; (void)obj; (void)type; (void)prop; (void)val; return 0;
+}
+int drmModeRevokeLease(int fd, uint32_t id) { (void)fd; (void)id; errno = ENOSYS; return -1; }
+
+/* libdrm's vblank helper. The fake node answers immediately; a real fd keeps
+ * the normal ioctl path. */
+int drmWaitVBlank(int fd, drmVBlankPtr v) {
+    if (!v) { errno = EINVAL; return -1; }
+    if (!is_ours(fd))
+        return ioctl(fd, DRM_IOCTL_WAIT_VBLANK, v);
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    v->reply.type = DRM_VBLANK_RELATIVE;
+    v->reply.sequence = ++vseq;
+    v->reply.tval_sec = (uint32_t)ts.tv_sec;
+    v->reply.tval_usec = (uint32_t)(ts.tv_nsec / 1000);
+    return 0;
+}
+
+/* ---- libdrm convenience wrappers (wlroots links these) ---- */
+int drmModeCreateDumbBuffer(int fd, uint32_t width, uint32_t height, uint32_t bpp,
+        uint32_t flags, uint32_t* handle, uint32_t* pitch, uint64_t* size) {
+    if (!handle || !width || !height) { errno = EINVAL; return -EINVAL; }
+    struct drm_mode_create_dumb c;
+    memset(&c, 0, sizeof c);
+    c.width = width; c.height = height; c.bpp = bpp; c.flags = flags;
+    if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &c)) return -errno;
+    *handle = c.handle;
+    if (pitch) *pitch = c.pitch;
+    if (size) *size = c.size;
+    return 0;
+}
+int drmModeMapDumbBuffer(int fd, uint32_t handle, uint64_t* offset) {
+    if (!offset) { errno = EINVAL; return -EINVAL; }
+    struct drm_mode_map_dumb m;
+    memset(&m, 0, sizeof m);
+    m.handle = handle;
+    if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m)) return -errno;
+    *offset = m.offset;
+    return 0;
+}
+int drmModeDestroyDumbBuffer(int fd, uint32_t handle) {
+    struct drm_mode_destroy_dumb d;
+    memset(&d, 0, sizeof d);
+    d.handle = handle;
+    if (drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d)) return -errno;
+    return 0;
+}
+/* Leases are not meaningful for a userspace virtual device. */
+int drmModeCreateLease(int fd, const uint32_t* objects, int num_objects, int flags,
+        uint32_t* lessee_id) {
+    (void)fd; (void)objects; (void)num_objects; (void)flags; (void)lessee_id;
+    errno = ENOSYS;
+    return -1;
+}
+
+static int present(uint32_t fb_id);
+/* Present an AHardwareBuffer through the fake KMS path. Used by WSI layers
+ * (Vulkan display surface) that only know the AHB, not a libdrm fb. */
+int drm_ahb_present(AHardwareBuffer* ahb, uint32_t w, uint32_t h, uint32_t fourcc) {
+    static int fd = -2;
+    static uint32_t prev_fb;
+    if (!ahb) { errno = EINVAL; return -1; }
+    if (fd == -2) fd = dev_open(DRM_NODE_PRIMARY);
+    if (fd < 0) return -1;
+
+    AHardwareBuffer_Desc d;
+    AHardwareBuffer_describe(ahb, &d);
+    if (!w) w = d.width;
+    if (!h) h = d.height;
+    uint32_t pitch = d.stride * 4;
+    /* Register the AHB as a foreign bo so AddFB can find it by handle. Keep a
+     * small cache because a swapchain presents the same images repeatedly. */
+    uint32_t handle = 0;
+    for (int i = 0; i < 16; i++)
+        if (g_present_cache[i].ahb == ahb) { handle = g_present_cache[i].handle; break; }
+    if (!handle) {
+        int h = drm_ahb_register(ahb, (uint32_t)(uintptr_t)ahb);
+        if (h < 0) return -1;
+        handle = (uint32_t)h;
+        for (int i = 0; i < 16; i++)
+            if (!g_present_cache[i].ahb) {
+                g_present_cache[i].ahb = ahb; g_present_cache[i].handle = handle; break;
+            }
+    }
+
+    uint32_t hs[4] = { handle }, ps[4] = { pitch }, os[4] = { 0 };
+    uint64_t mods[4] = { DRM_FORMAT_MOD_LINEAR };
+    uint32_t fb = 0;
+    if (drmModeAddFB2WithModifiers(fd, w, h, fourcc ? fourcc : DRM_FORMAT_XRGB8888,
+                                   hs, ps, os, mods, &fb, 0)) {
+        return -1;
+    }
+    int r = present(fb);
+    if (prev_fb) drmModeRmFB(fd, prev_fb);
+    prev_fb = fb;
+    return r;
 }
 
 /* ---- mmap for dumb buffers (requires LD_PRELOAD) ---- */
@@ -517,7 +687,43 @@ drmModeConnectorPtr drmModeGetConnector(int fd, uint32_t id) {
     c->count_modes = 1; c->modes = malloc(sizeof g_mode);
     if (c->modes) memcpy(c->modes, &g_mode, sizeof g_mode);
     c->count_encoders = 1; c->encoders = one_id(ENC_ID);
+    /* EDID is exposed as an empty blob (value 0 = none); DPMS is On and the
+     * link is Good, which is what a compositor needs on a virtual output. */
+    c->count_props = 3;
+    c->props = calloc(3, sizeof(uint32_t));
+    c->prop_values = calloc(3, sizeof(uint64_t));
+    if (c->props && c->prop_values) {
+        c->props[0] = CN_EDID_PROP; c->prop_values[0] = edid_blob_id();
+        c->props[1] = CN_DPMS_PROP; c->prop_values[1] = 0;
+        c->props[2] = CN_LINK_PROP; c->prop_values[2] = 0;
+    }
     return c;
+}
+const char* drmModeGetConnectorTypeName(uint32_t t) {
+    switch (t) {
+    case DRM_MODE_CONNECTOR_Unknown: return "Unknown";
+    case DRM_MODE_CONNECTOR_VGA: return "VGA";
+    case DRM_MODE_CONNECTOR_DVII: return "DVI-I";
+    case DRM_MODE_CONNECTOR_DVID: return "DVI-D";
+    case DRM_MODE_CONNECTOR_DVIA: return "DVI-A";
+    case DRM_MODE_CONNECTOR_Composite: return "Composite";
+    case DRM_MODE_CONNECTOR_SVIDEO: return "SVIDEO";
+    case DRM_MODE_CONNECTOR_LVDS: return "LVDS";
+    case DRM_MODE_CONNECTOR_Component: return "Component";
+    case DRM_MODE_CONNECTOR_9PinDIN: return "9PinDIN";
+    case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
+    case DRM_MODE_CONNECTOR_HDMIA: return "HDMI-A";
+    case DRM_MODE_CONNECTOR_HDMIB: return "HDMI-B";
+    case DRM_MODE_CONNECTOR_TV: return "TV";
+    case DRM_MODE_CONNECTOR_eDP: return "eDP";
+    case DRM_MODE_CONNECTOR_VIRTUAL: return "Virtual";
+    case DRM_MODE_CONNECTOR_DSI: return "DSI";
+    case DRM_MODE_CONNECTOR_DPI: return "DPI";
+#ifdef DRM_MODE_CONNECTOR_WRITEBACK
+    case DRM_MODE_CONNECTOR_WRITEBACK: return "Writeback";
+#endif
+    default: return "Unknown";
+    }
 }
 drmModeConnectorPtr drmModeGetConnectorCurrent(int fd, uint32_t id) { return drmModeGetConnector(fd, id); }
 void drmModeFreeConnector(drmModeConnectorPtr c) {
@@ -550,7 +756,24 @@ void drmModeFreeCrtc(drmModeCrtcPtr c) { free(c); }
 int drmModeAddFB2WithModifiers(int fd, uint32_t w, uint32_t h, uint32_t fmt, const uint32_t hs[4],
         const uint32_t pitches[4], const uint32_t offs[4], const uint64_t mods[4],
         uint32_t* id, uint32_t flags) {
-    (void)fd; (void)offs; (void)mods; (void)flags;
+    (void)fd; (void)flags;
+    /* The AHB backing is a single 32-bit plane, linear/undefined modifier and
+     * no offset. Reject anything else instead of silently importing the wrong
+     * memory. */
+    if (!id || w == 0 || h == 0 || !hs || !pitches || !hs[0]) {
+        errno = EINVAL; return -1;
+    }
+    if (fmt != DRM_FORMAT_XRGB8888 && fmt != DRM_FORMAT_ARGB8888 &&
+        fmt != DRM_FORMAT_XBGR8888 && fmt != DRM_FORMAT_ABGR8888) {
+        errno = EINVAL; return -1;
+    }
+    if (pitches[0] < w * 4) { errno = EINVAL; return -1; }
+    if ((offs && offs[0]) || (mods && mods[0] != DRM_FORMAT_MOD_LINEAR &&
+                              mods[0] != DRM_FORMAT_MOD_INVALID)) {
+        errno = EINVAL; return -1;
+    }
+    for (int i = 1; i < 4; i++)
+        if (hs[i] || pitches[i] || (offs && offs[i])) { errno = EINVAL; return -1; }
     pthread_mutex_lock(&mu);
     int r = -1;
     bo_t* bb = bo_lookup(hs[0]);
@@ -608,7 +831,8 @@ static int present(uint32_t fb_id) {
     bo_t* b = f ? bo_get(f->handle) : NULL;
     if (b) { ahb = b->ahb; w = b->w; h = b->h; crtc_fb = fb_id; g_last_fmt = f->fmt; }
     pthread_mutex_unlock(&mu);
-    if (!ahb) { errno = ENOENT; return -1; }
+    if (!b) { errno = ENOENT; return -1; }
+    if (!ahb) return 0;             /* fd-backed import: no AHB for the sink */
     sink_autoload();
     if (g_sink) g_sink(ahb, w, h, g_sink_ud);
     return 0;
@@ -878,7 +1102,8 @@ int fstat(int fd, struct stat* st) {
 #define PLANE_ID 4
 
 enum { PL_TYPE = 10, PL_FB, PL_CRTC, PL_SX, PL_SY, PL_SW, PL_SH, PL_CX, PL_CY, PL_CW, PL_CH,
-       CR_ACTIVE, CR_MODE, CN_CRTC };
+       PL_IN_FORMATS, PL_ZPOS, PL_ALPHA, PL_ROTATION, PL_BLEND,
+       CR_ACTIVE, CR_MODE, CN_CRTC, CN_EDID, CN_DPMS, CN_LINK };
 typedef struct { uint32_t id; const char* name; uint32_t flags; uint64_t lo, hi; } pdef_t;
 static const pdef_t pdefs[] = {
     { PL_TYPE, "type",   DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE, 0, 0 },
@@ -892,16 +1117,134 @@ static const pdef_t pdefs[] = {
     { PL_CY,   "CRTC_Y", DRM_MODE_PROP_SIGNED_RANGE, (uint64_t)(int64_t)INT32_MIN, INT32_MAX },
     { PL_CW,   "CRTC_W", DRM_MODE_PROP_RANGE, 0, INT32_MAX },
     { PL_CH,   "CRTC_H", DRM_MODE_PROP_RANGE, 0, INT32_MAX },
+    { PL_IN_FORMATS, "IN_FORMATS", DRM_MODE_PROP_BLOB, 0, 0 },
+    { PL_ZPOS, "zpos",   DRM_MODE_PROP_RANGE, 0, 1 },
+    { PL_ALPHA, "alpha", DRM_MODE_PROP_RANGE, 0, 0xffff },
+    { PL_ROTATION, "rotation", DRM_MODE_PROP_BITMASK, 0, 15 },
+    { PL_BLEND, "pixel blend mode", DRM_MODE_PROP_ENUM, 0, 2 },
     { CR_ACTIVE, "ACTIVE",  DRM_MODE_PROP_RANGE, 0, 1 },
     { CR_MODE,   "MODE_ID", DRM_MODE_PROP_BLOB, 0, 0 },
     { CN_CRTC,   "CRTC_ID", DRM_MODE_PROP_OBJECT, DRM_MODE_OBJECT_CRTC, 0 },
+    { CN_EDID,   "EDID",    DRM_MODE_PROP_BLOB, 0, 0 },
+    { CN_DPMS,   "DPMS",    DRM_MODE_PROP_ENUM, 0, 3 },
+    { CN_LINK,   "link-status", DRM_MODE_PROP_ENUM, 0, 1 },
 };
 
 typedef struct {
     uint32_t fb, crtc, sx, sy, sw, sh, cw, ch; int32_t cx, cy;
-    uint32_t active, mode, conn_crtc;
+    uint32_t active, mode, conn_crtc, conn_dpms;
+    uint32_t zpos, alpha, rotation, blend;
 } kms_t;
-static kms_t kms;
+static kms_t kms = { .alpha = 0xffff, .rotation = 1 };
+static uint32_t g_informats_id;
+static uint32_t g_edid_id;
+
+/* 128-byte EDID base block for the virtual output. One detailed timing
+ * descriptor matches g_mode, plus monitor-range and product-name descriptors. */
+static void edid_put_dtd(uint8_t* d, const drmModeModeInfo* m, uint32_t hmm, uint32_t vmm,
+                         uint8_t flags) {
+    uint32_t pc = m->clock / 10;                 /* EDID: 10 kHz units */
+    uint32_t hblank = m->htotal - m->hdisplay;
+    uint32_t vblank = m->vtotal - m->vdisplay;
+    uint32_t hso = m->hsync_start - m->hdisplay;
+    uint32_t hsp = m->hsync_end - m->hsync_start;
+    uint32_t vso = m->vsync_start - m->vdisplay;
+    uint32_t vsp = m->vsync_end - m->vsync_start;
+    d[0] = pc & 0xff; d[1] = (pc >> 8) & 0xff;
+    d[2] = m->hdisplay & 0xff; d[3] = hblank & 0xff;
+    d[4] = ((m->hdisplay >> 8) & 0xf) << 4 | ((hblank >> 8) & 0xf);
+    d[5] = m->vdisplay & 0xff; d[6] = vblank & 0xff;
+    d[7] = ((m->vdisplay >> 8) & 0xf) << 4 | ((vblank >> 8) & 0xf);
+    d[8] = hso & 0xff; d[9] = hsp & 0xff;
+    d[10] = ((vso & 0xf) << 4) | (vsp & 0xf);
+    d[11] = ((hso >> 8) & 0x3) << 6 | ((hsp >> 8) & 0x3) << 4 |
+            ((vso >> 4) & 0x3) << 2 | ((vsp >> 4) & 0x3);
+    d[12] = hmm & 0xff; d[13] = vmm & 0xff;
+    d[14] = ((hmm >> 8) & 0xf) << 4 | ((vmm >> 8) & 0xf);
+    d[15] = 0; d[16] = 0; d[17] = flags;
+}
+static uint32_t edid_blob_id(void) {
+    if (g_edid_id) return g_edid_id;
+    mode_init();
+    const drmModeModeInfo* m = &g_mode;
+    uint32_t hmm = m->hdisplay * 254 / 4200;
+    uint32_t vmm = m->vdisplay * 254 / 4200;
+    if (!hmm) hmm = 1;
+    if (!vmm) vmm = 1;
+    uint8_t e[128];
+    memset(e, 0, sizeof e);
+    static const uint8_t hdr[8] = { 0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00 };
+    memcpy(e, hdr, 8);
+    uint16_t man = (1u << 10) | (8u << 5) | 2u;      /* "AHB" */
+    e[8] = man >> 8; e[9] = man & 0xff;
+    e[10] = 0x01; e[11] = 0x00;                      /* product 0x0001 */
+    e[12] = 0x04; e[13] = 0x03; e[14] = 0x02; e[15] = 0x01;
+    e[16] = 1; e[17] = 36;                            /* week 1, 2026 */
+    e[18] = 1; e[19] = 4;                             /* EDID 1.4 */
+    e[20] = 0xa5;                                     /* digital, 8 bpc, DP */
+    e[21] = hmm & 0xff; e[22] = vmm & 0xff;
+    e[23] = 120;                                      /* gamma 2.2 */
+    e[24] = 0x0a;                                     /* RGB, preferred timing */
+    static const uint8_t chroma[10] = { 0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54 };
+    memcpy(e + 25, chroma, sizeof chroma);
+    for (int i = 38; i < 54; i += 2) { e[i] = 0x01; e[i + 1] = 0x01; }
+    edid_put_dtd(e + 54, m, hmm, vmm, 0x1a);
+    /* monitor range limits */
+    {
+        uint8_t* d = e + 72;
+        uint32_t hrate = (m->htotal && m->vtotal) ? (uint32_t)((uint64_t)m->vtotal * (m->vrefresh ? m->vrefresh : 60) / 1000) : 144;
+        if (!hrate) hrate = 144;
+        d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0xfd; d[4] = 0;
+        d[5] = 50; d[6] = 75; d[7] = 30; d[8] = hrate > 255 ? 255 : hrate;
+        d[9] = (m->clock / 10000) > 255 ? 255 : (m->clock / 10000);
+        d[10] = 0x01;
+        memset(d + 11, 0x0a, 7);
+    }
+    /* product name */
+    {
+        uint8_t* d = e + 90;
+        static const char name[] = "AHB";
+        d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0xfc; d[4] = 0;
+        memset(d + 5, 0x20, 13);
+        memcpy(d + 5, name, sizeof name - 1);
+        d[17] = 0x0a;
+    }
+    /* dummy descriptor */
+    e[108] = 0; e[109] = 0; e[110] = 0; e[111] = 0x10; e[112] = 0;
+    memset(e + 113, 0x0a, 4); memset(e + 117, 0x20, 9);
+    e[126] = 0;                                       /* no extensions */
+    uint8_t sum = 0;
+    for (int i = 0; i < 127; i++) sum += e[i];
+    e[127] = (uint8_t)(0x100 - sum);
+    uint32_t id = 0;
+    if (drmModeCreatePropertyBlob(-1, e, sizeof e, &id) == 0) g_edid_id = id;
+    return g_edid_id;
+}
+
+/* IN_FORMATS blob: the formats the plane can scan out, with LINEAR only. */
+static void informats_init(void) {
+    if (g_informats_id) return;
+    struct __attribute__((packed)) {
+        struct drm_format_modifier_blob hdr;
+        uint32_t formats[4];
+        struct drm_format_modifier mod[1];
+    } b;
+    memset(&b, 0, sizeof b);
+    b.hdr.version = FORMAT_BLOB_CURRENT;
+    b.hdr.count_formats = 4;
+    b.hdr.formats_offset = sizeof(struct drm_format_modifier_blob);
+    b.hdr.count_modifiers = 1;
+    b.hdr.modifiers_offset = sizeof(struct drm_format_modifier_blob) + sizeof b.formats;
+    b.formats[0] = DRM_FORMAT_XRGB8888;
+    b.formats[1] = DRM_FORMAT_ARGB8888;
+    b.formats[2] = DRM_FORMAT_XBGR8888;
+    b.formats[3] = DRM_FORMAT_ABGR8888;
+    b.mod[0].formats = 0xf;                 /* all four low bits */
+    b.mod[0].offset = 0;
+    b.mod[0].modifier = DRM_FORMAT_MOD_LINEAR;
+    uint32_t id = 0;
+    if (drmModeCreatePropertyBlob(-1, &b, sizeof b, &id) == 0) g_informats_id = id;
+}
 
 static uint64_t kget(const kms_t* k, uint32_t id) {
     switch (id) {
@@ -911,8 +1254,16 @@ static uint64_t kget(const kms_t* k, uint32_t id) {
     case PL_SW: return k->sw;   case PL_SH: return k->sh;
     case PL_CX: return (uint64_t)(int64_t)k->cx; case PL_CY: return (uint64_t)(int64_t)k->cy;
     case PL_CW: return k->cw;   case PL_CH: return k->ch;
+    case PL_IN_FORMATS: return g_informats_id;
+    case PL_ZPOS: return k->zpos;
+    case PL_ALPHA: return k->alpha;
+    case PL_ROTATION: return k->rotation;
+    case PL_BLEND: return k->blend;
     case CR_ACTIVE: return k->active; case CR_MODE: return k->mode;
     case CN_CRTC: return k->conn_crtc;
+    case CN_EDID: return g_edid_id;
+    case CN_DPMS: return k->conn_dpms;      /* 0 = On */
+    case CN_LINK: return 0;                 /* 0 = Good */
     }
     return 0;
 }
@@ -923,16 +1274,25 @@ static int kset(kms_t* k, uint32_t id, uint64_t v) {
     case PL_SW: k->sw = (uint32_t)v; return 0;   case PL_SH: k->sh = (uint32_t)v; return 0;
     case PL_CX: k->cx = (int32_t)(int64_t)v; return 0; case PL_CY: k->cy = (int32_t)(int64_t)v; return 0;
     case PL_CW: k->cw = (uint32_t)v; return 0;   case PL_CH: k->ch = (uint32_t)v; return 0;
+    case PL_ZPOS: if (v > 1) return -1; k->zpos = (uint32_t)v; return 0;
+    case PL_ALPHA: if (v > 0xffff) return -1; k->alpha = (uint32_t)v; return 0;
+    case PL_ROTATION:
+        if (!v || (v & ~15u)) return -1; k->rotation = (uint32_t)v; return 0;
+    case PL_BLEND: if (v > 2) return -1; k->blend = (uint32_t)v; return 0;
+    case PL_IN_FORMATS: return -1;          /* read-only */
     case CR_ACTIVE: k->active = (uint32_t)v; return 0; case CR_MODE: k->mode = (uint32_t)v; return 0;
     case CN_CRTC: k->conn_crtc = (uint32_t)v; return 0;
+    case CN_DPMS: if (v > 3) return -1; k->conn_dpms = (uint32_t)v; return 0;
+    case CN_LINK: if (v > 1) return -1; return 0;
+    case CN_EDID: return -1;                /* read-only */
     }
     return -1; /* including "type" (immutable) */
 }
 static int obj_props(uint32_t obj, uint32_t* ids) {
     int n = 0;
-    if (obj == PLANE_ID) for (uint32_t p = PL_TYPE; p <= PL_CH; p++) ids[n++] = p;
+    if (obj == PLANE_ID) for (uint32_t p = PL_TYPE; p <= PL_BLEND; p++) ids[n++] = p;
     else if (obj == CRTC_ID) { ids[n++] = CR_ACTIVE; ids[n++] = CR_MODE; }
-    else if (obj == CONN_ID) ids[n++] = CN_CRTC;
+    else if (obj == CONN_ID) { ids[n++] = CN_CRTC; ids[n++] = CN_EDID; ids[n++] = CN_DPMS; ids[n++] = CN_LINK; }
     else if (obj != ENC_ID) return -1;
     return n;
 }
@@ -983,6 +1343,8 @@ void drmModeFreePropertyBlob(drmModePropertyBlobPtr b) { if (b) { free(b->data);
 /* ---- properties ---- */
 drmModeObjectPropertiesPtr drmModeObjectGetProperties(int fd, uint32_t obj, uint32_t type) {
     (void)type;
+    if (obj == PLANE_ID) informats_init();
+    if (obj == CONN_ID) edid_blob_id();
     uint32_t ids[16];
     int n = is_kms(fd) ? obj_props(obj, ids) : -1;
     if (n < 0) { errno = ENOENT; return NULL; }
@@ -1007,10 +1369,22 @@ drmModePropertyPtr drmModeGetProperty(int fd, uint32_t id) {
     if (!p) return NULL;
     p->prop_id = id; p->flags = d->flags;
     snprintf(p->name, sizeof p->name, "%s", d->name);
-    if (d->flags & DRM_MODE_PROP_ENUM) {
-        static const char* en[3] = { "Overlay", "Primary", "Cursor" };
-        p->count_enums = 3; p->enums = calloc(3, sizeof *p->enums);
-        for (int i = 0; i < 3 && p->enums; i++) { p->enums[i].value = i; snprintf(p->enums[i].name, sizeof p->enums[i].name, "%s", en[i]); }
+    if (d->flags & (DRM_MODE_PROP_ENUM | DRM_MODE_PROP_BITMASK)) {
+        static const char* ptype[3] = { "Overlay", "Primary", "Cursor" };
+        static const char* dpms[4] = { "On", "StandBy", "Suspend", "Off" };
+        static const char* link[2] = { "Good", "Bad" };
+        static const char* rot[4] = { "rotate-0", "rotate-90", "rotate-180", "rotate-270" };
+        static const char* blend[3] = { "Pre-multiplied", "Coverage", "None" };
+        const char* const* en = ptype; int ne = 3;
+        if (id == CN_DPMS) { en = dpms; ne = 4; }
+        else if (id == CN_LINK) { en = link; ne = 2; }
+        else if (id == PL_ROTATION) { en = rot; ne = 4; }
+        else if (id == PL_BLEND) { en = blend; ne = 3; }
+        p->count_enums = ne; p->enums = calloc(ne, sizeof *p->enums);
+        for (int i = 0; i < ne && p->enums; i++) {
+            p->enums[i].value = (uint32_t)i;
+            snprintf(p->enums[i].name, sizeof p->enums[i].name, "%s", en[i]);
+        }
     } else if (!(d->flags & DRM_MODE_PROP_BLOB)) {
         p->count_values = (d->flags & DRM_MODE_PROP_OBJECT) ? 1 : 2;
         p->values = calloc(2, sizeof(uint64_t));
@@ -1046,6 +1420,38 @@ drmModePlanePtr drmModeGetPlane(int fd, uint32_t id) {
     return p;
 }
 void drmModeFreePlane(drmModePlanePtr p) { if (p) { free(p->formats); free(p); } }
+int drmModeSetPlane(int fd, uint32_t plane_id, uint32_t crtc_id, uint32_t fb_id,
+        uint32_t flags, int32_t crtc_x, int32_t crtc_y, uint32_t crtc_w, uint32_t crtc_h,
+        uint32_t src_x, uint32_t src_y, uint32_t src_w, uint32_t src_h) {
+    (void)flags;
+    if (!is_kms(fd) || plane_id != PLANE_ID || (crtc_id && crtc_id != CRTC_ID)) {
+        errno = EINVAL; return -1;
+    }
+    pthread_mutex_lock(&mu);
+    kms.crtc = crtc_id; kms.fb = fb_id;
+    kms.cx = crtc_x; kms.cy = crtc_y; kms.cw = crtc_w; kms.ch = crtc_h;
+    kms.sx = src_x; kms.sy = src_y; kms.sw = src_w; kms.sh = src_h;
+    pthread_mutex_unlock(&mu);
+    if (!fb_id) return 0;
+    return present(fb_id);
+}
+/* Cursor planes are not emulated; accept the calls so compositors can fall
+ * back to rendering the cursor in their scene graph. */
+int drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h) {
+    (void)bo; (void)w; (void)h;
+    if (!is_kms(fd) || crtc != CRTC_ID) { errno = EINVAL; return -1; }
+    return 0;
+}
+int drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h,
+        int32_t hot_x, int32_t hot_y) {
+    (void)hot_x; (void)hot_y;
+    return drmModeSetCursor(fd, crtc, bo, w, h);
+}
+int drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) {
+    (void)x; (void)y;
+    if (!is_kms(fd) || crtc != CRTC_ID) { errno = EINVAL; return -1; }
+    return 0;
+}
 
 /* ---- atomic ---- */
 struct _drmModeAtomicReq { int n, cap; struct { uint32_t obj, prop; uint64_t val; }* e; };
@@ -1124,7 +1530,7 @@ drmVersionPtr drmGetLibVersion(int fd) {
     (void)fd;
     drmVersionPtr v = calloc(1, sizeof *v);
     if (!v) return NULL;
-    v->version_major = 1; v->version_minor = 4; v->version_patchlevel = 0;
+    v->version_major = 2; v->version_minor = 4; v->version_patchlevel = 125;
     return v;
 }
 

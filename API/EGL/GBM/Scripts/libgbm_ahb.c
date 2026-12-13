@@ -179,6 +179,15 @@ int gbm_device_is_format_supported(struct gbm_device* d, uint32_t f, uint32_t fl
 int gbm_device_get_format_modifier_plane_count(struct gbm_device* d, uint32_t f, uint64_t m) {
     (void)d; (void)f; (void)m; return 1;
 }
+char* gbm_format_get_name(uint32_t format, struct gbm_format_name_desc* desc) {
+    if (!desc) return NULL;
+    for (int i = 0; i < 4; i++) {
+        char c = (char)((format >> (8 * i)) & 0xff);
+        desc->name[i] = (c >= 32 && c < 127) ? c : '?';
+    }
+    desc->name[4] = 0;
+    return desc->name;
+}
 
 /* ---------- bo ---------- */
 struct gbm_bo* gbm_bo_create(struct gbm_device* d, uint32_t w, uint32_t h,
@@ -241,8 +250,7 @@ void gbm_bo_destroy(struct gbm_bo* bo) {
         return;
     }
     if (drm_unreg) drm_unreg(bo->ahb);   /* DRM-AHB */
-    AHardwareBuffer_release(bo->ahb);
-      bo_unreg(bo);
+    bo_unreg(bo);
     AHardwareBuffer_release(bo->ahb);
     free(bo);
 }

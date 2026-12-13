@@ -178,7 +178,7 @@ static struct {
 
 #define WSI_SURF_MAGIC 0x57534958u
 
-typedef enum { WSI_XCB = 0, WSI_HEADLESS = 1, WSI_WAYLAND = 2, WSI_WIN32 = 3 } wsi_kind;
+typedef enum { WSI_XCB = 0, WSI_HEADLESS = 1, WSI_WAYLAND = 2, WSI_WIN32 = 3, WSI_DISPLAY = 4 } wsi_kind;
 
 typedef struct {
     uint32_t          magic;
@@ -197,6 +197,7 @@ typedef struct {
     struct zwp_linux_dmabuf_feedback_v1* feedback;
     uint32_t  dmabuf_ver;
     int       dmabuf_ok, have_linear, feedback_done;
+    uint32_t  disp_w, disp_h;
     uint32_t  mod_hi, mod_lo;
     struct wl_callback*         frame_cb;
     int       frame_pending;
@@ -575,7 +576,9 @@ static VkResult VKAPI_CALL wsi_GetPDSurfaceCapabilitiesKHR(VkPhysicalDevice pd,
     if (!s) return VK_ERROR_SURFACE_LOST_KHR;
 
     VkExtent2D e;
-    if (s->kind == WSI_HEADLESS || s->kind == WSI_WAYLAND) {
+    if (s->kind == WSI_DISPLAY) {
+        e = (VkExtent2D){ s->disp_w, s->disp_h };
+    } else if (s->kind == WSI_HEADLESS || s->kind == WSI_WAYLAND) {
         e = (VkExtent2D){ 0xFFFFFFFFu, 0xFFFFFFFFu };
 #ifndef _WIN32
     } else if (s->kind == WSI_XCB) {
@@ -658,6 +661,8 @@ static void wsi_setup(wsi_swapchain* s, VkDevice dev, const VkSwapchainCreateInf
 
     s->mode = getenv("VULKAN_NOVSYNC") ? VK_PRESENT_MODE_IMMEDIATE_KHR : ci->presentMode;
     s->base = s->ext;
+    if (s->surf && s->surf->kind == WSI_DISPLAY)
+        s->base = (VkExtent2D){ s->surf->disp_w, s->surf->disp_h };
 #ifndef _WIN32
     s->wfd  = -1;
     if (s->surf && s->surf->kind == WSI_XCB) {
@@ -739,9 +744,12 @@ static void wsi_shm_free(wsi_swapchain* s) {
 }
 #endif
 
+static void wsi_display_release(wsi_swapchain* s);
+
 static void wsi_release(wsi_swapchain* s) {
     VkDevice d = s->dev;
     w.DeviceWaitIdle(d);
+    if (s->surf && s->surf->kind == WSI_DISPLAY) wsi_display_release(s);
 #ifndef _WIN32
     wsi_shm_free(s);
     if (s->gck_pending) {
@@ -1548,7 +1556,7 @@ static VkResult wsi_build_zc(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* c
     if (!g_zc_ok) return VK_ERROR_FEATURE_NOT_PRESENT;
     if (s->surf->kind == WSI_WAYLAND) {
         if (!s->surf->dmabuf_ok) return VK_ERROR_FEATURE_NOT_PRESENT;
-    } else {
+    } else if (s->surf->kind != WSI_DISPLAY) {
         xcb_connection_t* cn = s->surf->conn;
         xcb_dri3_query_version_reply_t* dv =
             xcb_dri3_query_version_reply(cn, xcb_dri3_query_version(cn, 1, 0), NULL);
@@ -1594,19 +1602,21 @@ static VkResult wsi_build_zc(wsi_swapchain* s, const VkSwapchainCreateInfoKHR* c
         const wsi_nh_t* nh = g_ahb.nh(s->ahb[i]);
         if (!nh) return VK_ERROR_INITIALIZATION_FAILED;
 
-        for (int k = 0; k < nh->numFds && !WSI_HAS_BUF(s, i); k++) {
-            off_t real = lseek(nh->data[k], 0, SEEK_END);
-            lseek(nh->data[k], 0, SEEK_SET);
-            if (wsi_dbg_enabled())
-                fprintf(stderr, "vulkan_debug: ahb fd[%d] size=%lld linear_need=%llu\n",
-                        k, (long long)real,
-                        (unsigned long long)got.stride * 4 * got.height);
-            if (real <= 0) continue;
-            int fd = dup(nh->data[k]);
-            if (fd < 0) continue;
-            wsi_import_fd(s, i, fd, (size_t)real, got.stride * 4);
+        if (s->surf->kind != WSI_DISPLAY) {
+            for (int k = 0; k < nh->numFds && !WSI_HAS_BUF(s, i); k++) {
+                off_t real = lseek(nh->data[k], 0, SEEK_END);
+                lseek(nh->data[k], 0, SEEK_SET);
+                if (wsi_dbg_enabled())
+                    fprintf(stderr, "vulkan_debug: ahb fd[%d] size=%lld linear_need=%llu\n",
+                            k, (long long)real,
+                            (unsigned long long)got.stride * 4 * got.height);
+                if (real <= 0) continue;
+                int fd = dup(nh->data[k]);
+                if (fd < 0) continue;
+                wsi_import_fd(s, i, fd, (size_t)real, got.stride * 4);
+            }
+            if (!WSI_HAS_BUF(s, i)) return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (!WSI_HAS_BUF(s, i)) return VK_ERROR_INITIALIZATION_FAILED;
 
         VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
             .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
@@ -2033,6 +2043,34 @@ static void wsi_signal_present_fence(VkQueue q, VkFence f) {
     w.QueueSubmit(q, 1, &si, f);
 }
 
+typedef int (*wsi_drm_present_fn)(AHardwareBuffer*, uint32_t, uint32_t, uint32_t);
+static wsi_drm_present_fn wsi_drm_present_sym(void) {
+    static int tried;
+    static wsi_drm_present_fn fn;
+    if (tried) return fn;
+    tried = 1;
+    void* h = shim_dlopen("libdrm.so.2", RTLD_NOW);
+    if (!h) h = shim_dlopen("libdrm.so", RTLD_NOW);
+    if (h) fn = (wsi_drm_present_fn)shim_dlsym(h, "drm_ahb_present");
+    if (!fn && wsi_dbg_enabled())
+        fprintf(stderr, "vulkan_debug: display present needs libdrm_ahb (drm_ahb_present)\n");
+    return fn;
+}
+static void wsi_display_release(wsi_swapchain* s) {
+    void* h = shim_dlopen("libdrm.so.2", RTLD_NOW);
+    if (!h) h = shim_dlopen("libdrm.so", RTLD_NOW);
+    void (*un)(AHardwareBuffer*) = h ? (void (*)(AHardwareBuffer*))
+        shim_dlsym(h, "drm_ahb_unregister") : NULL;
+    if (!un) return;
+    for (uint32_t i = 0; i < s->n; i++) if (s->ahb[i]) un(s->ahb[i]);
+}
+static void wsi_display_present(wsi_swapchain* s, uint32_t idx) {
+    wsi_drm_present_fn fn = wsi_drm_present_sym();
+    if (!fn || !s->ahb[idx]) return;
+    /* ARGB8888: the AHB is B,G,R,A in memory (opaque alpha is fine). */
+    fn(s->ahb[idx], s->ext.width, s->ext.height, 0x34325241u);
+}
+
 static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
     VkResult worst = VK_SUCCESS;
     VkPipelineStageFlags stages[16];
@@ -2124,7 +2162,9 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
         r = w.QueueSubmit(q, 1, &si, s->fence);
         if (!r) r = w.WaitForFences(s->dev, 1, &s->fence, VK_TRUE, 5000000000ull);
         if (!r) {
-            if (s->surf->kind == WSI_HEADLESS) {
+            if (s->surf->kind == WSI_DISPLAY) {
+                wsi_display_present(s, idx);
+            } else if (s->surf->kind == WSI_HEADLESS) {
                 if (s->map[idx]) {
                     if (!s->coherent) {
                         VkMappedMemoryRange mr = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
@@ -2271,18 +2311,109 @@ static VkResult VKAPI_CALL wsi_AcquireNextImage2KHR(VkDevice d,
                                    info->semaphore, info->fence, idx);
 }
 
+#define WSI_DISPLAY_HANDLE ((VkDisplayKHR)(uintptr_t)0x41)
+#define WSI_DISPLAY_MODE   ((VkDisplayModeKHR)(uintptr_t)0x42)
+
+static void wsi_disp_mode(uint32_t* w, uint32_t* h, uint32_t* r) {
+    uint32_t W = 1280, H = 720, R = 60;
+    const char* e = getenv("VK_DISPLAY_MODE");
+    if (e && *e) sscanf(e, "%ux%u@%u", &W, &H, &R);
+    if (w) *w = W; if (h) *h = H; if (r) *r = R;
+}
+
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayPropertiesKHR(VkPhysicalDevice pd,
-        uint32_t* n, VkDisplayPropertiesKHR* p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }
+        uint32_t* n, VkDisplayPropertiesKHR* p) {
+    (void)pd;
+    uint32_t W, H, R; wsi_disp_mode(&W, &H, &R);
+    if (!p) { *n = 1; return VK_SUCCESS; }
+    if (*n < 1) { *n = 1; return VK_INCOMPLETE; }
+    p[0].display = WSI_DISPLAY_HANDLE;
+    p[0].displayName = "AHB Display";
+    p[0].physicalDimensions.width = (uint32_t)(W * 254 / 4200);
+    p[0].physicalDimensions.height = (uint32_t)(H * 254 / 4200);
+    p[0].physicalResolution.width = W;
+    p[0].physicalResolution.height = H;
+    p[0].supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    p[0].planeReorderPossible = VK_FALSE;
+    p[0].persistentContent = VK_FALSE;
+    *n = 1;
+    return VK_SUCCESS;
+}
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(VkPhysicalDevice pd,
-        uint32_t* n, VkDisplayPlanePropertiesKHR* p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }
+        uint32_t* n, VkDisplayPlanePropertiesKHR* p) {
+    (void)pd;
+    if (!p) { *n = 1; return VK_SUCCESS; }
+    if (*n < 1) { *n = 1; return VK_INCOMPLETE; }
+    p[0].currentDisplay = WSI_DISPLAY_HANDLE;
+    p[0].currentStackIndex = 0;
+    *n = 1;
+    return VK_SUCCESS;
+}
 static VkResult VKAPI_CALL wsi_GetDisplayPlaneSupportedDisplaysKHR(VkPhysicalDevice pd,
-        uint32_t plane, uint32_t* n, VkDisplayKHR* d) { (void)pd; (void)plane; (void)d; *n = 0; return VK_SUCCESS; }
+        uint32_t plane, uint32_t* n, VkDisplayKHR* d) {
+    (void)pd;
+    if (plane != 0) { *n = 0; return VK_SUCCESS; }
+    if (!d) { *n = 1; return VK_SUCCESS; }
+    if (*n < 1) { *n = 1; return VK_INCOMPLETE; }
+    d[0] = WSI_DISPLAY_HANDLE;
+    *n = 1;
+    return VK_SUCCESS;
+}
 static VkResult VKAPI_CALL wsi_GetDisplayModePropertiesKHR(VkPhysicalDevice pd, VkDisplayKHR d,
-        uint32_t* n, VkDisplayModePropertiesKHR* p) { (void)pd; (void)d; (void)p; *n = 0; return VK_SUCCESS; }
+        uint32_t* n, VkDisplayModePropertiesKHR* p) {
+    (void)pd;
+    if (d != WSI_DISPLAY_HANDLE) { *n = 0; return VK_SUCCESS; }
+    uint32_t W, H, R; wsi_disp_mode(&W, &H, &R);
+    if (!p) { *n = 1; return VK_SUCCESS; }
+    if (*n < 1) { *n = 1; return VK_INCOMPLETE; }
+    p[0].displayMode = WSI_DISPLAY_MODE;
+    p[0].parameters.visibleRegion.width = W;
+    p[0].parameters.visibleRegion.height = H;
+    p[0].parameters.refreshRate = R * 1000;
+    *n = 1;
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL wsi_CreateDisplayModeKHR(VkPhysicalDevice pd, VkDisplayKHR d,
+        const VkDisplayModeCreateInfoKHR* ci, const VkAllocationCallbacks* a,
+        VkDisplayModeKHR* out) {
+    (void)pd; (void)ci; (void)a;
+    if (d != WSI_DISPLAY_HANDLE || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = WSI_DISPLAY_MODE;
+    return VK_SUCCESS;
+}
 static VkResult VKAPI_CALL wsi_GetDisplayPlaneCapabilitiesKHR(VkPhysicalDevice pd, VkDisplayModeKHR m,
         uint32_t plane, VkDisplayPlaneCapabilitiesKHR* c) {
-    (void)pd; (void)m; (void)plane; (void)c;
-    return VK_ERROR_INITIALIZATION_FAILED;
+    (void)pd;
+    if (m != WSI_DISPLAY_MODE || plane != 0 || !c) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t W, H, R; wsi_disp_mode(&W, &H, &R);
+    memset(c, 0, sizeof *c);
+    c->supportedAlpha = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR |
+                        VK_DISPLAY_PLANE_ALPHA_GLOBAL_BIT_KHR;
+    c->minSrcPosition = (VkOffset2D){ 0, 0 };
+    c->maxSrcPosition = (VkOffset2D){ 0, 0 };
+    c->minSrcExtent = (VkExtent2D){ 1, 1 };
+    c->maxSrcExtent = (VkExtent2D){ W, H };
+    c->minDstPosition = (VkOffset2D){ 0, 0 };
+    c->maxDstPosition = (VkOffset2D){ 0, 0 };
+    c->minDstExtent = (VkExtent2D){ 1, 1 };
+    c->maxDstExtent = (VkExtent2D){ W, H };
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL wsi_CreateDisplayPlaneSurfaceKHR(VkInstance i,
+        const VkDisplaySurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    (void)i; (void)a;
+    if (!ci || !out || ci->displayMode != WSI_DISPLAY_MODE) return VK_ERROR_INITIALIZATION_FAILED;
+    wsi_surface* s = calloc(1, sizeof *s);
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    s->magic = WSI_SURF_MAGIC;
+    s->kind = WSI_DISPLAY;
+    wsi_disp_mode(&s->disp_w, &s->disp_h, NULL);
+    if (ci->imageExtent.width && ci->imageExtent.height) {
+        s->disp_w = ci->imageExtent.width;
+        s->disp_h = ci->imageExtent.height;
+    }
+    *out = (VkSurfaceKHR)(uintptr_t)s;
+    return VK_SUCCESS;
 }
 
 static VkResult VKAPI_CALL wsi_CreateDebugReportCallbackEXT(VkInstance i,
@@ -2334,6 +2465,7 @@ static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_wayland_surface", 6 },
     { "VK_KHR_android_surface", 6 },
     { "VK_EXT_headless_surface", 1 },
+    { "VK_KHR_display", 23 },
 #ifdef _WIN32
     { "VK_KHR_win32_surface", 6 },
 #endif
@@ -2994,6 +3126,8 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceToolPropertiesEXT",       wsi_GetPhysicalDeviceToolPropertiesEXT),
     OV("vkGetPhysicalDeviceToolProperties",          wsi_GetPhysicalDeviceToolPropertiesEXT),
     OV("vkGetPhysicalDevicePresentRectanglesKHR",    wsi_GetPhysicalDevicePresentRectanglesKHR),
+    OV("vkCreateDisplayModeKHR",                        wsi_CreateDisplayModeKHR),
+    OV("vkCreateDisplayPlaneSurfaceKHR",                wsi_CreateDisplayPlaneSurfaceKHR),
     OV("vkGetPhysicalDeviceDisplayPropertiesKHR",       wsi_GetPhysicalDeviceDisplayPropertiesKHR),
     OV("vkGetPhysicalDeviceDisplayPlanePropertiesKHR",  wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR),
     OV("vkGetDisplayPlaneSupportedDisplaysKHR",         wsi_GetDisplayPlaneSupportedDisplaysKHR),

@@ -232,12 +232,14 @@ static char* dev_name_t(int t) {
     return r;
 }
 
-static bo_t* bo_get(uint32_t h) { return (h >= 1 && h <= MAX_BO && bos[h].ahb) ? &bos[h] : NULL; }
+static int bo_used(const bo_t* b) { return b->ahb != NULL || b->dmafd > 0; }
+static bo_t* bo_get(uint32_t h) { return (h >= 1 && h <= MAX_BO && bo_used(&bos[h])) ? &bos[h] : NULL; }
 /* own GEM handle or GBM key; called under mutex */
 static bo_t* bo_lookup(uint32_t h) {
     bo_t* b = bo_get(h);
     if (b) return b;
-    for (int i = 1; i <= MAX_BO; i++) if (bos[i].ahb && bos[i].foreign && bos[i].key == h) return &bos[i];
+    for (int i = 1; i <= MAX_BO; i++)
+        if (bo_used(&bos[i]) && bos[i].foreign && bos[i].key == h) return &bos[i];
     return NULL;
 }
 static fb_t* fb_get(uint32_t id) {
@@ -292,8 +294,8 @@ static int bo_close(uint32_t h) {
     memset(b, 0, sizeof *b);
     pthread_mutex_unlock(&mu);
     in_ahb = 1;
-    if (c.map) AHardwareBuffer_unlock(c.ahb, NULL);
-    AHardwareBuffer_release(c.ahb);
+    if (c.map && c.ahb) AHardwareBuffer_unlock(c.ahb, NULL);
+    if (c.ahb) AHardwareBuffer_release(c.ahb);
     in_ahb = 0;
     if (c.dmafd >= 0) close(c.dmafd);
     return 0;
@@ -314,6 +316,37 @@ int drm_ahb_register(AHardwareBuffer* ahb, uint32_t key) {
     pthread_mutex_unlock(&mu);
     AHardwareBuffer_release(ahb); errno = ENOMEM; return -1;
 }
+/* Register an external dmabuf (GBM import path). The shim owns a dup of the
+ * fd; the returned handle is used as the GEM handle for AddFB. */
+int drm_ahb_register_fd(int fd, uint32_t w, uint32_t h, uint32_t stride, uint64_t modifier) {
+    (void)modifier;
+    if (fd < 0 || !w || !h || !stride) { errno = EINVAL; return -1; }
+    int dfd = (int)syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0);
+    if (dfd < 0) return -1;
+    struct stat st; memset(&st, 0, sizeof st);
+    if (fstat(dfd, &st)) { close(dfd); return -1; }
+    pthread_mutex_lock(&mu);
+    for (uint32_t i = 1; i <= MAX_BO; i++)
+        if (bo_used(&bos[i]) && bos[i].dmafd >= 0 && bos[i].dev == st.st_dev && bos[i].ino == st.st_ino) {
+            pthread_mutex_unlock(&mu);
+            close(dfd);
+            return (int)i;
+        }
+    for (uint32_t i = 1; i <= MAX_BO; i++) if (!bos[i].ahb && bos[i].dmafd <= 0) {
+        bos[i].ahb = NULL; bos[i].w = w; bos[i].h = h; bos[i].bpp = 32;
+        bos[i].pitch = stride; bos[i].dmafd = dfd; bos[i].dev = st.st_dev;
+        bos[i].ino = st.st_ino; bos[i].map = NULL; bos[i].key = i;
+        bos[i].foreign = 1;
+        pthread_mutex_unlock(&mu);
+        return (int)i;
+    }
+    pthread_mutex_unlock(&mu);
+    close(dfd);
+    errno = ENOMEM;
+    return -1;
+}
+void drm_ahb_unregister_fd(uint32_t handle) { bo_close(handle); }
+
 void drm_ahb_unregister(AHardwareBuffer* ahb) {
     uint32_t h = 0;
     pthread_mutex_lock(&mu);
@@ -775,7 +808,8 @@ static int present(uint32_t fb_id) {
     bo_t* b = f ? bo_get(f->handle) : NULL;
     if (b) { ahb = b->ahb; w = b->w; h = b->h; crtc_fb = fb_id; g_last_fmt = f->fmt; }
     pthread_mutex_unlock(&mu);
-    if (!ahb) { errno = ENOENT; return -1; }
+    if (!b) { errno = ENOENT; return -1; }
+    if (!ahb) return 0;             /* fd-backed import: no AHB for the sink */
     sink_autoload();
     if (g_sink) g_sink(ahb, w, h, g_sink_ud);
     return 0;

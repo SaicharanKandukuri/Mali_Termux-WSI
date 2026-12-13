@@ -298,6 +298,8 @@ static int bo_close(uint32_t h) {
     if (c.dmafd >= 0) close(c.dmafd);
     return 0;
 }
+static struct { AHardwareBuffer* ahb; uint32_t handle; } g_present_cache[16];
+
 /* libgbm_ahb calls these (dlsym RTLD_DEFAULT) so AddFB finds the bo by gbm_bo_get_handle().u32 */
 int drm_ahb_register(AHardwareBuffer* ahb, uint32_t key) {
     AHardwareBuffer_Desc d; AHardwareBuffer_describe(ahb, &d);
@@ -318,6 +320,9 @@ void drm_ahb_unregister(AHardwareBuffer* ahb) {
     for (uint32_t i = 1; i <= MAX_BO; i++) if (bos[i].ahb == ahb && bos[i].foreign) { h = i; break; }
     pthread_mutex_unlock(&mu);
     if (h) bo_close(h);
+    for (int i = 0; i < 16; i++)
+        if (g_present_cache[i].ahb == ahb)
+            g_present_cache[i].ahb = NULL, g_present_cache[i].handle = 0;
 }
 
 static int prime_to_fd(uint32_t h, uint32_t flags, int* out) {
@@ -508,6 +513,49 @@ int drmModeCreateLease(int fd, const uint32_t* objects, int num_objects, int fla
     (void)fd; (void)objects; (void)num_objects; (void)flags; (void)lessee_id;
     errno = ENOSYS;
     return -1;
+}
+
+static int present(uint32_t fb_id);
+/* Present an AHardwareBuffer through the fake KMS path. Used by WSI layers
+ * (Vulkan display surface) that only know the AHB, not a libdrm fb. */
+int drm_ahb_present(AHardwareBuffer* ahb, uint32_t w, uint32_t h, uint32_t fourcc) {
+    static int fd = -2;
+    static uint32_t prev_fb;
+    if (!ahb) { errno = EINVAL; return -1; }
+    if (fd == -2) fd = dev_open(DRM_NODE_PRIMARY);
+    if (fd < 0) return -1;
+
+    AHardwareBuffer_Desc d;
+    AHardwareBuffer_describe(ahb, &d);
+    if (!w) w = d.width;
+    if (!h) h = d.height;
+    uint32_t pitch = d.stride * 4;
+    /* Register the AHB as a foreign bo so AddFB can find it by handle. Keep a
+     * small cache because a swapchain presents the same images repeatedly. */
+    uint32_t handle = 0;
+    for (int i = 0; i < 16; i++)
+        if (g_present_cache[i].ahb == ahb) { handle = g_present_cache[i].handle; break; }
+    if (!handle) {
+        int h = drm_ahb_register(ahb, (uint32_t)(uintptr_t)ahb);
+        if (h < 0) return -1;
+        handle = (uint32_t)h;
+        for (int i = 0; i < 16; i++)
+            if (!g_present_cache[i].ahb) {
+                g_present_cache[i].ahb = ahb; g_present_cache[i].handle = handle; break;
+            }
+    }
+
+    uint32_t hs[4] = { handle }, ps[4] = { pitch }, os[4] = { 0 };
+    uint64_t mods[4] = { DRM_FORMAT_MOD_LINEAR };
+    uint32_t fb = 0;
+    if (drmModeAddFB2WithModifiers(fd, w, h, fourcc ? fourcc : DRM_FORMAT_XRGB8888,
+                                   hs, ps, os, mods, &fb, 0)) {
+        return -1;
+    }
+    int r = present(fb);
+    if (prev_fb) drmModeRmFB(fd, prev_fb);
+    prev_fb = fb;
+    return r;
 }
 
 /* ---- mmap for dumb buffers (requires LD_PRELOAD) ---- */

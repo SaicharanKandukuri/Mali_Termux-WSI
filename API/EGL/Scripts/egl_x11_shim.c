@@ -2017,6 +2017,10 @@ static int surf_attach(shim_surf* s, void* ctx) {
             if (s->ctx == ctx) { dmabuf_rebind(s); return 0; }
             dmabuf_teardown(s, 0);
         }
+        /* wl_egl_window is 0x0 before the first configure; Qt Quick makes its
+         * context current at that point. A 1x1 placeholder lets makeCurrent
+         * succeed; the configure hook resizes on the first swap. */
+        if (s->w <= 0 || s->h <= 0) { s->w = 1; s->h = 1; }
         if (dmabuf_init(s, ver)) { DBG("[shim] wayland: dmabuf init failed (no fallback)\n"); return -1; }
         s->ctx = ctx;
         surf_pacing_update(s);
@@ -2291,7 +2295,8 @@ EXPORT unsigned eglChooseConfig(void* d, const int* at, void** c, int n, int* nu
     tmp[k] = E_NONE;
 
     unsigned r = f(d, tmp, c, n, num);
-    DBG("[shim] eglChooseConfig -> %u (num=%d)\n", r, num ? *num : -1);
+    DBG("[shim] eglChooseConfig -> %u (num=%d, api_mode=%d, want_gl=%d want_es=%d)\n",
+        r, num ? *num : -1, api_mode(), want_gl, want_es);
     return r;
 }
 
@@ -2964,12 +2969,19 @@ EXPORT unsigned eglGetConfigAttrib(void* d, void* cfg, int attr, int* v) {
             }
         }
         if (attr == 0x3040 || attr == 0x3042) {
-            if (api_mode() == 1)            *v = (*v & 0x45) ? 0x8 : 0;
-            else if (api_mode() == 0 && (*v & 0x4)) {
-                *v |= 0x8;                              /* Advertise OpenGL support */
-                *v |= 0x2;                              /* Advertise OpenVG emulation over ES */
+            if (api_mode() == 1) {
+                /* Desktop GL was explicitly requested: present the config as GL. */
+                *v = (*v & 0x45) ? 0x8 : 0;
+            } else if (api_mode() == 0) {
+                /* Auto mode must not claim desktop GL: Qt and other clients use
+                 * EGL_RENDERABLE_TYPE to decide whether the context is desktop
+                 * GL or GLES. Advertising EGL_OPENGL_BIT here made Qt Quick
+                 * generate GLSL 120 on an ES driver. Keep ES bits only. */
+                *v &= ~0x8;
+                if (*v & 0x4) *v |= 0x2;    /* OpenVG emulated over ES */
             }
             /* mode 2: report only what the driver supports, without OPENGL_BIT */
+            DBG("[shim] eglGetConfigAttrib(renderable) -> 0x%x (api_mode=%d)\n", *v, api_mode());
         }
         if (attr == 0x302F) *v = 4;
     }
@@ -3199,6 +3211,14 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
         int v = sel ? sel(major, profile, have) : (major >= 3 ? 3 : 2);
         if (v < 1) v = 1;
         if (v > 3) v = 3;
+        /* The Wayland zero-copy path blits with an ES3 program (texelFetch,
+         * VAOs). Clients that request ES2 would otherwise fall back to the CPU
+         * copy path; give them ES3, which is backward compatible. */
+        int wl_es3 = is_wl_display(d) && !want_es1();
+        if (wl_es3 && v < 3 && !(have && major == 1)) {
+            v = 3;
+            DBG("[shim] wayland: ES2 request upgraded to ES3 for zero-copy\n");
+        }
         san[k++] = 0x3098; san[k++] = v;
         san[k] = E_NONE;
         at = san;
@@ -4099,11 +4119,22 @@ EXPORT void* eglGetProcAddress(const char* name) {
         if (gl_sym_active()) {
             p = emu_sym(name);
         } else {
-            void* h = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD);
-            if (!h) h = dlopen("libGL.so", RTLD_NOW | RTLD_NOLOAD);
-            if (h) p = dlsym(h, name);
+            /* Query the driver that owns the current EGL context first. Looking
+             * these up in an unrelated loaded libGLESv2/libGL made Mali compile
+             * an empty shader ("Missing main()") and made clients see no GL
+             * strings, which forced Xwayland to disable glamor. */
+            if (shim_init() == 0 && G.gpa) p = G.gpa(name);
+            if (!p && !strcmp(name, "glShaderSource")) {
+                /* no-op fallback below */
+            }
+            if (!p && strcmp(name, "glShaderSource")) {
+                void* h = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD);
+                if (!h) h = dlopen("libGL.so", RTLD_NOW | RTLD_NOLOAD);
+                if (h) p = dlsym(h, name);
+            }
         }
         if (!p) p = gles_shim_sym(name);
+        DBG("[shim] getproc %s -> %p (gl_sym=%d gpa=%p)\n", name, p, gl_sym_active(), G.gpa);
         if (p) return p;
     }
 

@@ -1231,6 +1231,40 @@ static size_t gl_strip_offset_layout(char* b, size_t n) {
 static char* gl_expand_paste(const char* src);
 static char* ts_wrap(char* s);
   
+/* ES3 compilers reject the ES2 idiom "#if GL_OES_standard_derivatives" and
+ * an extension directive after precision statements. Derivatives are core in
+ * ES3, so neutralize the macro and drop its extension directive. */
+static char* glsl_es3_fix(const char* src) {
+    size_t n = strlen(src);
+    char* out = malloc(n * 2 + 64);
+    if (!out) return NULL;
+    char* o = out;
+    for (const char* p = src; *p; ) {
+        const char* e = strchr(p, '\n');
+        size_t L = e ? (size_t)(e - p) + 1 : strlen(p);
+        const char* q = p;
+        while (*q == ' ' || *q == '\t') q++;
+        if (strncmp(q, "#extension", 10) && !strstr(p, "GL_OES_standard_derivatives")) {
+            memcpy(o, p, L); o += L; p += L; continue;
+        }
+        if (!strncmp(q, "#extension", 10) && strstr(p, "GL_OES_standard_derivatives")) {
+            p += L; continue;                       /* drop the directive */
+        }
+        for (size_t i = 0; i < L; i++) {
+            static const char tok[] = "defined(GL_OES_standard_derivatives)";
+            static const char name[] = "GL_OES_standard_derivatives";
+            if (i + sizeof tok - 1 <= L && !memcmp(p + i, tok, sizeof tok - 1)) {
+                *o++ = '0'; i += sizeof tok - 2;
+            } else if (i + sizeof name - 1 <= L && !memcmp(p + i, name, sizeof name - 1)) {
+                *o++ = '0'; i += sizeof name - 2;
+            } else *o++ = p[i];
+        }
+        p += L;
+    }
+    *o = 0;
+    return out;
+}
+
 static char* glsl_to_es(const char* src) {
     static int said; if (!said && gl_emul_debug_enabled()) { said = 1; fprintf(stderr, "[glsl] build: dsb-vertex-fix\n"); }
     const char* v = strstr(src, "#version");
@@ -1240,7 +1274,8 @@ static char* glsl_to_es(const char* src) {
         const char* eol = strchr(v, '\n');
         if (!eol) return NULL;
         ver = atoi(v + 8);
-        if (gl_has(v, (size_t)(eol - v), " es") || ver == 100) return NULL;
+        if (gl_has(v, (size_t)(eol - v), " es")) return ver >= 300 ? glsl_es3_fix(src) : NULL;
+        if (ver == 100) return NULL;
         start = eol + 1;
     }
     int legacy = ver < 130;

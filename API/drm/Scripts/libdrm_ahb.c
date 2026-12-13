@@ -497,6 +497,29 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
     errno = ENOTTY; return -1;
 }
 
+/* libdrm 2.4.125 symbols used by KWin's DRM backend. The fake KMS has one
+ * CRTC and no leases; provide compatible no-ops. */
+int drmModeCloseFB(int fd, uint32_t buffer_id) { (void)fd; (void)buffer_id; return 0; }
+uint32_t drmModeConnectorGetPossibleCrtcs(int fd, const drmModeConnector* c) {
+    (void)fd; (void)c; return 1;
+}
+int drmModeCrtcSetGamma(int fd, uint32_t crtc, uint32_t size,
+        const uint16_t* r, const uint16_t* g, const uint16_t* b) {
+    (void)fd; (void)crtc; (void)size; (void)r; (void)g; (void)b; return 0;
+}
+bool drmModeFormatModifierBlobIterNext(const drmModePropertyBlobRes* blob,
+        drmModeFormatModifierIterator* it) { (void)blob; (void)it; return false; }
+drmModeLesseeListPtr drmModeListLessees(int fd) {
+    (void)fd;
+    drmModeLesseeListPtr p = calloc(1, sizeof *p);
+    return p;
+}
+int drmModeObjectSetProperty(int fd, uint32_t obj, uint32_t type,
+        uint32_t prop, uint64_t val) {
+    (void)fd; (void)obj; (void)type; (void)prop; (void)val; return 0;
+}
+int drmModeRevokeLease(int fd, uint32_t id) { (void)fd; (void)id; errno = ENOSYS; return -1; }
+
 /* libdrm's vblank helper. The fake node answers immediately; a real fd keeps
  * the normal ioctl path. */
 int drmWaitVBlank(int fd, drmVBlankPtr v) {

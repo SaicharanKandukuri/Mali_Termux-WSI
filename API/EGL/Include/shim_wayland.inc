@@ -185,7 +185,7 @@ static void* shim_wl_display(void* native) {
 static int is_wl_display(void* d) { return G.plat_wl && G.wdpy && d == G.wdpy; }
 
 /* win = struct wl_egl_window* (both eglCreateWindowSurface and the platform variants) */
-static void* make_wl_surface(void* d, void* win) {
+static void* make_wl_surface(void* d, void* cfg, void* win) {
     if (shim_init()) return NULL;
     if (!is_wl_display(d)) { SET_ERR(E_BAD_DISPLAY); return NULL; }
     int w = 0, h = 0;
@@ -195,7 +195,15 @@ static void* make_wl_surface(void* d, void* win) {
     if (!s) { SET_ERR(E_BAD_ALLOC); return NULL; }
     s->magic = SURF_MAGIC; s->kind = KIND_WL; s->wlwin = win;
     s->w = w; s->h = h;
-    s->depth = getenv("SHIM_WL_ALPHA") ? 32 : 24;
+    int alpha = 0;
+    if (cfg) {
+        int (*gca)(void*, void*, int, int*) = rsym("eglGetConfigAttrib");
+        if (gca) gca(d, cfg, 0x3021, &alpha);   /* EGL_ALPHA_SIZE */
+    }
+    /* Transparent window content (for example panel shadow margins) must not
+     * be stored in an opaque XRGB buffer: it would composite as black. */
+    s->depth = (getenv("SHIM_WL_ALPHA") || (alpha >= 8 && !getenv("SHIM_OPAQUE"))) ? 32 : 24;
+    DBG("[shim] wayland surface %dx%d cfg_alpha=%d depth=%d\n", w, h, alpha, s->depth);
     s->interval = 1;
     s->dpy = d;
     pthread_mutex_lock(&G.mu);

@@ -3035,22 +3035,22 @@ EXPORT unsigned eglGetConfigAttrib(void* d, void* cfg, int attr, int* v) {
 
 
 EXPORT void* eglCreateWindowSurface(void* d, void* cfg, unsigned long win, const int* at) {
-    (void)cfg; (void)at;
-    if (is_wl_display(d)) return make_wl_surface(d, (void*)win);
+    (void)at;
+    if (is_wl_display(d)) return make_wl_surface(d, cfg, (void*)win);
     if (is_gbm_display(d)) return make_gbm_surface((void*)win);
     return make_window_surface(d, (uint32_t)win);
 }
 EXPORT void* eglCreatePlatformWindowSurfaceEXT(void* d, void* cfg, void* native_window, const int* at) {
-    (void)cfg; (void)at;
+    (void)at;
     if (!native_window) { SET_ERR(E_BAD_NATIVE_WINDOW); return NULL; }
-    if (is_wl_display(d)) return make_wl_surface(d, native_window);
+    if (is_wl_display(d)) return make_wl_surface(d, cfg, native_window);
     if (is_gbm_display(d)) return make_gbm_surface(native_window);
     return make_window_surface(d, native_win(native_window));
 }
 EXPORT void* eglCreatePlatformWindowSurface(void* d, void* cfg, void* native_window, const intptr_t* at) {
-    (void)cfg; (void)at;
+    (void)at;
     if (!native_window) { SET_ERR(E_BAD_NATIVE_WINDOW); return NULL; }
-    if (is_wl_display(d)) return make_wl_surface(d, native_window);
+    if (is_wl_display(d)) return make_wl_surface(d, cfg, native_window);
     if (is_gbm_display(d)) return make_gbm_surface(native_window);
     return make_window_surface(d, native_win(native_window));
 }

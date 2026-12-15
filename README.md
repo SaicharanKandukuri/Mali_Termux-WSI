@@ -157,10 +157,12 @@ swapchain, DRI3/Present, linux-dmabuf).
 
 ### Dependencies
 
-    pkg install clang make libxcb vulkan-headers libwayland wayland-protocols
+    pkg install clang make libxcb vulkan-headers libglvnd-dev libwayland libwayland-protocols
 
-`wayland-scanner` must be in `PATH` (it generates the linux-dmabuf client
-code). `libx11` is only needed for `XLIB=1`.
+`wayland-scanner` is installed by `libwayland` and must be in `PATH` (it
+generates the linux-dmabuf client code). `libwayland-protocols` supplies the
+protocol XML files under `$PREFIX/share/wayland-protocols`. `libglvnd-dev`
+supplies the EGL/GL/GLES headers. `libx11` is only needed for `XLIB=1`.
 
 ### Build
 
@@ -720,7 +722,7 @@ xcb (no Xlib), xkbcommon for keyboard input and EGL for contexts.
 
 ### Dependencies
 
-    pkg install clang make libxcb libxkbcommon libglvnd vulkan-headers
+    pkg install clang make libxcb libxkbcommon libglvnd-dev vulkan-headers
 
 The Termux GLFW package (older version) is not used: its header lacks
 constants this build needs, so the headers are bundled in `src/glfw`.
@@ -1439,7 +1441,7 @@ without an EGL X11 platform in the driver.
 
 ### Dependencies
 
-      pkg install clang make libxcb vulkan-headers libglvnd libwayland wayland-protocols wayland-scanner
+      pkg install clang make libxcb vulkan-headers libglvnd-dev libwayland libwayland-protocols
 
 ### Build
 

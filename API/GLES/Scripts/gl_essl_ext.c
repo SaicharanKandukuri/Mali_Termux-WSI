@@ -73,7 +73,8 @@ static int essl_ext_on(void) {
             if (n > 0) {
                 exe[n] = 0;
                 const char* b = strrchr(exe, '/');
-                on = strstr(b ? b + 1 : exe, "firefox") != NULL;
+                const char* n = b ? b + 1 : exe;
+                on = strstr(n, "firefox") || strstr(n, "kwin") || strstr(n, "plasmashell");
             }
         }
         if (on && ee_debug()) fprintf(stderr, "[essl] ES2 extension emulation ON\n");
@@ -189,13 +190,37 @@ static const char* const ee_tex[][2] = {
 };
 
 /* Returns a malloc'd "#version 300 es" version of an ESSL 1.00 shader, or NULL to leave it alone. */
+/* ES3 compiler fix: KWin uses the ES2 macro "#if GL_OES_standard_derivatives"
+ * under "#version 300 es". Mali treats the unknown identifier as an error and
+ * rejects the late extension directive. Derivatives are core in ES3. */
+static char* ee_es3_fix(const char* src) {
+    size_t n = strlen(src); char* o = malloc(n * 2 + 32); if (!o) return NULL;
+    char* w = o;
+    for (const char* p = src; *p; ) {
+        const char* e = strchr(p, '\n'); size_t L = e ? (size_t)(e - p) + 1 : strlen(p);
+        const char* q = p; while (*q == ' ' || *q == '\t') q++;
+        if (!strncmp(q, "#extension", 10) && strstr(p, "GL_OES_standard_derivatives")) { p += L; continue; }
+        for (size_t i = 0; i < L; i++) {
+            static const char tok[] = "defined(GL_OES_standard_derivatives)";
+            static const char nm[] = "GL_OES_standard_derivatives";
+            if (i + sizeof tok - 1 <= L && !memcmp(p + i, tok, sizeof tok - 1)) { *w++ = '0'; i += sizeof tok - 2; }
+            else if (i + sizeof nm - 1 <= L && !memcmp(p + i, nm, sizeof nm - 1)) { *w++ = '0'; i += sizeof nm - 2; }
+            else *w++ = p[i];
+        }
+        p += L;
+    }
+    *w = 0; return o;
+}
+
 static char* essl_upgrade(const char* src) {
     if (!src || !essl_ext_on()) return NULL;
 
     const char* body = src;
     const char* v = strstr(src, "#version");
     if (v) {
-        if (atoi(v + 8) != 100) return NULL;             /* 300 es, desktop GLSL, ... */
+        int ver = atoi(v + 8);
+        if (ver >= 300) return ee_es3_fix(src);
+        if (ver != 100) return NULL;             /* desktop GLSL */
         const char* eol = strchr(v, '\n');
         if (!eol) return NULL;
         body = eol + 1;

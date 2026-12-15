@@ -57,6 +57,7 @@ To run this WSI shim and achieve hardware acceleration, your device and environm
 
 | API | Requirement |
 | :--- | :--- |
+| EGL | 1.4 or 1.5. |
 | OpenGL ES | OpenGL ES 3.2 (required for zero-copy paths and compute shaders). |
 | Vulkan | Vulkan 1.1 or newer (required for the Vulkan WSI path). |
 
@@ -1474,6 +1475,7 @@ without an EGL X11 platform in the driver.
 | `SHIM_STALL_MS=<ms>` | Force VSYNC pacing once a swap or fence wait takes this long (default 250, `0` disables) |
 | `SHIM_WAYLAND=1` | `eglGetDisplay` returns the Wayland platform display |
 | `SHIM_WL_ALPHA=1` | Wayland surfaces use ARGB8888 instead of XRGB8888 |
+| `SHIM_WL_FORCE_SHM=1` | Wayland: force the wl_shm CPU path even when dmabuf is available |
 | `SHIM_NO_CONFIGURE=1` | Do not send the synthetic ConfigureNotify (X11) |
 | `EGL_API=GL\|GL_ES` | Restrict the client API exposed by configs and `eglQueryString` |
 | `SHIM_LIBGL` | Full path of the `libGL` used for desktop GL emulation |
@@ -1513,11 +1515,14 @@ without an EGL X11 platform in the driver.
   is recreated. The hint is write-only: querying it returns
   `EGL_BAD_ATTRIBUTE`.
 - **Wayland:** window surfaces (`wl_egl_window`) use the same offscreen FBO and
-  GPU pass as X11. The AHardwareBuffers are shared as `wl_buffer`s through
-  `zwp_linux_dmabuf_v1` and presented with `wl_surface.attach/commit`.
+  GPU pass as X11. `zwp_linux_dmabuf_v1` is bound at v4 when available and its
+  format table is parsed; only linear buffers are used because the shim
+  allocates linear `AHardwareBuffer`s. The AHardwareBuffers are shared as `wl_buffer`s
+  through `zwp_linux_dmabuf_v1` and presented with `wl_surface.attach/commit`.
   `wl_buffer.release` frees slots and `wl_egl_window_resize` triggers a rebuild
-  on the next swap. There is no legacy WSI fallback: if the dmabuf path fails,
-  `eglMakeCurrent` fails.
+  on the next swap. If the compositor offers no usable dmabuf format, or
+  `SHIM_WL_FORCE_SHM=1` is set, the surface falls back to `wl_shm` and copies
+  each completed frame with `glReadPixels`.
 
 ### Limitations
 
@@ -1558,6 +1563,7 @@ Path: `API/drm`
 A kernel-less `libdrm.so.2`. Buffers are backed by `AHardwareBuffer`, and
 the KMS side (one CRTC, one connector, one plane) is emulated in
 userspace. It lets DRM/KMS and GBM applications run without `/dev/dri`.
+`API/drm/Sinks/libdrm_ahb_log.c` is a reference sink that logs flips.
 
 ### Layout
 

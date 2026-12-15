@@ -86,6 +86,7 @@ PREFIX     ?= /data/data/com.termux/files/usr
 DRM_DIR    := API/drm
 DRM_SRC    := $(wildcard $(DRM_DIR)/Scripts/*.c)
 DRM_OUT    := $(BUILD)/libdrm.so.2
+DRM_SINK_OUT := $(BUILD)/libdrm_ahb_log.so
 DRM_CFLAGS := -D_GNU_SOURCE -I$(PREFIX)/include -I$(PREFIX)/include/libdrm
 
 # ---- DRI (VA-API) ----
@@ -199,6 +200,7 @@ glut:   $(GLUT_OUT)
 glfw:   $(GLFW_OUT)
 gbm:    $(GBM_OUT)
 drm:    $(DRM_OUT)
+drm:    $(DRM_OUT) drm-sink
 dri:    $(DRI_OUT)
 gles:   $(GLES_OUT)
 gles1: $(GLES_CM_OUT)
@@ -277,6 +279,11 @@ $(DRM_OUT): $(DRM_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DRM_CFLAGS) -shared -Wl,-soname,libdrm.so.2 $^ -o $@ $(LDFLAGS) -ldl -lnativewindow
 	cp $(DRM_OUT) $(BUILD)/libdrm.so
+$(DRM_SINK_OUT): API/drm/Sinks/libdrm_ahb_log.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(DRM_CFLAGS) -shared -fPIC -Wl,-soname,libdrm_ahb_log.so $< -o $@
+
+drm-sink: $(DRM_SINK_OUT)
 
 $(DRI_OUT): $(DRI_SRC) $(DRI_DEPS)
 	@mkdir -p $(BUILD)

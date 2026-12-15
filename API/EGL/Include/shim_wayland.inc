@@ -35,6 +35,47 @@ static void swl_on_destroy(void* user) {
     if (s->wl) wl_wsi_set_dead(s->wl);
 }
 
+/* Resize dropped a slot buffer: keep the backing alive if the compositor still
+ * owns the wl_buffer, otherwise release it now. Runs on the app thread with the
+ * GL context current. */
+static void swl_slot_drop(void* user, int slot, int kept) {
+    shim_surf* s = user;
+    if (slot < 0 || slot >= MAX_BUFFERS) return;
+    dmabuf_slot_t* sl = &s->slots[slot];
+    if (!kept) {
+        slot_free(sl, gl_state_loaded > 0);
+        return;
+    }
+    if (!sl->ab && !sl->image && !sl->fbo && !sl->tex) return;
+    stale_slot* n = calloc(1, sizeof *n);
+    if (!n) { slot_free(sl, gl_state_loaded > 0); return; }
+    n->sl = *sl;
+    n->next = s->stale[slot];
+    s->stale[slot] = n;
+    memset(sl, 0, sizeof *sl);
+}
+
+/* wl_buffer.release for a retired slot buffer: the compositor is done with it. */
+static void swl_slot_released(void* user, int slot, int kept) {
+    (void)kept;
+    shim_surf* s = user;
+    if (slot < 0 || slot >= MAX_BUFFERS || !s->stale[slot]) return;
+    stale_slot* n = s->stale[slot];
+    s->stale[slot] = n->next;
+    slot_free(&n->sl, gl_state_loaded > 0);
+    free(n);
+}
+
+static void swl_stale_free_all(shim_surf* s) {
+    for (int i = 0; i < MAX_BUFFERS; i++)
+        while (s->stale[i]) {
+            stale_slot* n = s->stale[i];
+            s->stale[i] = n->next;
+            slot_free(&n->sl, gl_state_loaded > 0);
+            free(n);
+        }
+}
+
 static int swl_setup(shim_surf* s) {
     int w = 0, h = 0;
     void* surf = NULL;
@@ -46,10 +87,27 @@ static int swl_setup(shim_surf* s) {
     s->pend_w = s->pend_h = 0;
     s->wl = wl_wsi_create(G.wl_native, surf, swl_on_release, s);
     if (!s->wl) { DBG("[shim] wayland: wl_wsi_create failed (no linux-dmabuf?)\n"); return -1; }
-    if (!wl_wsi_format_ok(s->wl, swl_fourcc(s))) {
-        DBG("[shim] wayland: compositor does not accept fourcc 0x%x\n", swl_fourcc(s));
-        wl_wsi_destroy(s->wl); s->wl = NULL;
-        return -1;
+    wl_wsi_set_slot_hooks(s->wl, swl_slot_drop, swl_slot_released);
+    uint32_t pref = swl_fourcc(s);
+    s->wl_fourcc = pref;
+    const char* fs = getenv("SHIM_WL_FORCE_SHM");
+    if ((fs && atoi(fs)) || !wl_wsi_format_ok(s->wl, pref)) {
+        /* Dropping alpha keeps an opaque 32-bit window usable. */
+        uint32_t alt = (pref == 0x34325241u) ? 0x34325258u : 0;
+        if (!(fs && atoi(fs))) {
+            if (alt && wl_wsi_format_ok(s->wl, alt)) {
+                DBG("[shim] wayland: fourcc 0x%x unsupported, using 0x%x\n", pref, alt);
+                s->wl_fourcc = alt;
+            }
+        }
+        if (wl_wsi_has_shm(s->wl)) {
+            s->wl_shm = 1;
+            DBG("[shim] wayland: using wl_shm CPU fallback\n");
+        } else if (!wl_wsi_format_ok(s->wl, s->wl_fourcc)) {
+            DBG("[shim] wayland: no usable dmabuf format and no wl_shm\n");
+            wl_wsi_destroy(s->wl); s->wl = NULL;
+            return -1;
+        }
     }
     wl_wsi_window_hook(s->wlwin, s, swl_on_resize, swl_on_destroy);
     DBG("[shim] Present: wl_buffer.release via private queue + event thread\n");
@@ -58,11 +116,17 @@ static int swl_setup(shim_surf* s) {
 
 static void swl_teardown(shim_surf* s) {
     if (s->wlwin && s->wl) wl_wsi_window_unhook(s->wlwin, s);
-    if (s->wl) { wl_wsi_destroy(s->wl); s->wl = NULL; }
+    if (s->wl) {
+        wl_wsi_set_slot_hooks(s->wl, NULL, NULL);
+        wl_wsi_destroy(s->wl);
+        s->wl = NULL;
+    }
+    swl_stale_free_all(s);
 }
 
 static int swl_create_buf(shim_surf* s, int idx, int dfd, int w, int h, uint32_t stride) {
-    return wl_wsi_add_buffer(s->wl, idx, dfd, w, h, stride, swl_fourcc(s));
+    return wl_wsi_add_buffer(s->wl, idx, dfd, w, h, stride,
+                             s->wl_fourcc ? s->wl_fourcc : swl_fourcc(s));
 }
 
 /* Like acquire_slot(), but never holds s->mu while pumping:
@@ -121,7 +185,7 @@ static void* shim_wl_display(void* native) {
 static int is_wl_display(void* d) { return G.plat_wl && G.wdpy && d == G.wdpy; }
 
 /* win = struct wl_egl_window* (both eglCreateWindowSurface and the platform variants) */
-static void* make_wl_surface(void* d, void* win) {
+static void* make_wl_surface(void* d, void* cfg, void* win) {
     if (shim_init()) return NULL;
     if (!is_wl_display(d)) { SET_ERR(E_BAD_DISPLAY); return NULL; }
     int w = 0, h = 0;
@@ -131,7 +195,15 @@ static void* make_wl_surface(void* d, void* win) {
     if (!s) { SET_ERR(E_BAD_ALLOC); return NULL; }
     s->magic = SURF_MAGIC; s->kind = KIND_WL; s->wlwin = win;
     s->w = w; s->h = h;
-    s->depth = getenv("SHIM_WL_ALPHA") ? 32 : 24;
+    int alpha = 0;
+    if (cfg) {
+        int (*gca)(void*, void*, int, int*) = rsym("eglGetConfigAttrib");
+        if (gca) gca(d, cfg, 0x3021, &alpha);   /* EGL_ALPHA_SIZE */
+    }
+    /* Transparent window content (for example panel shadow margins) must not
+     * be stored in an opaque XRGB buffer: it would composite as black. */
+    s->depth = (getenv("SHIM_WL_ALPHA") || (alpha >= 8 && !getenv("SHIM_OPAQUE"))) ? 32 : 24;
+    DBG("[shim] wayland surface %dx%d cfg_alpha=%d depth=%d\n", w, h, alpha, s->depth);
     s->interval = 1;
     s->dpy = d;
     pthread_mutex_lock(&G.mu);

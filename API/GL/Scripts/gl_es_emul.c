@@ -35,6 +35,12 @@ static inline int gl_emul_debug_enabled(void) {
            (env_egl && env_egl[0] != '0');
 }
 
+#include <dlfcn.h>
+
+static void* glc_resolve_gl_sym(const char* name) {
+    return name ? dlsym(RTLD_DEFAULT, name) : NULL;
+}
+
 /* 0 = no emulation: native ES context (strings and GLSL driver features remain untouched) */
 static int emu_ver(void) { return (T_glx.ctx && !T_glx.ctx->es_native) ? T_glx.ctx->ver : 0; }
 
@@ -763,6 +769,7 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
     int gg = gl_emu_ver();
     if (ver >= 1 && pname == 0x821B) { *v = gg == 121 ? 1 : gg / 10; return; }
     if (ver >= 1 && pname == 0x821C) { *v = gg == 121 ? 2 : gg % 10; return; }
+    if (ver >= 1 && pname == 0x825B && gg >= 41 && gg != 121) { *v = 1; return; }   /* GL_MAX_VIEWPORTS */
     if (ver >= 1 && pname == 0x9126) { *v = (gg >= 32 && gg != 121) ? gl_emu_profile(gg) : 0; return; }
     if (ver >= 1 && pname == 0x821E) {
         int f = T_glx.ctx ? T_glx.ctx->flags : 0;
@@ -1230,7 +1237,7 @@ static size_t gl_strip_offset_layout(char* b, size_t n) {
 
 static char* gl_expand_paste(const char* src);
 static char* ts_wrap(char* s);
-  
+
 /* ES3 compilers reject the ES2 idiom "#if GL_OES_standard_derivatives" and
  * an extension directive after precision statements. Derivatives are core in
  * ES3, so neutralize the macro and drop its extension directive. */
@@ -1264,7 +1271,7 @@ static char* glsl_es3_fix(const char* src) {
     *o = 0;
     return out;
 }
-
+  
 static char* glsl_to_es(const char* src) {
     static int said; if (!said && gl_emul_debug_enabled()) { said = 1; fprintf(stderr, "[glsl] build: dsb-vertex-fix\n"); }
     const char* v = strstr(src, "#version");
@@ -2635,6 +2642,728 @@ GLC void glGetnTexImageARB(unsigned t, int lv, unsigned fmt, unsigned type, int 
 GLC void glGetnCompressedTexImageARB(unsigned t, int lv, int bufSize, void* img) {
     glGetnCompressedTexImage(t, lv, bufSize, img);
 }
+
+typedef void (*glc_fn_u1)(unsigned int);
+typedef int (*glc_fn_getloc)(unsigned int, const char*);
+typedef void (*glc_fn_active)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*);
+typedef void (*glc_fn_bindattr)(unsigned int, unsigned int, const char*);
+
+typedef void (*glc_fn_u1f)(int, float);
+typedef void (*glc_fn_u2f)(int, float, float);
+typedef void (*glc_fn_u3f)(int, float, float, float);
+typedef void (*glc_fn_u4f)(int, float, float, float, float);
+typedef void (*glc_fn_u1i)(int, int);
+typedef void (*glc_fn_u2i)(int, int, int);
+typedef void (*glc_fn_u3i)(int, int, int, int);
+typedef void (*glc_fn_u4i)(int, int, int, int, int);
+
+typedef void (*glc_fn_u1fv)(int, int, const float*);
+typedef void (*glc_fn_u2fv)(int, int, const float*);
+typedef void (*glc_fn_u3fv)(int, int, const float*);
+typedef void (*glc_fn_u4fv)(int, int, const float*);
+typedef void (*glc_fn_u1iv)(int, int, const int*);
+typedef void (*glc_fn_u2iv)(int, int, const int*);
+typedef void (*glc_fn_u3iv)(int, int, const int*);
+typedef void (*glc_fn_u4iv)(int, int, const int*);
+
+typedef void (*glc_fn_umat)(int, int, unsigned char, const float*);
+typedef void (*glc_fn_getufv)(unsigned int, int, float*);
+typedef void (*glc_fn_getuiv)(unsigned int, int, int*);
+
+typedef void (*glc_fn_va1f)(unsigned int, float);
+typedef void (*glc_fn_va1s)(unsigned int, short);
+typedef void (*glc_fn_va1d)(unsigned int, double);
+typedef void (*glc_fn_va2f)(unsigned int, float, float);
+typedef void (*glc_fn_va2s)(unsigned int, short, short);
+typedef void (*glc_fn_va2d)(unsigned int, double, double);
+typedef void (*glc_fn_va3f)(unsigned int, float, float, float);
+typedef void (*glc_fn_va3s)(unsigned int, short, short, short);
+typedef void (*glc_fn_va3d)(unsigned int, double, double, double);
+typedef void (*glc_fn_va4f)(unsigned int, float, float, float, float);
+typedef void (*glc_fn_va4s)(unsigned int, short, short, short, short);
+typedef void (*glc_fn_va4d)(unsigned int, double, double, double, double);
+typedef void (*glc_fn_va4nub)(unsigned int, unsigned char, unsigned char, unsigned char, unsigned char);
+
+typedef void (*glc_fn_va1fv)(unsigned int, const float*);
+typedef void (*glc_fn_va1sv)(unsigned int, const short*);
+typedef void (*glc_fn_va1dv)(unsigned int, const double*);
+typedef void (*glc_fn_va2fv)(unsigned int, const float*);
+typedef void (*glc_fn_va2sv)(unsigned int, const short*);
+typedef void (*glc_fn_va2dv)(unsigned int, const double*);
+typedef void (*glc_fn_va3fv)(unsigned int, const float*);
+typedef void (*glc_fn_va3sv)(unsigned int, const short*);
+typedef void (*glc_fn_va3dv)(unsigned int, const double*);
+typedef void (*glc_fn_va4fv)(unsigned int, const float*);
+typedef void (*glc_fn_va4sv)(unsigned int, const short*);
+typedef void (*glc_fn_va4dv)(unsigned int, const double*);
+typedef void (*glc_fn_va4iv)(unsigned int, const int*);
+typedef void (*glc_fn_va4bv)(unsigned int, const signed char*);
+typedef void (*glc_fn_va4ubv)(unsigned int, const unsigned char*);
+typedef void (*glc_fn_va4usv)(unsigned int, const unsigned short*);
+typedef void (*glc_fn_va4uiv)(unsigned int, const unsigned int*);
+typedef void (*glc_fn_va4nbv)(unsigned int, const signed char*);
+typedef void (*glc_fn_va4nsv)(unsigned int, const short*);
+typedef void (*glc_fn_va4niv)(unsigned int, const int*);
+typedef void (*glc_fn_va4nubv)(unsigned int, const unsigned char*);
+typedef void (*glc_fn_va4nusv)(unsigned int, const unsigned short*);
+typedef void (*glc_fn_va4nuiv)(unsigned int, const unsigned int*);
+
+typedef void (*glc_fn_vaptr)(unsigned int, int, unsigned int, unsigned char, int, const void*);
+typedef void (*glc_fn_vaidx)(unsigned int);
+typedef void (*glc_fn_getvadv)(unsigned int, unsigned int, double*);
+typedef void (*glc_fn_getvafv)(unsigned int, unsigned int, float*);
+typedef void (*glc_fn_getvaiv)(unsigned int, unsigned int, int*);
+typedef void (*glc_fn_getvaptrv)(unsigned int, unsigned int, void**);
+
+/* Shader / program / uniform / attrib ARB -> GLC void */
+GLC void glCompileShaderARB(unsigned int shader) {
+    glc_fn_u1 fn = (glc_fn_u1)glc_resolve_gl_sym("glCompileShader");
+    if (fn) fn(shader);
+}
+GLC void glLinkProgramARB(unsigned int program) {
+    glc_fn_u1 fn = (glc_fn_u1)glc_resolve_gl_sym("glLinkProgram");
+    if (fn) fn(program);
+}
+GLC void glValidateProgramARB(unsigned int program) {
+    glc_fn_u1 fn = (glc_fn_u1)glc_resolve_gl_sym("glValidateProgram");
+    if (fn) fn(program);
+}
+GLC int glGetUniformLocationARB(unsigned int program, const char* name) {
+    glc_fn_getloc fn = (glc_fn_getloc)glc_resolve_gl_sym("glGetUniformLocation");
+    return fn ? fn(program, name) : -1;
+}
+GLC void glGetActiveUniformARB(unsigned int program, unsigned int index, int bufSize, int* length, int* size, unsigned int* type, char* name) {
+    glc_fn_active fn = (glc_fn_active)glc_resolve_gl_sym("glGetActiveUniform");
+    if (fn) fn(program, index, bufSize, length, size, type, name);
+}
+GLC void glBindAttribLocationARB(unsigned int program, unsigned int index, const char* name) {
+    glc_fn_bindattr fn = (glc_fn_bindattr)glc_resolve_gl_sym("glBindAttribLocation");
+    if (fn) fn(program, index, name);
+}
+GLC void glGetActiveAttribARB(unsigned int program, unsigned int index, int bufSize, int* length, int* size, unsigned int* type, char* name) {
+    glc_fn_active fn = (glc_fn_active)glc_resolve_gl_sym("glGetActiveAttrib");
+    if (fn) fn(program, index, bufSize, length, size, type, name);
+}
+GLC int glGetAttribLocationARB(unsigned int program, const char* name) {
+    glc_fn_getloc fn = (glc_fn_getloc)glc_resolve_gl_sym("glGetAttribLocation");
+    return fn ? fn(program, name) : -1;
+}
+
+/* Uniform scalars & vectors ARB -> GLC void */
+GLC void glUniform1fARB(int loc, float v0) {
+    glc_fn_u1f fn = (glc_fn_u1f)glc_resolve_gl_sym("glUniform1f");
+    if (fn) fn(loc, v0);
+}
+GLC void glUniform2fARB(int loc, float v0, float v1) {
+    glc_fn_u2f fn = (glc_fn_u2f)glc_resolve_gl_sym("glUniform2f");
+    if (fn) fn(loc, v0, v1);
+}
+GLC void glUniform3fARB(int loc, float v0, float v1, float v2) {
+    glc_fn_u3f fn = (glc_fn_u3f)glc_resolve_gl_sym("glUniform3f");
+    if (fn) fn(loc, v0, v1, v2);
+}
+GLC void glUniform4fARB(int loc, float v0, float v1, float v2, float v3) {
+    glc_fn_u4f fn = (glc_fn_u4f)glc_resolve_gl_sym("glUniform4f");
+    if (fn) fn(loc, v0, v1, v2, v3);
+}
+GLC void glUniform1iARB(int loc, int v0) {
+    glc_fn_u1i fn = (glc_fn_u1i)glc_resolve_gl_sym("glUniform1i");
+    if (fn) fn(loc, v0);
+}
+GLC void glUniform2iARB(int loc, int v0, int v1) {
+    glc_fn_u2i fn = (glc_fn_u2i)glc_resolve_gl_sym("glUniform2i");
+    if (fn) fn(loc, v0, v1);
+}
+GLC void glUniform3iARB(int loc, int v0, int v1, int v2) {
+    glc_fn_u3i fn = (glc_fn_u3i)glc_resolve_gl_sym("glUniform3i");
+    if (fn) fn(loc, v0, v1, v2);
+}
+GLC void glUniform4iARB(int loc, int v0, int v1, int v2, int v3) {
+    glc_fn_u4i fn = (glc_fn_u4i)glc_resolve_gl_sym("glUniform4i");
+    if (fn) fn(loc, v0, v1, v2, v3);
+}
+
+GLC void glUniform1fvARB(int loc, int count, const float* val) {
+    glc_fn_u1fv fn = (glc_fn_u1fv)glc_resolve_gl_sym("glUniform1fv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform2fvARB(int loc, int count, const float* val) {
+    glc_fn_u2fv fn = (glc_fn_u2fv)glc_resolve_gl_sym("glUniform2fv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform3fvARB(int loc, int count, const float* val) {
+    glc_fn_u3fv fn = (glc_fn_u3fv)glc_resolve_gl_sym("glUniform3fv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform4fvARB(int loc, int count, const float* val) {
+    glc_fn_u4fv fn = (glc_fn_u4fv)glc_resolve_gl_sym("glUniform4fv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform1ivARB(int loc, int count, const int* val) {
+    glc_fn_u1iv fn = (glc_fn_u1iv)glc_resolve_gl_sym("glUniform1iv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform2ivARB(int loc, int count, const int* val) {
+    glc_fn_u2iv fn = (glc_fn_u2iv)glc_resolve_gl_sym("glUniform2iv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform3ivARB(int loc, int count, const int* val) {
+    glc_fn_u3iv fn = (glc_fn_u3iv)glc_resolve_gl_sym("glUniform3iv");
+    if (fn) fn(loc, count, val);
+}
+GLC void glUniform4ivARB(int loc, int count, const int* val) {
+    glc_fn_u4iv fn = (glc_fn_u4iv)glc_resolve_gl_sym("glUniform4iv");
+    if (fn) fn(loc, count, val);
+}
+
+/* Uniform matrices & getters ARB -> GLC void */
+GLC void glUniformMatrix2fvARB(int loc, int count, unsigned char transpose, const float* val) {
+    glc_fn_umat fn = (glc_fn_umat)glc_resolve_gl_sym("glUniformMatrix2fv");
+    if (fn) fn(loc, count, transpose, val);
+}
+GLC void glUniformMatrix3fvARB(int loc, int count, unsigned char transpose, const float* val) {
+    glc_fn_umat fn = (glc_fn_umat)glc_resolve_gl_sym("glUniformMatrix3fv");
+    if (fn) fn(loc, count, transpose, val);
+}
+GLC void glUniformMatrix4fvARB(int loc, int count, unsigned char transpose, const float* val) {
+    glc_fn_umat fn = (glc_fn_umat)glc_resolve_gl_sym("glUniformMatrix4fv");
+    if (fn) fn(loc, count, transpose, val);
+}
+GLC void glGetUniformfvARB(unsigned int prog, int loc, float* params) {
+    glc_fn_getufv fn = (glc_fn_getufv)glc_resolve_gl_sym("glGetUniformfv");
+    if (fn) fn(prog, loc, params);
+}
+GLC void glGetUniformivARB(unsigned int prog, int loc, int* params) {
+    glc_fn_getuiv fn = (glc_fn_getuiv)glc_resolve_gl_sym("glGetUniformiv");
+    if (fn) fn(prog, loc, params);
+}
+
+/* VertexAttrib ARB -> GLC void */
+GLC void glVertexAttrib1fARB(unsigned int idx, float x) {
+    glc_fn_va1f fn = (glc_fn_va1f)glc_resolve_gl_sym("glVertexAttrib1f");
+    if (fn) fn(idx, x);
+}
+GLC void glVertexAttrib1sARB(unsigned int idx, short x) {
+    glc_fn_va1s fn = (glc_fn_va1s)glc_resolve_gl_sym("glVertexAttrib1s");
+    if (fn) fn(idx, x);
+}
+GLC void glVertexAttrib1dARB(unsigned int idx, double x) {
+    glc_fn_va1d fn = (glc_fn_va1d)glc_resolve_gl_sym("glVertexAttrib1d");
+    if (fn) fn(idx, x);
+}
+GLC void glVertexAttrib2fARB(unsigned int idx, float x, float y) {
+    glc_fn_va2f fn = (glc_fn_va2f)glc_resolve_gl_sym("glVertexAttrib2f");
+    if (fn) fn(idx, x, y);
+}
+GLC void glVertexAttrib2sARB(unsigned int idx, short x, short y) {
+    glc_fn_va2s fn = (glc_fn_va2s)glc_resolve_gl_sym("glVertexAttrib2s");
+    if (fn) fn(idx, x, y);
+}
+GLC void glVertexAttrib2dARB(unsigned int idx, double x, double y) {
+    glc_fn_va2d fn = (glc_fn_va2d)glc_resolve_gl_sym("glVertexAttrib2d");
+    if (fn) fn(idx, x, y);
+}
+GLC void glVertexAttrib3fARB(unsigned int idx, float x, float y, float z) {
+    glc_fn_va3f fn = (glc_fn_va3f)glc_resolve_gl_sym("glVertexAttrib3f");
+    if (fn) fn(idx, x, y, z);
+}
+GLC void glVertexAttrib3sARB(unsigned int idx, short x, short y, short z) {
+    glc_fn_va3s fn = (glc_fn_va3s)glc_resolve_gl_sym("glVertexAttrib3s");
+    if (fn) fn(idx, x, y, z);
+}
+GLC void glVertexAttrib3dARB(unsigned int idx, double x, double y, double z) {
+    glc_fn_va3d fn = (glc_fn_va3d)glc_resolve_gl_sym("glVertexAttrib3d");
+    if (fn) fn(idx, x, y, z);
+}
+GLC void glVertexAttrib4fARB(unsigned int idx, float x, float y, float z, float w) {
+    glc_fn_va4f fn = (glc_fn_va4f)glc_resolve_gl_sym("glVertexAttrib4f");
+    if (fn) fn(idx, x, y, z, w);
+}
+GLC void glVertexAttrib4sARB(unsigned int idx, short x, short y, short z, short w) {
+    glc_fn_va4s fn = (glc_fn_va4s)glc_resolve_gl_sym("glVertexAttrib4s");
+    if (fn) fn(idx, x, y, z, w);
+}
+GLC void glVertexAttrib4dARB(unsigned int idx, double x, double y, double z, double w) {
+    glc_fn_va4d fn = (glc_fn_va4d)glc_resolve_gl_sym("glVertexAttrib4d");
+    if (fn) fn(idx, x, y, z, w);
+}
+GLC void glVertexAttrib4NubARB(unsigned int idx, unsigned char x, unsigned char y, unsigned char z, unsigned char w) {
+    glc_fn_va4nub fn = (glc_fn_va4nub)glc_resolve_gl_sym("glVertexAttrib4Nub");
+    if (fn) fn(idx, x, y, z, w);
+}
+
+GLC void glVertexAttrib1fvARB(unsigned int idx, const float* v) {
+    glc_fn_va1fv fn = (glc_fn_va1fv)glc_resolve_gl_sym("glVertexAttrib1fv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib1svARB(unsigned int idx, const short* v) {
+    glc_fn_va1sv fn = (glc_fn_va1sv)glc_resolve_gl_sym("glVertexAttrib1sv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib1dvARB(unsigned int idx, const double* v) {
+    glc_fn_va1dv fn = (glc_fn_va1dv)glc_resolve_gl_sym("glVertexAttrib1dv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib2fvARB(unsigned int idx, const float* v) {
+    glc_fn_va2fv fn = (glc_fn_va2fv)glc_resolve_gl_sym("glVertexAttrib2fv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib2svARB(unsigned int idx, const short* v) {
+    glc_fn_va2sv fn = (glc_fn_va2sv)glc_resolve_gl_sym("glVertexAttrib2sv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib2dvARB(unsigned int idx, const double* v) {
+    glc_fn_va2dv fn = (glc_fn_va2dv)glc_resolve_gl_sym("glVertexAttrib2dv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib3fvARB(unsigned int idx, const float* v) {
+    glc_fn_va3fv fn = (glc_fn_va3fv)glc_resolve_gl_sym("glVertexAttrib3fv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib3svARB(unsigned int idx, const short* v) {
+    glc_fn_va3sv fn = (glc_fn_va3sv)glc_resolve_gl_sym("glVertexAttrib3sv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib3dvARB(unsigned int idx, const double* v) {
+    glc_fn_va3dv fn = (glc_fn_va3dv)glc_resolve_gl_sym("glVertexAttrib3dv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4fvARB(unsigned int idx, const float* v) {
+    glc_fn_va4fv fn = (glc_fn_va4fv)glc_resolve_gl_sym("glVertexAttrib4fv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4svARB(unsigned int idx, const short* v) {
+    glc_fn_va4sv fn = (glc_fn_va4sv)glc_resolve_gl_sym("glVertexAttrib4sv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4dvARB(unsigned int idx, const double* v) {
+    glc_fn_va4dv fn = (glc_fn_va4dv)glc_resolve_gl_sym("glVertexAttrib4dv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4ivARB(unsigned int idx, const int* v) {
+    glc_fn_va4iv fn = (glc_fn_va4iv)glc_resolve_gl_sym("glVertexAttrib4iv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4bvARB(unsigned int idx, const signed char* v) {
+    glc_fn_va4bv fn = (glc_fn_va4bv)glc_resolve_gl_sym("glVertexAttrib4bv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4ubvARB(unsigned int idx, const unsigned char* v) {
+    glc_fn_va4ubv fn = (glc_fn_va4ubv)glc_resolve_gl_sym("glVertexAttrib4ubv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4usvARB(unsigned int idx, const unsigned short* v) {
+    glc_fn_va4usv fn = (glc_fn_va4usv)glc_resolve_gl_sym("glVertexAttrib4usv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4uivARB(unsigned int idx, const unsigned int* v) {
+    glc_fn_va4uiv fn = (glc_fn_va4uiv)glc_resolve_gl_sym("glVertexAttrib4uiv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4NbvARB(unsigned int idx, const signed char* v) {
+    glc_fn_va4nbv fn = (glc_fn_va4nbv)glc_resolve_gl_sym("glVertexAttrib4Nbv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4NsvARB(unsigned int idx, const short* v) {
+    glc_fn_va4nsv fn = (glc_fn_va4nsv)glc_resolve_gl_sym("glVertexAttrib4Nsv");
+    if (fn) fn(idx, v);
+}
+
+GLC void glVertexAttrib4NivARB(unsigned int idx, const int* v) {
+    glc_fn_va4niv fn = (glc_fn_va4niv)glc_resolve_gl_sym("glVertexAttrib4Niv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4NubvARB(unsigned int idx, const unsigned char* v) {
+    glc_fn_va4nubv fn = (glc_fn_va4nubv)glc_resolve_gl_sym("glVertexAttrib4Nubv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4NusvARB(unsigned int idx, const unsigned short* v) {
+    glc_fn_va4nusv fn = (glc_fn_va4nusv)glc_resolve_gl_sym("glVertexAttrib4Nusv");
+    if (fn) fn(idx, v);
+}
+GLC void glVertexAttrib4NuivARB(unsigned int idx, const unsigned int* v) {
+    glc_fn_va4nuiv fn = (glc_fn_va4nuiv)glc_resolve_gl_sym("glVertexAttrib4Nuiv");
+    if (fn) fn(idx, v);
+}
+
+GLC void glVertexAttribPointerARB(unsigned int idx, int size, unsigned int type, unsigned char normalized, int stride, const void* ptr) {
+    glc_fn_vaptr fn = (glc_fn_vaptr)glc_resolve_gl_sym("glVertexAttribPointer");
+    if (fn) fn(idx, size, type, normalized, stride, ptr);
+}
+GLC void glEnableVertexAttribArrayARB(unsigned int idx) {
+    glc_fn_vaidx fn = (glc_fn_vaidx)glc_resolve_gl_sym("glEnableVertexAttribArray");
+    if (fn) fn(idx);
+}
+GLC void glDisableVertexAttribArrayARB(unsigned int idx) {
+    glc_fn_vaidx fn = (glc_fn_vaidx)glc_resolve_gl_sym("glDisableVertexAttribArray");
+    if (fn) fn(idx);
+}
+GLC void glGetVertexAttribdvARB(unsigned int idx, unsigned int pname, double* params) {
+    glc_fn_getvadv fn = (glc_fn_getvadv)glc_resolve_gl_sym("glGetVertexAttribdv");
+    if (fn) fn(idx, pname, params);
+}
+GLC void glGetVertexAttribfvARB(unsigned int idx, unsigned int pname, float* params) {
+    glc_fn_getvafv fn = (glc_fn_getvafv)glc_resolve_gl_sym("glGetVertexAttribfv");
+    if (fn) fn(idx, pname, params);
+}
+GLC void glGetVertexAttribivARB(unsigned int idx, unsigned int pname, int* params) {
+    glc_fn_getvaiv fn = (glc_fn_getvaiv)glc_resolve_gl_sym("glGetVertexAttribiv");
+    if (fn) fn(idx, pname, params);
+}
+GLC void glGetVertexAttribPointervARB(unsigned int idx, unsigned int pname, void** ptr) {
+    glc_fn_getvaptrv fn = (glc_fn_getvaptrv)glc_resolve_gl_sym("glGetVertexAttribPointerv");
+    if (fn) fn(idx, pname, ptr);
+}
+
       
+/* ===== Remaining getproc MISS: legacy colour setters, EdgeFlag, GetShaderSourceARB, GetnXxxARB ===== */
+
+/* Cached resolve: glColor* is called per vertex, so avoid dlsym on every call. */
+typedef void (*glc_fn_c4f)(float, float, float, float);
+static void glc_color4f(float r, float g, float b, float a) {
+    static glc_fn_c4f fn;
+    if (!fn) fn = (glc_fn_c4f)glc_resolve_gl_sym("glColor4f");
+    if (fn) fn(r, g, b, a);
+}
+
+/* GL signed -> float: f = (2c + 1) / (2^bits - 1) */
+#define GLC_SB(v) (((float)(v) * 2.0f + 1.0f) / 255.0f)
+#define GLC_SS(v) (((float)(v) * 2.0f + 1.0f) / 65535.0f)
+#define GLC_SI(v) ((float)(((double)(v) * 2.0 + 1.0) / 4294967295.0))
+
+GLC void glColor3b(signed char r, signed char g, signed char b) {
+    glc_color4f(GLC_SB(r), GLC_SB(g), GLC_SB(b), 1.0f);
+}
+GLC void glColor3s(short r, short g, short b) {
+    glc_color4f(GLC_SS(r), GLC_SS(g), GLC_SS(b), 1.0f);
+}
+GLC void glColor3i(int r, int g, int b) {
+    glc_color4f(GLC_SI(r), GLC_SI(g), GLC_SI(b), 1.0f);
+}
+GLC void glColor4b(signed char r, signed char g, signed char b, signed char a) {
+    glc_color4f(GLC_SB(r), GLC_SB(g), GLC_SB(b), GLC_SB(a));
+}
+GLC void glColor4s(short r, short g, short b, short a) {
+    glc_color4f(GLC_SS(r), GLC_SS(g), GLC_SS(b), GLC_SS(a));
+}
+GLC void glColor4i(int r, int g, int b, int a) {
+    glc_color4f(GLC_SI(r), GLC_SI(g), GLC_SI(b), GLC_SI(a));
+}
+
+/* ES has no edge flags: accepted and ignored (polygons are always filled/drawn whole). */
+GLC void glEdgeFlag(unsigned char flag) { (void)flag; }
+
+/* Returns the source as stored by the driver (i.e. after our GLSL translation). */
+GLC void glGetShaderSourceARB(unsigned obj, int maxLength, int* length, char* source) {
+    RP(glGetShaderSource, Q_log)(obj, maxLength, length, source);
+}
+
+/* ARB_robustness "n" variants of desktop-only queries. ES has no backing entry point, so:
+ * forward to the un-sized function if something in the process exports it, else do nothing.
+ * bufSize is not enforced on the forwarded path. */
+typedef void (*glc_fn_gm)(unsigned, unsigned, void*);
+typedef void (*glc_fn_gpm)(unsigned, void*);
+typedef void (*glc_fn_gps)(void*);
+typedef void (*glc_fn_gct)(unsigned, unsigned, unsigned, void*);
+typedef void (*glc_fn_gsf)(unsigned, unsigned, unsigned, void*, void*, void*);
+typedef void (*glc_fn_ghm)(unsigned, unsigned char, unsigned, unsigned, void*);
+
+GLC void glGetnMapdvARB(unsigned target, unsigned query, int bufSize, double* v) {
+    (void)bufSize; glc_fn_gm fn = (glc_fn_gm)glc_resolve_gl_sym("glGetMapdv"); if (fn) fn(target, query, v);
+}
+GLC void glGetnMapfvARB(unsigned target, unsigned query, int bufSize, float* v) {
+    (void)bufSize; glc_fn_gm fn = (glc_fn_gm)glc_resolve_gl_sym("glGetMapfv"); if (fn) fn(target, query, v);
+}
+GLC void glGetnMapivARB(unsigned target, unsigned query, int bufSize, int* v) {
+    (void)bufSize; glc_fn_gm fn = (glc_fn_gm)glc_resolve_gl_sym("glGetMapiv"); if (fn) fn(target, query, v);
+}
+GLC void glGetnPixelMapfvARB(unsigned map, int bufSize, float* v) {
+    (void)bufSize; glc_fn_gpm fn = (glc_fn_gpm)glc_resolve_gl_sym("glGetPixelMapfv"); if (fn) fn(map, v);
+}
+GLC void glGetnPixelMapuivARB(unsigned map, int bufSize, unsigned* v) {
+    (void)bufSize; glc_fn_gpm fn = (glc_fn_gpm)glc_resolve_gl_sym("glGetPixelMapuiv"); if (fn) fn(map, v);
+}
+GLC void glGetnPixelMapusvARB(unsigned map, int bufSize, unsigned short* v) {
+    (void)bufSize; glc_fn_gpm fn = (glc_fn_gpm)glc_resolve_gl_sym("glGetPixelMapusv"); if (fn) fn(map, v);
+}
+GLC void glGetnPolygonStippleARB(int bufSize, unsigned char* pattern) {
+    (void)bufSize; glc_fn_gps fn = (glc_fn_gps)glc_resolve_gl_sym("glGetPolygonStipple"); if (fn) fn(pattern);
+}
+GLC void glGetnColorTableARB(unsigned target, unsigned format, unsigned type, int bufSize, void* table) {
+    (void)bufSize; glc_fn_gct fn = (glc_fn_gct)glc_resolve_gl_sym("glGetColorTable"); if (fn) fn(target, format, type, table);
+}
+GLC void glGetnConvolutionFilterARB(unsigned target, unsigned format, unsigned type, int bufSize, void* image) {
+    (void)bufSize; glc_fn_gct fn = (glc_fn_gct)glc_resolve_gl_sym("glGetConvolutionFilter"); if (fn) fn(target, format, type, image);
+}
+GLC void glGetnSeparableFilterARB(unsigned target, unsigned format, unsigned type,
+                                  int rowBufSize, void* row, int columnBufSize, void* column, void* span) {
+    (void)rowBufSize; (void)columnBufSize;
+    glc_fn_gsf fn = (glc_fn_gsf)glc_resolve_gl_sym("glGetSeparableFilter");
+    if (fn) fn(target, format, type, row, column, span);
+}
+GLC void glGetnHistogramARB(unsigned target, unsigned char reset, unsigned format, unsigned type, int bufSize, void* values) {
+    (void)bufSize; glc_fn_ghm fn = (glc_fn_ghm)glc_resolve_gl_sym("glGetHistogram"); if (fn) fn(target, reset, format, type, values);
+}
+GLC void glGetnMinmaxARB(unsigned target, unsigned char reset, unsigned format, unsigned type, int bufSize, void* values) {
+    (void)bufSize; glc_fn_ghm fn = (glc_fn_ghm)glc_resolve_gl_sym("glGetMinmax"); if (fn) fn(target, reset, format, type, values);
+}
+
+
+/* ===== GL 4.x entry points that map onto ES 3.2 =====
+ * ES has a single viewport / scissor / depth range / query stream, so the *Indexed and *Array
+ * variants act on index 0 only; any other index is ignored (logged with GL_DEBUG=1).
+ * No GL error is raised for those: this file has no error-injection path. */
+typedef void (*gx_fn_i4)(int, int, int, int);
+typedef void (*gx_fn_ff)(float, float);
+typedef void (*gx_fn_getfv)(unsigned, float*);
+typedef void (*gx_fn_bq)(unsigned, unsigned);
+typedef void (*gx_fn_eq)(unsigned);
+typedef void (*gx_fn_gqiv)(unsigned, unsigned, int*);
+typedef void (*gx_fn_gifv)(unsigned, unsigned, unsigned, int, int*);
+
+static int gx_idx_ok(const char* fn, unsigned idx) {
+    if (idx == 0) return 1;
+    if (gl_emul_debug_enabled())
+        fprintf(stderr, "[gl_emul] %s: index %u ignored (only index 0 exists)\n", fn, idx);
+    return 0;
+}
+
+/* 1 if the [first, first+count) range contains index 0 */
+static int gx_range_has0(const char* fn, unsigned first, int count) {
+    if (count <= 0) return 0;
+    if ((unsigned long long)first + (unsigned)count > 1ull && gl_emul_debug_enabled())
+        fprintf(stderr, "[gl_emul] %s: first=%u count=%d, indices >= 1 ignored\n", fn, first, count);
+    return first == 0;
+}
+
+/* ES viewport/scissor are integer: fractional parts of the float viewport are truncated. */
+static void gx_viewport(float x, float y, float w, float h) {
+    gx_fn_i4 fn = (gx_fn_i4)glc_resolve_gl_sym("glViewport");
+    if (fn) fn((int)x, (int)y, (int)w, (int)h);
+}
+static void gx_scissor(int x, int y, int w, int h) {
+    gx_fn_i4 fn = (gx_fn_i4)glc_resolve_gl_sym("glScissor");
+    if (fn) fn(x, y, w, h);
+}
+static void gx_depthrange(double n, double f) {
+    gx_fn_ff fn = (gx_fn_ff)glc_resolve_gl_sym("glDepthRangef");
+    if (fn) fn((float)n, (float)f);
+}
+
+GLC void glViewportIndexedf(unsigned index, float x, float y, float w, float h) {
+    if (gx_idx_ok("glViewportIndexedf", index)) gx_viewport(x, y, w, h);
+}
+GLC void glViewportIndexedfv(unsigned index, const float* v) {
+    if (v && gx_idx_ok("glViewportIndexedfv", index)) gx_viewport(v[0], v[1], v[2], v[3]);
+}
+GLC void glViewportArrayv(unsigned first, int count, const float* v) {
+    if (v && gx_range_has0("glViewportArrayv", first, count)) gx_viewport(v[0], v[1], v[2], v[3]);
+}
+
+GLC void glScissorIndexed(unsigned index, int l, int b, int w, int h) {
+    if (gx_idx_ok("glScissorIndexed", index)) gx_scissor(l, b, w, h);
+}
+GLC void glScissorIndexedv(unsigned index, const int* v) {
+    if (v && gx_idx_ok("glScissorIndexedv", index)) gx_scissor(v[0], v[1], v[2], v[3]);
+}
+GLC void glScissorArrayv(unsigned first, int count, const int* v) {
+    if (v && gx_range_has0("glScissorArrayv", first, count)) gx_scissor(v[0], v[1], v[2], v[3]);
+}
+
+GLC void glDepthRangeIndexed(unsigned index, double n, double f) {
+    if (gx_idx_ok("glDepthRangeIndexed", index)) gx_depthrange(n, f);
+}
+GLC void glDepthRangeArrayv(unsigned first, int count, const double* v) {
+    if (v && gx_range_has0("glDepthRangeArrayv", first, count)) gx_depthrange(v[0], v[1]);
+}
+
+/* targets: GL_VIEWPORT 0x0BA2, GL_SCISSOR_BOX 0x0C10, GL_DEPTH_RANGE 0x0B70 */
+GLC void glGetFloati_v(unsigned target, unsigned index, float* data) {
+    if (!data || !gx_idx_ok("glGetFloati_v", index)) return;
+    gx_fn_getfv fn = (gx_fn_getfv)glc_resolve_gl_sym("glGetFloatv");
+    if (fn) fn(target, data);
+}
+GLC void glGetDoublei_v(unsigned target, unsigned index, double* data) {
+    float tmp[4] = {0, 0, 0, 0};
+    if (!data || !gx_idx_ok("glGetDoublei_v", index)) return;
+    gx_fn_getfv fn = (gx_fn_getfv)glc_resolve_gl_sym("glGetFloatv");
+    if (!fn) return;
+    fn(target, tmp);
+    int n = (target == 0x0B70) ? 2 : 4;
+    for (int i = 0; i < n; i++) data[i] = (double)tmp[i];
+}
+
+/* Indexed queries: index 0 == the normal query */
+GLC void glBeginQueryIndexed(unsigned target, unsigned index, unsigned id) {
+    if (!gx_idx_ok("glBeginQueryIndexed", index)) return;
+    gx_fn_bq fn = (gx_fn_bq)glc_resolve_gl_sym("glBeginQuery");
+    if (fn) fn(target, id);
+}
+GLC void glEndQueryIndexed(unsigned target, unsigned index) {
+    if (!gx_idx_ok("glEndQueryIndexed", index)) return;
+    gx_fn_eq fn = (gx_fn_eq)glc_resolve_gl_sym("glEndQuery");
+    if (fn) fn(target);
+}
+GLC void glGetQueryIndexediv(unsigned target, unsigned index, unsigned pname, int* params) {
+    if (!params || !gx_idx_ok("glGetQueryIndexediv", index)) return;
+    gx_fn_gqiv fn = (gx_fn_gqiv)glc_resolve_gl_sym("glGetQueryiv");
+    if (fn) fn(target, pname, params);
+}
+
+/* Non-count multi draw: same approach as glMultiDraw*IndirectCount above.
+ * `indirect` is an offset into GL_DRAW_INDIRECT_BUFFER; stride 0 = tightly packed. */
+GLC void glMultiDrawArraysIndirect(unsigned mode, const void* indirect, int drawcount, int stride) {
+    if (drawcount <= 0 || stride < 0) return;
+    size_t st = stride ? (size_t)stride : 16;                    /* DrawArraysIndirectCommand */
+    for (int i = 0; i < drawcount; i++)
+        RP(glDrawArraysIndirect, G46_dai)(mode, (const char*)indirect + (size_t)i * st);
+}
+GLC void glMultiDrawElementsIndirect(unsigned mode, unsigned type, const void* indirect,
+                                     int drawcount, int stride) {
+    if (drawcount <= 0 || stride < 0) return;
+    size_t st = stride ? (size_t)stride : 20;                    /* DrawElementsIndirectCommand */
+    for (int i = 0; i < drawcount; i++)
+        RP(glDrawElementsIndirect, G46_dei)(mode, type, (const char*)indirect + (size_t)i * st);
+}
+
+/* ARB_indirect_parameters names (advertised in emu_arb3) -> the core 4.6 implementations */
+GLC void glMultiDrawArraysIndirectCountARB(unsigned mode, const void* indirect, long drawcount,
+                                           int maxdraw, int stride) {
+    glMultiDrawArraysIndirectCount(mode, indirect, drawcount, maxdraw, stride);
+}
+GLC void glMultiDrawElementsIndirectCountARB(unsigned mode, unsigned type, const void* indirect,
+                                             long drawcount, int maxdraw, int stride) {
+    glMultiDrawElementsIndirectCount(mode, type, indirect, drawcount, maxdraw, stride);
+}
+
+/* 64-bit variant of glGetInternalformativ: query as int, then widen. Number of values written
+ * matches GL: SAMPLES -> NUM_SAMPLE_COUNTS values, every other pname -> 1. */
+GLC void glGetInternalformati64v(unsigned target, unsigned fmt, unsigned pname, int bufSize, long long* params) {
+    int tmp[64];
+    if (bufSize <= 0 || !params) return;
+    gx_fn_gifv fn = (gx_fn_gifv)glc_resolve_gl_sym("glGetInternalformativ");
+    if (!fn) return;
+    int n = 1;
+    if (pname == 0x80A9) {                                       /* GL_SAMPLES */
+        int ns = 0;
+        fn(target, fmt, 0x9380, 1, &ns);                         /* GL_NUM_SAMPLE_COUNTS */
+        n = ns;
+    }
+    if (n > bufSize) n = bufSize;
+    if (n > 64) n = 64;
+    if (n <= 0) return;
+    for (int i = 0; i < n; i++) tmp[i] = 0;
+    fn(target, fmt, pname, n, tmp);
+    for (int i = 0; i < n; i++) params[i] = (long long)tmp[i];
+}
+
+
+/* ===== Packed 2_10_10_10 vertex data (ARB_vertex_type_2_10_10_10_rev), unpacked on the CPU =====
+ * Attribs go to glVertexAttribNf; immediate-mode ones go to the matching float entry point of the
+ * compat layer (resolved at call time, silently dropped if the layer does not export it).
+ * Only GL_UNSIGNED_INT_2_10_10_10_REV / GL_INT_2_10_10_10_REV are handled; other types are ignored. */
+static int gx_sx(unsigned v, int bits) { unsigned m = 1u << (bits - 1); return (int)((v ^ m) - m); }
+static float gx_snorm(int c, int den) { float f = (float)c / (float)den; return f < -1.0f ? -1.0f : f; }
+
+static int gx_unpack(unsigned type, int normalized, unsigned p, float o[4]) {
+    unsigned x = p & 0x3FFu, y = (p >> 10) & 0x3FFu, z = (p >> 20) & 0x3FFu, w = p >> 30;
+    if (type == 0x8368) {                                        /* GL_UNSIGNED_INT_2_10_10_10_REV */
+        if (normalized) { o[0] = x / 1023.0f; o[1] = y / 1023.0f; o[2] = z / 1023.0f; o[3] = w / 3.0f; }
+        else            { o[0] = (float)x; o[1] = (float)y; o[2] = (float)z; o[3] = (float)w; }
+        return 1;
+    }
+    if (type == 0x8D9F) {                                        /* GL_INT_2_10_10_10_REV */
+        int sx = gx_sx(x, 10), sy = gx_sx(y, 10), sz = gx_sx(z, 10), sw = gx_sx(w, 2);
+        if (normalized) { o[0] = gx_snorm(sx, 511); o[1] = gx_snorm(sy, 511); o[2] = gx_snorm(sz, 511); o[3] = gx_snorm(sw, 1); }
+        else            { o[0] = (float)sx; o[1] = (float)sy; o[2] = (float)sz; o[3] = (float)sw; }
+        return 1;
+    }
+    if (gl_emul_debug_enabled()) fprintf(stderr, "[gl_emul] packed vertex data: unsupported type 0x%x ignored\n", type);
+    return 0;
+}
+
+typedef void (*gx_f1)(float);
+typedef void (*gx_f2)(float, float);
+typedef void (*gx_f3)(float, float, float);
+typedef void (*gx_f4)(float, float, float, float);
+typedef void (*gx_uf1)(unsigned, float);
+typedef void (*gx_uf2)(unsigned, float, float);
+typedef void (*gx_uf3)(unsigned, float, float, float);
+typedef void (*gx_uf4)(unsigned, float, float, float, float);
+
+/* calls <base><n>f(f[0..n-1]) or, with `lead`, <base><n>f(first, f[0..n-1]) */
+static void gx_call(const char* base, int n, int lead, unsigned first, const float* f) {
+    char name[64];
+    snprintf(name, sizeof name, "%s%df", base, n);
+    void* p = glc_resolve_gl_sym(name);
+    if (!p && lead) { snprintf(name, sizeof name, "%s%dfARB", base, n); p = glc_resolve_gl_sym(name); }
+    if (!p) return;
+    if (!lead) {
+        switch (n) {
+        case 1: ((gx_f1)p)(f[0]); break;
+        case 2: ((gx_f2)p)(f[0], f[1]); break;
+        case 3: ((gx_f3)p)(f[0], f[1], f[2]); break;
+        case 4: ((gx_f4)p)(f[0], f[1], f[2], f[3]); break;
+        }
+    } else {
+        switch (n) {
+        case 1: ((gx_uf1)p)(first, f[0]); break;
+        case 2: ((gx_uf2)p)(first, f[0], f[1]); break;
+        case 3: ((gx_uf3)p)(first, f[0], f[1], f[2]); break;
+        case 4: ((gx_uf4)p)(first, f[0], f[1], f[2], f[3]); break;
+        }
+    }
+}
+
+/* glVertexAttrib<N>f(index, ...): missing y/z/w default to 0/0/1 on the GL side */
+#define GX_ATTRIBP(N) \
+GLC void glVertexAttribP##N##ui(unsigned idx, unsigned type, unsigned char norm, unsigned v) { \
+    float f[4]; if (gx_unpack(type, norm, v, f)) gx_call("glVertexAttrib", N, 1, idx, f); } \
+GLC void glVertexAttribP##N##uiv(unsigned idx, unsigned type, unsigned char norm, const unsigned* v) { \
+    if (v) glVertexAttribP##N##ui(idx, type, norm, *v); }
+GX_ATTRIBP(1) GX_ATTRIBP(2) GX_ATTRIBP(3) GX_ATTRIBP(4)
+
+/* Vertex/TexCoord: values taken as-is (not normalized); Normal/Color/SecondaryColor: normalized */
+#define GX_IMM(Fn, Base, N, NORM) \
+GLC void Fn##ui(unsigned type, unsigned v) { \
+    float f[4]; if (gx_unpack(type, NORM, v, f)) gx_call(Base, N, 0, 0, f); } \
+GLC void Fn##uiv(unsigned type, const unsigned* v) { if (v) Fn##ui(type, *v); }
+GX_IMM(glVertexP2, "glVertex", 2, 0)  GX_IMM(glVertexP3, "glVertex", 3, 0)  GX_IMM(glVertexP4, "glVertex", 4, 0)
+GX_IMM(glTexCoordP1, "glTexCoord", 1, 0) GX_IMM(glTexCoordP2, "glTexCoord", 2, 0)
+GX_IMM(glTexCoordP3, "glTexCoord", 3, 0) GX_IMM(glTexCoordP4, "glTexCoord", 4, 0)
+GX_IMM(glNormalP3, "glNormal", 3, 1)
+GX_IMM(glColorP3, "glColor", 3, 1)    GX_IMM(glColorP4, "glColor", 4, 1)
+GX_IMM(glSecondaryColorP3, "glSecondaryColor", 3, 1)
+
+#define GX_MTC(N) \
+GLC void glMultiTexCoordP##N##ui(unsigned tex, unsigned type, unsigned v) { \
+    float f[4]; if (gx_unpack(type, 0, v, f)) gx_call("glMultiTexCoord", N, 1, tex, f); } \
+GLC void glMultiTexCoordP##N##uiv(unsigned tex, unsigned type, const unsigned* v) { \
+    if (v) glMultiTexCoordP##N##ui(tex, type, *v); }
+GX_MTC(1) GX_MTC(2) GX_MTC(3) GX_MTC(4)
+
+/* ===== GLSL subroutines: ES has none, so every program reports zero subroutines ===== */
+GLC unsigned glGetSubroutineIndex(unsigned program, unsigned shadertype, const char* name) {
+    (void)program; (void)shadertype; (void)name;
+    return 0xFFFFFFFFu;                                          /* GL_INVALID_INDEX */
+}
+GLC int glGetSubroutineUniformLocation(unsigned program, unsigned shadertype, const char* name) {
+    (void)program; (void)shadertype; (void)name;
+    return -1;
+}
+/* all of ACTIVE_SUBROUTINES / _UNIFORMS / _UNIFORM_LOCATIONS / _MAX_LENGTH / _UNIFORM_MAX_LENGTH are 0 */
+GLC void glGetProgramStageiv(unsigned program, unsigned shadertype, unsigned pname, int* values) {
+    (void)program; (void)shadertype; (void)pname;
+    if (values) *values = 0;
+}
+
+GLC void glClientActiveTextureARB(unsigned texture) {
+    RP(glActiveTexture, F_ui)(texture);
+}
+
+GLC void glGetProgramivARB(unsigned target, unsigned pname, int* params) {
+    if (params) *params = 0; 
+}
+
 #include "gl_extmem.c"
 #include "gl_es_alias.c"

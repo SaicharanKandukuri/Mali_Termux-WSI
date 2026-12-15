@@ -199,6 +199,7 @@ glu:    $(GLU_OUT)
 glut:   $(GLUT_OUT)
 glfw:   $(GLFW_OUT)
 gbm:    $(GBM_OUT)
+drm:    $(DRM_OUT)
 drm:    $(DRM_OUT) drm-sink
 dri:    $(DRI_OUT)
 gles:   $(GLES_OUT)
@@ -278,7 +279,6 @@ $(DRM_OUT): $(DRM_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DRM_CFLAGS) -shared -Wl,-soname,libdrm.so.2 $^ -o $@ $(LDFLAGS) -ldl -lnativewindow
 	cp $(DRM_OUT) $(BUILD)/libdrm.so
-
 $(DRM_SINK_OUT): API/drm/Sinks/libdrm_ahb_log.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DRM_CFLAGS) -shared -fPIC -Wl,-soname,libdrm_ahb_log.so $< -o $@

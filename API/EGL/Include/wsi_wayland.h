@@ -30,6 +30,7 @@ int  wl_wsi_has_shm(wl_wsi* w);
 /* Creates n wl_shm buffers and returns one writable mapping per slot. */
 int  wl_wsi_shm_setup(wl_wsi* w, int n, int width, int height,
                       uint32_t stride, uint32_t fourcc, void** maps);
+
 /* Takes ownership of dfd (always closes it). 0 = OK */
 int  wl_wsi_add_buffer(wl_wsi* w, int slot, int dfd, int width, int height,
                        uint32_t stride, uint32_t fourcc);
@@ -38,6 +39,7 @@ void wl_wsi_drop_buffers(wl_wsi* w);    /* keep surface/queue, retire old buffer
 /* Resize bookkeeping: drop() tells whether the slot buffer was kept by the
  * compositor; free_cb() arrives when a kept buffer is finally released. */
 void wl_wsi_set_slot_hooks(wl_wsi* w, wl_wsi_retire_fn drop, wl_wsi_retire_fn free_cb);
+
 int  wl_wsi_start(wl_wsi* w);          /* thread only if SHIM_WL_THREAD=1 */
 int  wl_wsi_pump(wl_wsi* w, int timeout_ms);       /* app thread: read+dispatch our queue */
 int  wl_wsi_wait_frame(wl_wsi* w, int timeout_ms); /* block until previous frame callback */

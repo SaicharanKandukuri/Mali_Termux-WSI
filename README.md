@@ -57,6 +57,7 @@ To run this WSI shim and achieve hardware acceleration, your device and environm
 
 | API | Requirement |
 | :--- | :--- |
+| EGL | 1.4 or 1.5. |
 | OpenGL ES | OpenGL ES 3.2 (required for zero-copy paths and compute shaders). |
 | Vulkan | Vulkan 1.1 or newer (required for the Vulkan WSI path). |
 
@@ -1521,11 +1522,14 @@ without an EGL X11 platform in the driver.
   is recreated. The hint is write-only: querying it returns
   `EGL_BAD_ATTRIBUTE`.
 - **Wayland:** window surfaces (`wl_egl_window`) use the same offscreen FBO and
-  GPU pass as X11. The AHardwareBuffers are shared as `wl_buffer`s through
-  `zwp_linux_dmabuf_v1` and presented with `wl_surface.attach/commit`.
+  GPU pass as X11. `zwp_linux_dmabuf_v1` is bound at v4 when available and its
+  format table is parsed; only linear buffers are used because the shim
+  allocates linear `AHardwareBuffer`s. The AHardwareBuffers are shared as `wl_buffer`s
+  through `zwp_linux_dmabuf_v1` and presented with `wl_surface.attach/commit`.
   `wl_buffer.release` frees slots and `wl_egl_window_resize` triggers a rebuild
-  on the next swap. There is no legacy WSI fallback: if the dmabuf path fails,
-  `eglMakeCurrent` fails.
+  on the next swap. If the compositor offers no usable dmabuf format, or
+  `SHIM_WL_FORCE_SHM=1` is set, the surface falls back to `wl_shm` and copies
+  each completed frame with `glReadPixels`.
 
 ### Limitations
 

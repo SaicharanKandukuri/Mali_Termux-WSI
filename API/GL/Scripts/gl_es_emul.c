@@ -1179,7 +1179,7 @@ static void gl_strip_depth_layout(char* b, size_t n) {
     }
 }
 
-  /* ES 3.20 does not allow layout(offset=N) on uniform-block members. std140
+/* ES 3.20 does not allow layout(offset=N) on uniform-block members. std140
  * already determines the offsets, so drop just that qualifier and keep any
  * other layout tokens (for example std140 and binding). */
 static size_t gl_strip_offset_layout(char* b, size_t n) {
@@ -1235,7 +1235,6 @@ static size_t gl_strip_offset_layout(char* b, size_t n) {
     return n;
 }
 
-
 static char* gl_expand_paste(const char* src);
 static char* ts_wrap(char* s);
 
@@ -1283,6 +1282,7 @@ static char* glsl_to_es(const char* src) {
         if (!eol) return NULL;
         ver = atoi(v + 8);
         if (gl_has(v, (size_t)(eol - v), " es")) return ver >= 300 ? glsl_es3_fix(src) : NULL;
+        if (ver == 100) return NULL;
         start = eol + 1;
     }
     int legacy = ver < 130;
@@ -1344,7 +1344,7 @@ static char* glsl_to_es(const char* src) {
         gl_rep_word(body, bn, "texture2DProj", "textureProj  ");
         { char* w = ts_wrap(body); if (w != body) { free(body); body = w; bn = strlen(w); } }
         gl_strip_depth_layout(body, bn);
-      bn = gl_strip_offset_layout(body, bn);
+        bn = gl_strip_offset_layout(body, bn);
         if (gl_word(body, bn, "gl_Position")) {
             body[bn] = 0;
             char* pe = gl_expand_paste(body);

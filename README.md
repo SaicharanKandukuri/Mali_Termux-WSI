@@ -616,7 +616,8 @@ the reported version up to GL 4.6.
   SRGB8_ALPHA8), plus the OES 3D footprints. HDR ASTC support depends on the
   GPU generation; check `GL_KHR_texture_compression_astc_hdr` in the extension
   string at runtime.
-
+- Power-of-two limits: Mali reports GL_MAX_TEXTURE_SIZE = 16383 (not 16384). Apps like Blender assume a power-of-two atlas; rows after 16383 are misplaced and text/icons break. The shim rounds GL_MAX_TEXTURE_SIZE, GL_MAX_3D_TEXTURE_SIZE, GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_RENDERBUFFER_SIZE down to a power of two in glGetIntegerv (16383 → 8192).
+  
 ## WGL
 
 Path: `API/GL/WGL`

@@ -807,12 +807,7 @@ int drmPrimeFDToHandle(int fd, int pfd, uint32_t* h) { (void)fd; return prime_to
 int drmCloseBufferHandle(int fd, uint32_t h) { (void)fd; return bo_close(h); }
 
 /* ---- ioctl ---- */
-int drmIoctl(int fd, unsigned long req, void* arg) {
-    if (!is_ours(fd)) {
-        int r;
-        do { r = ioctl(fd, req, arg); } while (r == -1 && (errno == EINTR || errno == EAGAIN));
-        return r;
-    }
+static int drm_ioctl_fake(int fd, unsigned long req, void* arg) {
     switch (req) {
     case DRM_IOCTL_MODE_CREATE_DUMB: {
         struct drm_mode_create_dumb* a = arg;
@@ -840,6 +835,19 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
     case DRM_IOCTL_GET_MAGIC:  ((struct drm_auth*)arg)->magic = 1; return 0;
     case DRM_IOCTL_AUTH_MAGIC: return 0;
     case DRM_IOCTL_SET_CLIENT_CAP: case DRM_IOCTL_SET_MASTER: case DRM_IOCTL_DROP_MASTER: return 0;
+    case DRM_IOCTL_VERSION: {
+        struct drm_version* a = arg;
+        drmVersionPtr v = drmGetVersion(fd);
+        if (!v) { errno = ENOMEM; return -1; }
+        a->version_major = v->version_major; a->version_minor = v->version_minor;
+        a->version_patchlevel = v->version_patchlevel;
+        /* copy what fits (no NUL), report the full length: same two-call protocol as the kernel */
+#define COPY_STR(f) do { size_t n = strlen(v->f), m = a->f##_len < n ? a->f##_len : n; \
+        if (a->f && m) memcpy(a->f, v->f, m); a->f##_len = n; } while (0)
+        COPY_STR(name); COPY_STR(date); COPY_STR(desc);
+#undef COPY_STR
+        drmFreeVersion(v); return 0;
+    }
     case DRM_IOCTL_MODE_GETRESOURCES: {
         struct drm_mode_card_res* a = arg;
         drmModeResPtr r = drmModeGetResources(fd);   /* filtered for lessees */
@@ -901,9 +909,43 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
         return 0;
     }
     }
-    if (getenv("DRM_AHB_DEBUG"))
-        fprintf(stderr, "[drm-ahb] unhandled ioctl 0x%lx (nr 0x%x)\n", req, (unsigned)_IOC_NR(req));
     errno = ENOTTY; return -1;
+}
+
+static const char* ioctl_name(unsigned long req) {
+#define N(x) case x: return #x
+    switch (req) {
+    N(DRM_IOCTL_VERSION); N(DRM_IOCTL_GET_CAP); N(DRM_IOCTL_SET_CLIENT_CAP);
+    N(DRM_IOCTL_GET_MAGIC); N(DRM_IOCTL_AUTH_MAGIC); N(DRM_IOCTL_SET_MASTER); N(DRM_IOCTL_DROP_MASTER);
+    N(DRM_IOCTL_GEM_CLOSE); N(DRM_IOCTL_PRIME_HANDLE_TO_FD); N(DRM_IOCTL_PRIME_FD_TO_HANDLE);
+    N(DRM_IOCTL_WAIT_VBLANK); N(DRM_IOCTL_MODE_GETRESOURCES);
+    N(DRM_IOCTL_MODE_GETCRTC); N(DRM_IOCTL_MODE_GETENCODER); N(DRM_IOCTL_MODE_GETCONNECTOR);
+    N(DRM_IOCTL_MODE_GETPLANERESOURCES); N(DRM_IOCTL_MODE_GETPLANE);
+    N(DRM_IOCTL_MODE_GETPROPERTY); N(DRM_IOCTL_MODE_OBJ_GETPROPERTIES); N(DRM_IOCTL_MODE_GETPROPBLOB);
+    N(DRM_IOCTL_MODE_SETCRTC); N(DRM_IOCTL_MODE_PAGE_FLIP); N(DRM_IOCTL_MODE_ATOMIC);
+    N(DRM_IOCTL_MODE_ADDFB); N(DRM_IOCTL_MODE_ADDFB2); N(DRM_IOCTL_MODE_RMFB);
+    N(DRM_IOCTL_MODE_CREATE_DUMB); N(DRM_IOCTL_MODE_MAP_DUMB); N(DRM_IOCTL_MODE_DESTROY_DUMB);
+    N(DRM_IOCTL_MODE_CREATE_LEASE); N(DRM_IOCTL_MODE_LIST_LESSEES);
+    N(DRM_IOCTL_MODE_GET_LEASE); N(DRM_IOCTL_MODE_REVOKE_LEASE);
+    default: return "?";
+    }
+#undef N
+}
+
+int drmIoctl(int fd, unsigned long req, void* arg) {
+    if (!is_ours(fd)) {
+        int r;
+        do { r = ioctl(fd, req, arg); } while (r == -1 && (errno == EINTR || errno == EAGAIN));
+        return r;
+    }
+    int r = drm_ioctl_fake(fd, req, arg);
+    if (getenv("DRM_AHB_DEBUG")) {
+        int e = errno;   /* fprintf may change it */
+        fprintf(stderr, "[drm-ahb] ioctl fd=%d %s (nr 0x%x) = %d%s%s\n", fd, ioctl_name(req),
+                (unsigned)_IOC_NR(req), r, r < 0 ? " " : "", r < 0 ? strerror(e) : "");
+        errno = e;
+    }
+    return r;
 }
 
 /* direct ioctl() on a fake fd (requires LD_PRELOAD); everything else goes to the kernel */

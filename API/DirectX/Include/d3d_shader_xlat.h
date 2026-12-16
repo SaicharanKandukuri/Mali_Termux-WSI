@@ -24,6 +24,7 @@
 
 #include "shader_xlat.h"
 #include "d3d_clip_emul.h"
+#include "d3d_snorm_xlat.h"     // norm16 emulated SRVs: isampler2D / usampler2D + manual filtering
 
 #include <algorithm>
 #include <cctype>
@@ -66,6 +67,14 @@ struct XlatShader {                      // result of the per-shader step (cache
 struct XlatBlendEmu {
     bool enable = false;
     uint32_t src = 2, dst = 1, op = 1, srcAlpha = 2, dstAlpha = 1, opAlpha = 1;
+};
+
+// Emulated norm16 textures bound to the stages (FmtPath::Emulated: R16/RG16/RGBA16 _SNORM / _UNORM stored as integers).
+// The ESSL of every combined sampler whose D3D texture slot is listed here is rewritten (d3d_snorm_xlat.h).
+struct XlatSnormSlot { unsigned texSlot = 0; int channels = 4; bool isSigned = true; };
+struct XlatSnormEmu {
+    std::vector<XlatSnormSlot> stage[3];   // [0] VS, [1] GS, [2] PS
+    bool any() const { return !stage[0].empty() || !stage[1].empty() || !stage[2].empty(); }
 };
 
 struct XlatProgramSource {               // result of the per-pair step
@@ -443,10 +452,28 @@ inline std::string xlatPatchGeometryEmit(std::string essl, bool flipY, bool fixu
     return essl;
 }
 
+inline void xlatApplySnorm(std::string& essl, unsigned stage, const std::vector<XlatCombo>& combos, const XlatSnormEmu* sn,
+                           std::vector<std::string>& warnings) {
+    if (!sn || sn->stage[stage].empty()) return;
+    static const char* kT[3] = { "VS", "GS", "PS" };
+    std::vector<XlatSnormTex> texs;
+    for (const XlatCombo& c : combos)
+        for (const XlatSnormSlot& sl : sn->stage[stage])
+            if (sl.texSlot == c.texSlot) {
+                XlatSnormTex t;
+                t.name = std::string(kT[stage]) + "_T" + std::to_string(c.texSlot) +
+                         (c.samplerSlot == kNoSampler ? "_load" : "_S" + std::to_string(c.samplerSlot));
+                t.channels = sl.channels;
+                t.isSigned = sl.isSigned;
+                texs.push_back(t);
+            }
+    if (!texs.empty()) xlatPatchSnormSamplers(essl, texs, warnings);
+}
+
 // VS [+ GS] + PS. Varyings are matched by semantic along the chain: VS->GS (GS input locations remapped to the VS
 // output registers) and GS->PS (PS input locations remapped to the GS output registers), or VS->PS without a GS.
 inline bool xlatLinkStages(const XlatShader& vs, const XlatShader* gs, const XlatShader& ps, const XlatOptions& xoIn,
-                           XlatProgramSource& out, const XlatBlendEmu* blendEmu = nullptr) {
+                           XlatProgramSource& out, const XlatBlendEmu* blendEmu = nullptr, const XlatSnormEmu* snorm = nullptr) {
     if (vs.stage != XlatStage::Vertex || ps.stage != XlatStage::Pixel) return false;
     if (gs && gs->stage != XlatStage::Geometry) return false;
 
@@ -472,6 +499,7 @@ inline bool xlatLinkStages(const XlatShader& vs, const XlatShader* gs, const Xla
     unsigned clipN = 0;
 
     if (!xlatEmit(vs, xoVs, none, out.vsEssl, out.vsCombos)) return false;
+    xlatApplySnorm(out.vsEssl, 0, out.vsCombos, snorm, out.warnings);
     if (gs) xlatLowerClipDistance(out.vsEssl, vs.clipCount, clipLoc, XlatClipMode::Drop, out.warnings);
     else    clipN = xlatLowerClipDistance(out.vsEssl, vs.clipCount, clipLoc, XlatClipMode::VsExport, out.warnings);
     if (gs) {
@@ -479,11 +507,13 @@ inline bool xlatLinkStages(const XlatShader& vs, const XlatShader* gs, const Xla
         xoGs.flipY = false;
         xoGs.fixupDepth = false;
         if (!xlatEmit(*gs, xoGs, remapGs, out.gsEssl, out.gsCombos)) return false;
+        xlatApplySnorm(out.gsEssl, 1, out.gsCombos, snorm, out.warnings);
         out.gsEssl = xlatPatchGeometryEmit(out.gsEssl, xo.flipY, xo.fixupDepth, out.warnings);
         clipN = xlatLowerClipDistance(out.gsEssl, gs->clipCount, clipLoc, XlatClipMode::GsExport, out.warnings);
         out.hasGs = true;
     }
     if (!xlatEmit(ps, xo, remapPs, out.psEssl, out.psCombos)) return false;
+    xlatApplySnorm(out.psEssl, 2, out.psCombos, snorm, out.warnings);
     if (clipN) {
         if (!xlatPatchClipPs(out.psEssl, clipN, clipLoc)) { std::fprintf(stderr, "[xlat] clip distance: PS patch failed\n"); return false; }
         out.clipDistances = clipN;
@@ -500,6 +530,6 @@ inline bool xlatLinkStages(const XlatShader& vs, const XlatShader* gs, const Xla
 }
 
 inline bool xlatLink(const XlatShader& vs, const XlatShader& ps, const XlatOptions& xo, XlatProgramSource& out,
-                     const XlatBlendEmu* blendEmu = nullptr) {
-    return xlatLinkStages(vs, nullptr, ps, xo, out, blendEmu);
+                     const XlatBlendEmu* blendEmu = nullptr, const XlatSnormEmu* snorm = nullptr) {
+    return xlatLinkStages(vs, nullptr, ps, xo, out, blendEmu, snorm);
 }

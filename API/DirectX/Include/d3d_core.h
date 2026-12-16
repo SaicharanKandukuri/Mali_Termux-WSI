@@ -17,7 +17,9 @@
 //   RTV/DSV: exactly ONE slice (glFramebufferTextureLayer); several slices need a GS / SV_RenderTargetArrayIndex.
 // Texture3D: CreateTexture3D (subresource = mip). SRV (sampler3D, mip range), RTV on one W slice or on ALL slices (layered,
 //   a GS picks the slice with gl_Layer), UpdateSubresource with a front/back box + depthPitch, Map, CopySubresourceRegion
-//   (dstZ + box front/back), CopyResource, GenerateMips, staging. Not yet: BCn / depth formats in 3D.
+//   (dstZ + box front/back), CopyResource, GenerateMips, staging. BCn in 3D: ASTC 4x4 slices, needs
+//   GL_KHR_texture_compression_astc_sliced_3d (CreateTexture3D fails cleanly when the driver refuses the storage);
+//   BC4/BC5_SNORM 3D use native R8_SNORM / RG8_SNORM and need no extension. Not yet: depth formats in 3D.
 // TextureCube: Texture2DDesc::cube (arraySize == 6, width == height) -> GL_TEXTURE_CUBE_MAP; faces +X -X +Y -Y +Z -Z are the
 //   6 array slices (subresource = face * mips + mip). An RTV on one face attaches that face, on all 6 it is layered
 //   (a GS then picks the face with SV_RenderTargetArrayIndex = gl_Layer).
@@ -33,6 +35,7 @@
 #define DXT1_GLES              // GLES flavour of the desktop-texture codec headers
 #endif
 #include "gl_desktop_astc.h"   // DesktopTexCodec + DesktopToAstc (API/GL/Include)
+#include "gl_bc_snorm.h"       // BcSnormTranscoder: BC4/BC5_SNORM -> native R8_SNORM / RG8_SNORM
 #include "d3d_format_map.h"
 #include "d3d_shader_xlat.h"
 #ifndef DECAL_BIAS_GL_HEADER
@@ -390,8 +393,8 @@ inline bool dxgiToDt(DXGI_FORMAT f, DtFormat& o) {
     case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB: o = DT_BC1; return true;
     case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB: o = DT_BC2; return true;
     case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB: o = DT_BC3; return true;
-    case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: o = DT_BC4; return true;
-    case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: o = DT_BC5; return true;
+    case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM: o = DT_BC4; return true;   // SNORM: same block layout (used for sizes only)
+    case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM: o = DT_BC5; return true;
     case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB: o = DT_BC7; return true;
     default: return false;
     }
@@ -539,6 +542,7 @@ public:
             if (init) { log("CreateTexture2D: multisampled textures cannot have initial data"); return 0; }
         }
         if (d.usage == USAGE_STAGING) return createStagingTexture(d, fi, init);
+        if (fi->path == FmtPath::Emulated && !(fi->flags & FF_DEPTH)) haveNorm16Emu_ = true;     // R16 / RG16 / RGBA16 _UNORM / _SNORM
         if (fi->path == FmtPath::Transcode) return createBcTexture(d, fi, init);
         if (!d.arraySize || !d.width || !d.height) return 0;
 
@@ -576,7 +580,12 @@ public:
         const FormatInfo* fi = LookupFormat(d.format);
         if (!fi || fi->path == FmtPath::Unsupported) { log("CreateTexture3D: unsupported format %d", int(d.format)); return 0; }
         if (!d.width || !d.height || !d.depth) return 0;
-        if (IsBlockCompressed(d.format) || fi->path == FmtPath::Transcode) { log("CreateTexture3D: BCn 3D textures are not implemented yet"); return 0; }
+        // BCn: transcoded to ASTC 4x4, one 2D transcode per W slice (needs GL_KHR_texture_compression_astc_sliced_3d)
+        const bool bc = fi->path == FmtPath::Transcode;
+        DtFormat df = DT_BC1;
+        if (IsBlockCompressed(d.format) && !bc) { log("CreateTexture3D: %s has no ASTC transcoder path: 3D is not supported", fi->name); return 0; }
+        if (bc && !dxgiToDt(d.format, df)) { log("CreateTexture3D: %s has no BCn transcoder mapping", fi->name); return 0; }
+        if (bc && init && !ensureTranscoder()) return 0;
         if (fi->flags & FF_DEPTH) { log("CreateTexture3D: depth formats cannot be 3D"); return 0; }
 
         Texture2D t;
@@ -593,8 +602,10 @@ public:
                 if (init && init[m].data) {
                     const uint32_t row = init[m].rowPitch ? init[m].rowPitch : si.rowBytes;
                     const uint32_t slice = init[m].depthPitch ? init[m].depthPitch : row * si.rows;
-                    copyCpuBox3D(static_cast<const uint8_t*>(init[m].data), row, slice, t.cpu[m].data(), si.rowBytes, uint32_t(si.sliceBytes),
-                                 0, 0, 0, 0, 0, 0, si.w, si.h, si.d, fi->bytes);
+                    if (bc) copyCpuBlocks3D(static_cast<const uint8_t*>(init[m].data), row, slice, t.cpu[m].data(), si.rowBytes,
+                                            uint32_t(si.sliceBytes), 0, si.rows, si.d, si.rowBytes);
+                    else    copyCpuBox3D(static_cast<const uint8_t*>(init[m].data), row, slice, t.cpu[m].data(), si.rowBytes, uint32_t(si.sliceBytes),
+                                         0, 0, 0, 0, 0, 0, si.w, si.h, si.d, fi->bytes);
                 }
             }
             return add(textures_, std::move(t));
@@ -603,6 +614,14 @@ public:
         gl.GenTextures(1, &t.gl);
         gl.BindTexture(GL_TEXTURE_3D, t.gl);
         gl.TexStorage3D(GL_TEXTURE_3D, t.mips, fi->internalFmt, d.width, d.height, d.depth);
+        if (bc) {
+            if (gl.GetError() != GL_NO_ERROR) {
+                log("CreateTexture3D: driver refused ASTC 3D storage for %s (GL_KHR_texture_compression_astc_sliced_3d missing?)", fi->name);
+                gl.DeleteTextures(1, &t.gl);
+                return 0;
+            }
+            applyBcSwizzle(GL_TEXTURE_3D, fi);
+        }
         if (fi->flags & FF_ALPHA1) gl.TexParameteri(GL_TEXTURE_3D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
         if (fi->flags & FF_ALPHA_SW) {
             gl.TexParameteri(GL_TEXTURE_3D, GL_TEXTURE_SWIZZLE_A, GL_RED);
@@ -614,7 +633,13 @@ public:
             for (uint32_t m = 0; m < t.mips; m++)
                 if (init[m].data) {
                     const SubInfo si = subInfo(t, m);
-                    uploadRegion3D(t, m, 0, 0, 0, si.w, si.h, si.d, init[m].data, init[m].rowPitch, init[m].depthPitch);
+                    if (bc) {
+                        if (!transcodeVolume(t, df, m, 0, si.d, init[m].data, init[m].rowPitch, init[m].depthPitch)) {
+                            log("CreateTexture3D: transcode of %s mip %u failed", fi->name, m);
+                            gl.DeleteTextures(1, &t.gl);
+                            return 0;
+                        }
+                    } else uploadRegion3D(t, m, 0, 0, 0, si.w, si.h, si.d, init[m].data, init[m].rowPitch, init[m].depthPitch);
                 }
         if (gl.GetError() != GL_NO_ERROR) { log("CreateTexture3D: GL error for %s", fi->name); gl.DeleteTextures(1, &t.gl); return 0; }
         return add(textures_, std::move(t));
@@ -1286,7 +1311,7 @@ public:
     }
 
     // Call while the GL context is still current (the transcoder owns GL programs/textures).
-    void shutdown() { toAstc_.reset(); codec_.reset(); }
+    void shutdown() { snorm_.reset(); toAstc_.reset(); codec_.reset(); }
     ~Device() { shutdown(); }
 
     CoreGL gl;
@@ -1396,6 +1421,20 @@ private:
         const uint32_t w = box ? box->right - box->left : si.w, h = box ? box->bottom - box->top : si.h;
         const uint32_t d = box ? box->back - box->front : si.d;
         if (x + w > si.w || y + h > si.h || z + d > si.d) { log("texture update: box outside the 3D subresource"); return false; }
+        if (IsBlockCompressed(t.fmt)) {
+            if (x != 0 || y != 0 || w != si.w || h != si.h) { log("texture update: partial updates of BCn textures are not supported"); return false; }
+            const uint32_t brow = rowPitch ? rowPitch : si.rowBytes;
+            const uint32_t bslice = depthPitch ? depthPitch : brow * si.rows;
+            if (t.staging) {
+                copyCpuBlocks3D(static_cast<const uint8_t*>(data), brow, bslice, t.cpu[mip].data(), si.rowBytes, uint32_t(si.sliceBytes),
+                                z, si.rows, d, si.rowBytes);
+                return true;
+            }
+            DtFormat df;
+            if (!dxgiToDt(t.fmt, df) || !ensureTranscoder()) return false;
+            while (gl.GetError() != GL_NO_ERROR) {}
+            return transcodeVolume(t, df, mip, z, d, data, brow, bslice);
+        }
         const uint32_t row = rowPitch ? rowPitch : w * t.fi->bytes;
         const uint32_t slice = depthPitch ? depthPitch : row * h;
         if (t.staging) {
@@ -1513,6 +1552,7 @@ private:
         codec_ = std::make_unique<DesktopTexCodec>();
         if (!codec_->init(GlesCtx::getProc)) { log("BCn transcoder: GL function loading failed"); codec_.reset(); return false; }
         toAstc_ = std::make_unique<DesktopToAstc>(*codec_);
+        snorm_ = std::make_unique<BcSnormTranscoder>(*codec_);
         return true;
     }
 
@@ -1533,15 +1573,27 @@ private:
         gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, in);
         gl.BufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(need), src, GL_DYNAMIC_COPY);
         gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-        GLuint out = toAstc_->createAstcBuffer(mw, mh);
+        const bool sn = (t.fi->flags & FF_BC_SNORM) != 0;           // BC4/BC5_SNORM: int8 texels for R8_SNORM / RG8_SNORM
+        const int snCh = df == DT_BC5 ? 2 : 1;
+        GLuint out = sn ? snorm_->createBuffer(mw, mh, snCh) : toAstc_->createAstcBuffer(mw, mh);
 
-        bool ok = toAstc_->transcode(df, in, mw, mh, out);
+        bool ok = sn ? snorm_->transcode(snCh, in, mw, mh, out) : toAstc_->transcode(df, in, mw, mh, out);
         if (ok) {
             while (gl.GetError() != GL_NO_ERROR) {}
             gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, out);
             gl.BindTexture(t.target, t.gl);
-            if (t.target == GL_TEXTURE_2D_ARRAY)
-                gl.CompressedTexSubImage3D(GL_TEXTURE_2D_ARRAY, GLint(level), 0, 0, GLint(layer), mw, mh, 1, t.fi->internalFmt,
+            if (sn) {
+                // rows are padded to 4 bytes; the context keeps GL_UNPACK_ALIGNMENT 1, so describe the pitch in texels
+                const GLenum upFmt = snCh == 2 ? GL_RG : GL_RED;
+                gl.PixelStorei(GL_UNPACK_ROW_LENGTH, GLint(BcSnormTranscoder::rowLengthTexels(mw, snCh)));
+                if (t.target == GL_TEXTURE_2D_ARRAY || t.target == GL_TEXTURE_3D)
+                    gl.TexSubImage3D(t.target, GLint(level), 0, 0, GLint(layer), mw, mh, 1, upFmt, GL_BYTE, nullptr);
+                else
+                    gl.TexSubImage2D(t.target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer : GL_TEXTURE_2D,
+                                     GLint(level), 0, 0, mw, mh, upFmt, GL_BYTE, nullptr);
+                gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            } else if (t.target == GL_TEXTURE_2D_ARRAY || t.target == GL_TEXTURE_3D)       // 3D: `layer` is the W slice (ASTC sliced 3D)
+                gl.CompressedTexSubImage3D(t.target, GLint(level), 0, 0, GLint(layer), mw, mh, 1, t.fi->internalFmt,
                                            GLsizei(DesktopToAstc::astcSize(mw, mh)), nullptr);
             else
                 gl.CompressedTexSubImage2D(t.target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer : GL_TEXTURE_2D,
@@ -1554,6 +1606,46 @@ private:
         gl.DeleteBuffers(1, &in);
         usedProgram_ = 0;                                       // the transcoder switched the current program
         return ok;
+    }
+
+    // BC4/BC5 are transcoded to ASTC luminance (CEM 0) / luminance+alpha (CEM 4): restore the D3D channel layout.
+    // The texture must be bound to `target` on the active unit.
+    void applyBcSwizzle(GLenum target, const FormatInfo* fi) {
+#if DT_ASTC_BC45_LA
+        if (fi->flags & FF_SWZ_R) {          // sampled as (L, L, L, 1) -> D3D (r, 0, 0, 1)
+            gl.TexParameteri(target, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
+            gl.TexParameteri(target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
+            gl.TexParameteri(target, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+        } else if (fi->flags & FF_SWZ_RG) {  // sampled as (L, L, L, A) -> D3D (r, g, 0, 1)
+            gl.TexParameteri(target, GL_TEXTURE_SWIZZLE_G, GL_ALPHA);
+            gl.TexParameteri(target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
+            gl.TexParameteri(target, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+        }
+#else
+        (void)target; (void)fi;
+#endif
+    }
+
+    // Texture3D with a BCn format: one 2D transcode per W slice. data/pitches as in D3D10 (0 = tight).
+    bool transcodeVolume(const Texture2D& t, DtFormat df, uint32_t level, uint32_t z0, uint32_t d,
+                         const void* data, uint32_t rowPitch, uint32_t depthPitch) {
+        const SubInfo si = subInfo(t, level);
+        const uint32_t row = rowPitch ? rowPitch : si.rowBytes;
+        const uint32_t slice = depthPitch ? depthPitch : row * si.rows;
+        for (uint32_t k = 0; k < d; k++) {
+            SubresourceData sd;
+            sd.data = static_cast<const uint8_t*>(data) + size_t(k) * slice;
+            sd.rowPitch = row;
+            if (!transcodeMip(t, df, level, z0 + k, sd)) return false;     // `layer` = W slice for a 3D target
+        }
+        return true;
+    }
+    // Block rows (not texels) of d slices, for BCn staging copies.
+    static void copyCpuBlocks3D(const uint8_t* src, uint32_t srcRow, uint32_t srcSlice, uint8_t* dst, uint32_t dstRow, uint32_t dstSlice,
+                                uint32_t dz, uint32_t rows, uint32_t d, uint32_t rowBytes) {
+        for (uint32_t k = 0; k < d; k++)
+            for (uint32_t r = 0; r < rows; r++)
+                std::memcpy(dst + size_t(dz + k) * dstSlice + size_t(r) * dstRow, src + size_t(k) * srcSlice + size_t(r) * srcRow, rowBytes);
     }
 
     Handle createBcTexture(const Texture2DDesc& d, const FormatInfo* fi, const SubresourceData* init) {
@@ -1573,18 +1665,7 @@ private:
         if (t.target == GL_TEXTURE_2D_ARRAY) gl.TexStorage3D(GL_TEXTURE_2D_ARRAY, t.mips, fi->internalFmt, d.width, d.height, t.layers);   // immutable ASTC 4x4 storage
         else                                 gl.TexStorage2D(t.target, t.mips, fi->internalFmt, d.width, d.height);
         if (gl.GetError() != GL_NO_ERROR) { log("CreateTexture2D: driver refused ASTC storage for %s", fi->name); gl.DeleteTextures(1, &t.gl); return 0; }
-#if DT_ASTC_BC45_LA
-        // BC4/BC5 are transcoded to ASTC luminance (CEM 0) / luminance+alpha (CEM 4): restore the D3D channel layout.
-        if (fi->flags & FF_SWZ_R) {          // sampled as (L, L, L, 1) -> D3D (r, 0, 0, 1)
-            gl.TexParameteri(t.target, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
-            gl.TexParameteri(t.target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
-            gl.TexParameteri(t.target, GL_TEXTURE_SWIZZLE_A, GL_ONE);
-        } else if (fi->flags & FF_SWZ_RG) {  // sampled as (L, L, L, A) -> D3D (r, g, 0, 1)
-            gl.TexParameteri(t.target, GL_TEXTURE_SWIZZLE_G, GL_ALPHA);
-            gl.TexParameteri(t.target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
-            gl.TexParameteri(t.target, GL_TEXTURE_SWIZZLE_A, GL_ONE);
-        }
-#endif
+        applyBcSwizzle(t.target, fi);
         if (init)
             for (uint32_t sub = 0; sub < subCount(t); sub++)
                 if (init[sub].data && !transcodeMip(t, df, subMip(t, sub), subLayer(t, sub), init[sub])) {
@@ -1706,12 +1787,39 @@ private:
                          (uint64_t(r.srcAlpha) << 15) | (uint64_t(r.dstAlpha) << 20) | (uint64_t(r.opAlpha) << 25);
             }
         }
-        const auto key = std::make_tuple(vs_.shader, gs ? gs_.shader : Handle(0), ps_.shader, emuKey);
+        // emulated norm16 SRVs (isampler2D / usampler2D + manual filtering): the program depends on the bound formats
+        XlatSnormEmu snormEmu;
+        std::string snormKey;
+        if (haveNorm16Emu_) {
+            const StageState* stages[3] = { &vs_, &gs_, &ps_ };
+            for (int st = 0; st < 3; st++) {
+                if (st == 1 && !gs) continue;
+                for (unsigned slot = 0; slot < 128; slot++) {
+                    if (!stages[st]->srv[slot]) continue;
+                    View* sv = find(views_, stages[st]->srv[slot]);
+                    Texture2D* stex = sv ? find(textures_, sv->tex) : nullptr;
+                    if (!stex || !stex->fi || stex->fi->path != FmtPath::Emulated || stex->target != GL_TEXTURE_2D) continue;
+                    const GLenum f = stex->fi->internalFmt;
+                    const bool sgn = f == GL_R16I || f == GL_RG16I || f == GL_RGBA16I;
+                    const bool uns = f == GL_R16UI || f == GL_RG16UI || f == GL_RGBA16UI;
+                    if (!sgn && !uns) continue;                       // other integer-backed formats: not norm16
+                    XlatSnormSlot ns;
+                    ns.texSlot = slot;
+                    ns.channels = stex->fi->bytes / 2;
+                    ns.isSigned = sgn;
+                    snormEmu.stage[st].push_back(ns);
+                    snormKey += char('0' + st);
+                    snormKey += std::to_string(slot) + (sgn ? "s" : "u") + std::to_string(ns.channels) + ";";
+                }
+            }
+        }
+        const auto key = std::make_tuple(vs_.shader, gs ? gs_.shader : Handle(0), ps_.shader, emuKey, snormKey);
         auto it = programs_.find(key);
         if (it != programs_.end()) return it->second.get();
 
         auto prog = std::make_unique<Program>();
-        if (!xlatLinkStages(vs->xs, gs ? &gs->xs : nullptr, ps->xs, XlatOptions(), prog->src, emu.enable ? &emu : nullptr)) { log("draw: shader translation failed"); return nullptr; }
+        if (!xlatLinkStages(vs->xs, gs ? &gs->xs : nullptr, ps->xs, XlatOptions(), prog->src, emu.enable ? &emu : nullptr,
+                            snormEmu.any() ? &snormEmu : nullptr)) { log("draw: shader translation failed"); return nullptr; }
         for (const std::string& w : prog->src.warnings) log("link warning: %s", w.c_str());
         GLuint v = compile(GL_VERTEX_SHADER, prog->src.vsEssl);
         GLuint g = prog->src.hasGs ? compile(GL_GEOMETRY_SHADER, prog->src.gsEssl) : 0;
@@ -1966,12 +2074,14 @@ private:
     std::unordered_map<Handle, Sampler> samplers_;
     std::unordered_map<Handle, Shader> shaders_;
     std::unordered_map<Handle, Layout> layouts_;
-    std::map<std::tuple<Handle, Handle, Handle, uint64_t>, std::unique_ptr<Program>> programs_;   // (VS, GS or 0, PS, blend-emulation key)
+    std::map<std::tuple<Handle, Handle, Handle, uint64_t, std::string>, std::unique_ptr<Program>> programs_;   // (VS, GS or 0, PS, blend-emulation key, norm16 SRV key)
+    bool haveNorm16Emu_ = false;                 // a norm16-emulated texture was created: getProgram() then looks at the bound SRVs
     std::unordered_map<Handle, RasterizerDesc> rasters_;
     std::unordered_map<Handle, DepthStencilDesc> depths_;
     std::unordered_map<Handle, BlendDesc> blends_;
-    std::unique_ptr<DesktopTexCodec> codec_;     // created on the first BCn texture; destroyed after toAstc_
+    std::unique_ptr<DesktopTexCodec> codec_;     // created on the first BCn texture; destroyed after toAstc_ and snorm_
     std::unique_ptr<DesktopToAstc> toAstc_;
+    std::unique_ptr<BcSnormTranscoder> snorm_;
 
     struct Query { uint32_t type = 0; GLuint id = 0; GLsync sync = nullptr; bool issued = false; int disjoint = 0; };
     std::unordered_map<Handle, Query> queries_;

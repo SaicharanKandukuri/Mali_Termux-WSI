@@ -46,6 +46,19 @@
 //   BC5 -> CEM 4 (luminance+alpha direct), 8-bit endpoints, 4-bit weights (16 levels), one weight plane.
 //          Sampling returns (L, L, L, A) = (r, r, r, g): swizzle (R, A, 0, 1) gives the D3D result (r, g, 0, 1).
 //   Set DT_ASTC_BC45_LA to 0 to get the previous behaviour (RGB CEM 8, no swizzle needed).
+//   BC4 direct (DT_ASTC_BC4_DIRECT, default 1): BC4 blocks are converted straight to CEM 0 blocks, no decode/encode image.
+//     - a0 > a1 (8 levels j/7 on the line a0..a1): the BC index maps to the ASTC 3-bit weight j (levels 0,9,18,...,64
+//       ~ 64*j/7, aligned with the BC4 grid, max deviation 0.43/64 of the block range); endpoints = a0/a1 refined by a
+//       least-squares + 3x3 neighbourhood search against the exact palette.
+//     - any block: also tried with 5-bit weights (generic nearest-weight + least squares); the lower error wins.
+//       This is what handles the a0 <= a1 mode (6 levels at 1/5 steps + the absolute values 0 and 255).
+//   BC5 direct (DT_ASTC_BC5_DIRECT, default 1): BC5 blocks (two BC4 blocks) are converted straight to CEM 4 blocks, no image.
+//     Two candidates per block, the one with the smaller squared error against the exact palettes wins:
+//       dual plane  : block mode 0x442, 2-bit weights, plane 2 = alpha (selector 3): L and A get independent weights and
+//                     their own 8-bit endpoints (like BC5's two independent index sets, but 4 levels instead of 8)
+//       single plane: block mode 0x242, 4-bit weights, one shared weight (PCA line in the (L, A) plane)
+//     Bit budget dual plane: 17 header + 32 endpoints + 2 selector + 64 weights = 115 of 128 bits.
+//     (BC5 uses the same swizzle as the LA encoder: (R, A, 0, 1).)
 //
 // Configuration (before including): #define ASTC_ITERS 3   (refinement rounds, 1..6)
 //                                   #define DT_ASTC_BC45_LA 1
@@ -59,6 +72,12 @@
 #endif
 #ifndef DT_ASTC_BC45_LA
 #define DT_ASTC_BC45_LA 1
+#endif
+#ifndef DT_ASTC_BC4_DIRECT
+#define DT_ASTC_BC4_DIRECT 1   // BC4 blocks -> ASTC blocks without the RGBA8 round trip (needs DT_ASTC_BC45_LA)
+#endif
+#ifndef DT_ASTC_BC5_DIRECT
+#define DT_ASTC_BC5_DIRECT 1   // BC5 blocks -> ASTC blocks, dual plane / single plane best-of (needs DT_ASTC_BC45_LA)
 #endif
 
 #ifndef DT_GL_COMPRESSED_RGBA_ASTC_4x4
@@ -451,6 +470,439 @@ void main() {
 }
 )GLSL";
 
+// ----------------------------------------------------------------------------
+// BC4 blocks (SSBO, 8 B) -> ASTC 4x4 CEM 0 blocks (SSBO, 16 B), no intermediate image.
+//   candidate A (a0 > a1): BC index -> 3-bit weight j (0,9,18,27,37,46,55,64 of 64 ~ 64*j/7), block mode 0x53
+//   candidate B (always) : 5-bit weights, nearest weight + least squares from the exact palette, block mode 0x253
+//   the candidate with the smaller squared error against the exact BC4 palette is written.
+// ----------------------------------------------------------------------------
+static const char* kBc4ToAstc = R"GLSL(
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(location = 0) uniform ivec2 u_imageSizeInBlocks;
+layout(std430, binding = 0) readonly buffer BcBuffer { uint bcw[]; };
+layout(std430, binding = 1) writeonly buffer AstcBuffer { uint blocks[]; };
+
+float kL3[8] = float[8](0.0, 0.140625, 0.28125, 0.421875, 0.578125, 0.71875, 0.859375, 1.0);
+float g_lv5[32];
+float g_p[16];     // exact palette value of every pixel (0..255)
+float g_w[16];     // candidate A: weight of every pixel
+int   g_ia[16];    // candidate A: weight indices (0..7)
+int   g_ib[16];    // candidate B: weight indices (0..31)
+uint  g_o[4];
+
+float level5(int v) {
+    int w = (v << 1) | (v >> 4);
+    if (w > 32) w++;
+    return float(w) / 64.0;
+}
+
+void setBits(int pos, int n, uint v) {
+    v &= (1u << uint(n)) - 1u;
+    int w = pos >> 5;
+    int s = pos & 31;
+    g_o[w] |= v << uint(s);
+    if (s + n > 32) g_o[w + 1] |= v >> uint(32 - s);
+}
+
+float q8(float v) { return clamp(floor(v + 0.5), 0.0, 255.0); }
+
+float evalA(float e0, float e1) {
+    float s = 0.0;
+    for (int k = 0; k < 16; k++) { float d = e0 + (e1 - e0) * g_w[k] - g_p[k]; s += d * d; }
+    return s;
+}
+
+bool lsqA(out float e0, out float e1) {
+    float a = 0.0, b = 0.0, c = 0.0, sa = 0.0, sb = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float w = g_w[k], iw = 1.0 - w;
+        a += iw * iw; b += iw * w; c += w * w;
+        sa += iw * g_p[k]; sb += w * g_p[k];
+    }
+    e0 = 0.0; e1 = 0.0;
+    float det = a * c - b * b;
+    if (abs(det) < 1e-4) return false;
+    e0 = (c * sa - b * sb) / det;
+    e1 = (a * sb - b * sa) / det;
+    return true;
+}
+
+// candidate B: assign the nearest 5-bit weight for the endpoints, returns the error
+float assignB(float e0, float e1, out int idx[16]) {
+    float d = e1 - e0;
+    float err = 0.0;
+    for (int k = 0; k < 16; k++) {
+        int bi = 0;
+        if (d != 0.0) {
+            float t = clamp((g_p[k] - e0) / d, 0.0, 1.0);
+            float bd = 1e9;
+            for (int i = 0; i < 32; i++) {
+                float dk = abs(t - g_lv5[i]);
+                if (dk < bd) { bd = dk; bi = i; }
+            }
+        }
+        idx[k] = bi;
+        float r = e0 + d * g_lv5[bi] - g_p[k];
+        err += r * r;
+    }
+    return err;
+}
+
+bool lsqB(const int idx[16], out float e0, out float e1) {
+    float a = 0.0, b = 0.0, c = 0.0, sa = 0.0, sb = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float w = g_lv5[idx[k]], iw = 1.0 - w;
+        a += iw * iw; b += iw * w; c += w * w;
+        sa += iw * g_p[k]; sb += w * g_p[k];
+    }
+    e0 = 0.0; e1 = 0.0;
+    float det = a * c - b * b;
+    if (abs(det) < 1e-4) return false;
+    e0 = (c * sa - b * sb) / det;
+    e1 = (a * sb - b * sa) / det;
+    return true;
+}
+
+void main() {
+    ivec2 bk = ivec2(gl_GlobalInvocationID.xy);
+    if (bk.x >= u_imageSizeInBlocks.x || bk.y >= u_imageSizeInBlocks.y) return;
+
+    int bi = bk.y * u_imageSizeInBlocks.x + bk.x;
+    uint w0 = bcw[bi * 2];
+    uint w1 = bcw[bi * 2 + 1];
+    int a0i = int(w0 & 255u), a1i = int((w0 >> 8) & 255u);
+    float a0 = float(a0i), a1 = float(a1i);
+    bool eight = a0i > a1i;
+
+    float pal[8];
+    pal[0] = a0; pal[1] = a1;
+    if (eight) {
+        for (int k = 2; k < 8; k++) pal[k] = (float(8 - k) * a0 + float(k - 1) * a1) / 7.0;
+    } else {
+        for (int k = 2; k < 6; k++) pal[k] = (float(6 - k) * a0 + float(k - 1) * a1) / 5.0;
+        pal[6] = 0.0; pal[7] = 255.0;
+    }
+
+    uint lo = (w0 >> 16) | (w1 << 16);
+    uint hi = w1 >> 16;
+    bool solid = true;
+    for (int px = 0; px < 16; px++) {
+        int pos = 3 * px;
+        uint code;
+        if (pos + 3 <= 32)  code = (lo >> uint(pos)) & 7u;
+        else if (pos >= 32) code = (hi >> uint(pos - 32)) & 7u;
+        else                code = ((lo >> 30u) | (hi << 2u)) & 7u;
+        int c = int(code);
+        g_p[px] = pal[c];
+        int j = (c == 0) ? 0 : ((c == 1) ? 7 : c - 1);   // position of the entry on the a0..a1 line (a0 > a1)
+        g_ia[px] = j;
+        g_w[px] = kL3[j];
+        if (g_p[px] != g_p[0]) solid = false;
+    }
+    for (int i = 0; i < 32; i++) g_lv5[i] = level5(i);
+    for (int i = 0; i < 4; i++) g_o[i] = 0u;
+
+    if (solid) {
+        float l = floor(g_p[0] * 257.0 + 0.5);
+        g_o[0] = 0xFFFFFDFCu;
+        g_o[1] = 0xFFFFFFFFu;
+        g_o[2] = uint(l) | (uint(l) << 16);
+        g_o[3] = uint(l) | (65535u << 16);
+    } else {
+        // candidate A
+        float bestA = 1e30, ea0 = a0, ea1 = a1;
+        if (eight) {
+            bestA = evalA(a0, a1);
+            float l0, l1;
+            if (lsqA(l0, l1)) {
+                float c0 = q8(l0), c1 = q8(l1);
+                for (int d0 = -1; d0 <= 1; d0++)
+                    for (int d1 = -1; d1 <= 1; d1++) {
+                        float x0 = clamp(c0 + float(d0), 0.0, 255.0), x1 = clamp(c1 + float(d1), 0.0, 255.0);
+                        float s = evalA(x0, x1);
+                        if (s < bestA) { bestA = s; ea0 = x0; ea1 = x1; }
+                    }
+            }
+        }
+        // candidate B
+        float mn = g_p[0], mx = g_p[0];
+        for (int k = 1; k < 16; k++) { mn = min(mn, g_p[k]); mx = max(mx, g_p[k]); }
+        float e0 = q8(mn), e1 = q8(mx);
+        float bestB = 1e30, eb0 = e0, eb1 = e1;
+        int tmp[16];
+        for (int k = 0; k < 16; k++) g_ib[k] = 0;
+        for (int it = 0; it < ASTC_ITERS; it++) {
+            float err = assignB(e0, e1, tmp);
+            if (err < bestB) {
+                bestB = err; eb0 = e0; eb1 = e1;
+                for (int k = 0; k < 16; k++) g_ib[k] = tmp[k];
+            } else break;
+            float n0, n1;
+            if (!lsqB(tmp, n0, n1)) break;
+            e0 = q8(n0); e1 = q8(n1);
+        }
+
+        bool useA = eight && bestA <= bestB;
+        int nb = useA ? 3 : 5;
+        setBits(0, 11, useA ? 0x53u : 0x253u);       // 4x4 grid, 3-bit weights (0..7) / H = 1, 5-bit weights (0..31)
+        setBits(13, 4, 0u);                          // CEM 0: luminance, direct
+        setBits(17, 8, uint(useA ? ea0 : eb0));
+        setBits(25, 8, uint(useA ? ea1 : eb1));
+        for (int k = 0; k < 16; k++) {
+            uint v = uint(useA ? g_ia[k] : g_ib[k]);
+            uint rev = 0u;
+            for (int j = 0; j < nb; j++) rev |= ((v >> uint(j)) & 1u) << uint(nb - 1 - j);
+            setBits(128 - (k + 1) * nb, nb, rev);
+        }
+    }
+
+    blocks[bi * 4 + 0] = g_o[0];
+    blocks[bi * 4 + 1] = g_o[1];
+    blocks[bi * 4 + 2] = g_o[2];
+    blocks[bi * 4 + 3] = g_o[3];
+}
+)GLSL";
+
+// ----------------------------------------------------------------------------
+// BC5 blocks (SSBO, 16 B = two BC4 blocks: R then G) -> ASTC 4x4 CEM 4 blocks (SSBO), no intermediate image.
+//   candidate D: dual plane, 2-bit weights, plane 2 = alpha        block mode 0x442, selector 3 at bits 62..63
+//   candidate S: single plane, 4-bit weights, shared weight line   block mode 0x242
+// Weights of a dual plane block are interleaved: weight n = 2 * texel + plane, stored bit-reversed from the top.
+// ----------------------------------------------------------------------------
+static const char* kBc5ToAstc = R"GLSL(
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(location = 0) uniform ivec2 u_imageSizeInBlocks;
+layout(std430, binding = 0) readonly buffer BcBuffer { uint bcw[]; };
+layout(std430, binding = 1) writeonly buffer AstcBuffer { uint blocks[]; };
+
+const float kL2[4] = float[4](0.0, 0.328125, 0.671875, 1.0);
+float g_l[16];     // exact palette value (0..255) of the first channel (-> ASTC luminance)
+float g_a[16];     // exact palette value of the second channel (-> ASTC alpha)
+float g_lv4[16];   // 4-bit weights / 64
+uint  g_o[4];
+
+float level4(int v) {
+    int w = (v << 2) | (v >> 2);
+    if (w > 32) w++;
+    return float(w) / 64.0;
+}
+
+void setBits(int pos, int n, uint v) {
+    v &= (1u << uint(n)) - 1u;
+    int w = pos >> 5;
+    int s = pos & 31;
+    g_o[w] |= v << uint(s);
+    if (s + n > 32) g_o[w + 1] |= v >> uint(32 - s);
+}
+
+float q8(float v) { return clamp(floor(v + 0.5), 0.0, 255.0); }
+vec2  q8v(vec2 v) { return clamp(floor(v + 0.5), 0.0, 255.0); }
+
+float chv(int ch, int k) { return ch == 0 ? g_l[k] : g_a[k]; }
+
+void decodeChannel(uint w0, uint w1, int ch) {
+    int a0i = int(w0 & 255u), a1i = int((w0 >> 8) & 255u);
+    float a0 = float(a0i), a1 = float(a1i);
+    float pal[8];
+    pal[0] = a0; pal[1] = a1;
+    if (a0i > a1i) {
+        for (int k = 2; k < 8; k++) pal[k] = (float(8 - k) * a0 + float(k - 1) * a1) / 7.0;
+    } else {
+        for (int k = 2; k < 6; k++) pal[k] = (float(6 - k) * a0 + float(k - 1) * a1) / 5.0;
+        pal[6] = 0.0; pal[7] = 255.0;
+    }
+    uint lo = (w0 >> 16) | (w1 << 16);
+    uint hi = w1 >> 16;
+    for (int px = 0; px < 16; px++) {
+        int pos = 3 * px;
+        uint code;
+        if (pos + 3 <= 32)  code = (lo >> uint(pos)) & 7u;
+        else if (pos >= 32) code = (hi >> uint(pos - 32)) & 7u;
+        else                code = ((lo >> 30u) | (hi << 2u)) & 7u;
+        if (ch == 0) g_l[px] = pal[int(code)]; else g_a[px] = pal[int(code)];
+    }
+}
+
+// one channel, own endpoints and 2-bit weights (dual plane); returns the squared error
+float enc1d(int ch, out float oe0, out float oe1, out int oidx[16]) {
+    float mn = chv(ch, 0), mx = mn;
+    for (int k = 1; k < 16; k++) { mn = min(mn, chv(ch, k)); mx = max(mx, chv(ch, k)); }
+    float e0 = q8(mn), e1 = q8(mx);
+    float best = 1e30;
+    oe0 = e0; oe1 = e1;
+    int idx[16];
+    for (int k = 0; k < 16; k++) { oidx[k] = 0; idx[k] = 0; }
+    for (int it = 0; it < ASTC_ITERS; it++) {
+        float d = e1 - e0;
+        float err = 0.0;
+        for (int k = 0; k < 16; k++) {
+            int bi = 0;
+            if (d != 0.0) {
+                float t = clamp((chv(ch, k) - e0) / d, 0.0, 1.0);
+                float bd = 1e9;
+                for (int i = 0; i < 4; i++) {
+                    float dk = abs(t - kL2[i]);
+                    if (dk < bd) { bd = dk; bi = i; }
+                }
+            }
+            idx[k] = bi;
+            float r = e0 + d * kL2[bi] - chv(ch, k);
+            err += r * r;
+        }
+        if (err < best) {
+            best = err; oe0 = e0; oe1 = e1;
+            for (int k = 0; k < 16; k++) oidx[k] = idx[k];
+        } else break;
+        float a = 0.0, b = 0.0, c = 0.0, sa = 0.0, sb = 0.0;
+        for (int k = 0; k < 16; k++) {
+            float w = kL2[idx[k]], iw = 1.0 - w;
+            a += iw * iw; b += iw * w; c += w * w;
+            sa += iw * chv(ch, k); sb += w * chv(ch, k);
+        }
+        float det = a * c - b * b;
+        if (abs(det) < 1e-4) break;
+        e0 = q8((c * sa - b * sb) / det);
+        e1 = q8((a * sb - b * sa) / det);
+    }
+    return best;
+}
+
+// shared weight line in the (L, A) plane, 4-bit weights; returns the squared error
+float encSingle(out vec2 oe0, out vec2 oe1, out int oidx[16]) {
+    vec2 mean = vec2(0.0);
+    for (int k = 0; k < 16; k++) mean += vec2(g_l[k], g_a[k]);
+    mean /= 16.0;
+    float sxx = 0.0, syy = 0.0, sxy = 0.0;
+    for (int k = 0; k < 16; k++) {
+        vec2 d = vec2(g_l[k], g_a[k]) - mean;
+        sxx += d.x * d.x; syy += d.y * d.y; sxy += d.x * d.y;
+    }
+    float th = 0.0;
+    if (abs(sxy) > 1e-6 || abs(sxx - syy) > 1e-6) th = 0.5 * atan(2.0 * sxy, sxx - syy);
+    vec2 v = vec2(cos(th), sin(th));
+    float tmin = 1e9, tmax = -1e9;
+    for (int k = 0; k < 16; k++) {
+        float t = dot(vec2(g_l[k], g_a[k]) - mean, v);
+        tmin = min(tmin, t); tmax = max(tmax, t);
+    }
+    vec2 e0 = q8v(mean + v * tmin);
+    vec2 e1 = q8v(mean + v * tmax);
+    float best = 1e30;
+    oe0 = e0; oe1 = e1;
+    int idx[16];
+    for (int k = 0; k < 16; k++) { oidx[k] = 0; idx[k] = 0; }
+    for (int it = 0; it < ASTC_ITERS; it++) {
+        vec2 d = e1 - e0;
+        float dd = dot(d, d);
+        float err = 0.0;
+        for (int k = 0; k < 16; k++) {
+            int bi = 0;
+            vec2 p = vec2(g_l[k], g_a[k]);
+            if (dd > 0.0) {
+                float t = clamp(dot(p - e0, d) / dd, 0.0, 1.0);
+                float bd = 1e9;
+                for (int i = 0; i < 16; i++) {
+                    float dk = abs(t - g_lv4[i]);
+                    if (dk < bd) { bd = dk; bi = i; }
+                }
+            }
+            idx[k] = bi;
+            vec2 r = e0 + d * g_lv4[bi] - p;
+            err += dot(r, r);
+        }
+        if (err < best) {
+            best = err; oe0 = e0; oe1 = e1;
+            for (int k = 0; k < 16; k++) oidx[k] = idx[k];
+        } else break;
+        float a = 0.0, b = 0.0, c = 0.0;
+        vec2 sa = vec2(0.0), sb = vec2(0.0);
+        for (int k = 0; k < 16; k++) {
+            float w = g_lv4[idx[k]], iw = 1.0 - w;
+            vec2 p = vec2(g_l[k], g_a[k]);
+            a += iw * iw; b += iw * w; c += w * w;
+            sa += iw * p; sb += w * p;
+        }
+        float det = a * c - b * b;
+        if (abs(det) < 1e-4) break;
+        e0 = q8v((c * sa - b * sb) / det);
+        e1 = q8v((a * sb - b * sa) / det);
+    }
+    return best;
+}
+
+void main() {
+    ivec2 bk = ivec2(gl_GlobalInvocationID.xy);
+    if (bk.x >= u_imageSizeInBlocks.x || bk.y >= u_imageSizeInBlocks.y) return;
+    int bi = bk.y * u_imageSizeInBlocks.x + bk.x;
+    // copy out of the readonly SSBO first: Mali rejects buffer elements passed directly as call arguments
+    uint rw0 = bcw[bi * 4 + 0];
+    uint rw1 = bcw[bi * 4 + 1];
+    uint gw0 = bcw[bi * 4 + 2];
+    uint gw1 = bcw[bi * 4 + 3];
+    decodeChannel(rw0, rw1, 0);
+    decodeChannel(gw0, gw1, 1);
+    for (int i = 0; i < 16; i++) g_lv4[i] = level4(i);
+    for (int i = 0; i < 4; i++) g_o[i] = 0u;
+
+    bool solid = true;
+    for (int k = 1; k < 16; k++) if (g_l[k] != g_l[0] || g_a[k] != g_a[0]) solid = false;
+
+    if (solid) {
+        float l = floor(g_l[0] * 257.0 + 0.5);
+        float a = floor(g_a[0] * 257.0 + 0.5);
+        g_o[0] = 0xFFFFFDFCu;
+        g_o[1] = 0xFFFFFFFFu;
+        g_o[2] = uint(l) | (uint(l) << 16);
+        g_o[3] = uint(l) | (uint(a) << 16);
+    } else {
+        float l0, l1, a0, a1;
+        int il[16];
+        int ia[16];
+        float errD = enc1d(0, l0, l1, il) + enc1d(1, a0, a1, ia);
+        vec2 s0, s1;
+        int is[16];
+        float errS = encSingle(s0, s1, is);
+
+        if (errD <= errS) {
+            setBits(0, 11, 0x442u);                  // 4x4 grid, 2-bit weights, dual plane
+            setBits(13, 4, 4u);                      // CEM 4: luminance + alpha, direct
+            setBits(17, 8, uint(l0));
+            setBits(25, 8, uint(l1));
+            setBits(33, 8, uint(a0));
+            setBits(41, 8, uint(a1));
+            setBits(62, 2, 3u);                      // second plane belongs to component 3 (alpha)
+            for (int k = 0; k < 16; k++) {
+                uint wl = uint(il[k]);
+                uint wa = uint(ia[k]);
+                setBits(128 - (2 * k + 1) * 2, 2, ((wl & 1u) << 1) | ((wl >> 1) & 1u));
+                setBits(128 - (2 * k + 2) * 2, 2, ((wa & 1u) << 1) | ((wa >> 1) & 1u));
+            }
+        } else {
+            setBits(0, 11, 0x242u);                  // 4x4 grid, 4-bit weights
+            setBits(13, 4, 4u);
+            setBits(17, 8, uint(s0.x));
+            setBits(25, 8, uint(s1.x));
+            setBits(33, 8, uint(s0.y));
+            setBits(41, 8, uint(s1.y));
+            for (int k = 0; k < 16; k++) {
+                uint v = uint(is[k]);
+                uint rev = ((v & 1u) << 3) | ((v & 2u) << 1) | ((v >> 1) & 2u) | ((v >> 3) & 1u);
+                setBits(128 - (k + 1) * 4, 4, rev);
+            }
+        }
+    }
+
+    blocks[bi * 4 + 0] = g_o[0];
+    blocks[bi * 4 + 1] = g_o[1];
+    blocks[bi * 4 + 2] = g_o[2];
+    blocks[bi * 4 + 3] = g_o[3];
+}
+)GLSL";
+
 } // namespace dt_detail
 
 // ----------------------------------------------------------------------------
@@ -468,6 +920,8 @@ public:
         if (m_prog)   { m_c.gl.DeleteProgram(m_prog);   m_prog = 0; }
         if (m_progL)  { m_c.gl.DeleteProgram(m_progL);  m_progL = 0; }
         if (m_progLA) { m_c.gl.DeleteProgram(m_progLA); m_progLA = 0; }
+        if (m_progBc4) { m_c.gl.DeleteProgram(m_progBc4); m_progBc4 = 0; }
+        if (m_progBc5) { m_c.gl.DeleteProgram(m_progBc5); m_progBc5 = 0; }
         releaseTemp();
     }
 
@@ -536,6 +990,47 @@ public:
         return true;
     }
 
+    // BC4 blocks (SSBO) -> ASTC CEM 0 blocks (SSBO) directly. Same output convention as the L encoder (swizzle R,0,0,1).
+    bool transcodeBc4Direct(GLuint bcBuf, int w, int h, GLuint outBuf) {
+        if (!m_progBc4) {
+            const std::string defs = "#define ASTC_ITERS " + std::to_string(ASTC_ITERS) + "\n";
+            const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kBc4ToAstc };
+            m_progBc4 = m_c.buildComputeProgram(srcs, 3, "bc4_to_astc");
+        }
+        if (!m_progBc4) return false;
+        const int bx = DesktopTexCodec::blocksX(w), by = DesktopTexCodec::blocksY(h);
+        DtGL& gl = m_c.gl;
+        gl.UseProgram(m_progBc4);
+        gl.Uniform2i(0, bx, by);
+        gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, bcBuf);
+        gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, outBuf);
+        gl.DispatchCompute(GLuint((bx + 7) / 8), GLuint((by + 7) / 8), 1);
+        gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
+                         DT_GL_PIXEL_BUFFER_BARRIER_BIT);
+        return true;
+    }
+
+    // BC5 blocks (SSBO) -> ASTC CEM 4 blocks (SSBO) directly: dual plane (independent weights per channel) or single plane,
+    // whichever is closer. Same output convention as the LA encoder (swizzle R,A,0,1).
+    bool transcodeBc5Direct(GLuint bcBuf, int w, int h, GLuint outBuf) {
+        if (!m_progBc5) {
+            const std::string defs = "#define ASTC_ITERS " + std::to_string(ASTC_ITERS) + "\n";
+            const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kBc5ToAstc };
+            m_progBc5 = m_c.buildComputeProgram(srcs, 3, "bc5_to_astc");
+        }
+        if (!m_progBc5) return false;
+        const int bx = DesktopTexCodec::blocksX(w), by = DesktopTexCodec::blocksY(h);
+        DtGL& gl = m_c.gl;
+        gl.UseProgram(m_progBc5);
+        gl.Uniform2i(0, bx, by);
+        gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, bcBuf);
+        gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, outBuf);
+        gl.DispatchCompute(GLuint((bx + 7) / 8), GLuint((by + 7) / 8), 1);
+        gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
+                         DT_GL_PIXEL_BUFFER_BARRIER_BIT);
+        return true;
+    }
+
     // BCn blocks (SSBO) -> ASTC blocks (SSBO). src: DT_BC1..DT_BC5, DT_BC7.
     // With DT_ASTC_BC45_LA the output of BC4/BC5 is luminance / luminance+alpha (see the header): the texture that
     // receives it needs the swizzle (R,0,0,1) for BC4 and (R,A,0,1) for BC5.
@@ -544,6 +1039,12 @@ public:
             std::fprintf(stderr, "[astc] BC6H (HDR) is not supported by the LDR ASTC encoder\n");
             return false;
         }
+#if DT_ASTC_BC45_LA && DT_ASTC_BC4_DIRECT
+        if (src == DT_BC4) return transcodeBc4Direct(bcBuf, w, h, outBuf);
+#endif
+#if DT_ASTC_BC45_LA && DT_ASTC_BC5_DIRECT
+        if (src == DT_BC5) return transcodeBc5Direct(bcBuf, w, h, outBuf);
+#endif
         if (!m_c.ensure(src)) return false;
         GLuint tmp = acquireTemp(w, h);
         if (!tmp) return false;
@@ -615,7 +1116,7 @@ public:
 
 private:
     DesktopTexCodec& m_c;
-    GLuint m_prog = 0, m_progL = 0, m_progLA = 0;
+    GLuint m_prog = 0, m_progL = 0, m_progLA = 0, m_progBc4 = 0, m_progBc5 = 0;
     GLuint m_tmp = 0;
     int    m_tmpW = 0, m_tmpH = 0;
     GLenum m_texFormat = DT_GL_COMPRESSED_RGBA_ASTC_4x4;

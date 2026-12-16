@@ -36,6 +36,7 @@ enum FmtFlags : uint16_t {
     FF_SNORM    = 1 << 8,
     FF_SWZ_R    = 1 << 9,  // BC4 -> ASTC luminance: texture swizzle (R, 0, 0, 1); only with DT_ASTC_BC45_LA
     FF_SWZ_RG   = 1 << 10, // BC5 -> ASTC luminance+alpha: texture swizzle (R, A, 0, 1); only with DT_ASTC_BC45_LA
+    FF_BC_SNORM = 1 << 11, // BC4/BC5_SNORM: decoded to int8 and stored as native R8_SNORM / RG8_SNORM (not ASTC)
 };
 
 struct FormatInfo {
@@ -151,10 +152,10 @@ inline const FormatInfo kFormats[] = {
     FI(DXGI_FORMAT_BC3_UNORM_SRGB,        Transcode, GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR, 0, 0, 16, FF_FILTER | FF_SRGB, ""),
     FI(DXGI_FORMAT_BC4_TYPELESS,          Transcode, GL_COMPRESSED_RGBA_ASTC_4x4_KHR,        0, 0, 8,  FF_FILTER | FF_SWZ_R | TL, "L CEM + swizzle"),
     FI(DXGI_FORMAT_BC4_UNORM,             Transcode, GL_COMPRESSED_RGBA_ASTC_4x4_KHR,        0, 0, 8,  FF_FILTER | FF_SWZ_R, "L CEM + swizzle"),
-    FI(DXGI_FORMAT_BC4_SNORM,             Unsupported, 0, 0, 0, 8, FF_SNORM, "todo: store x*0.5+0.5, translator undoes the bias"),
+    FI(DXGI_FORMAT_BC4_SNORM,             Transcode, GL_R8_SNORM,  0, 0, 8,  FF_FILTER | FF_SNORM | FF_BC_SNORM, "int8 decode -> native R8_SNORM (no bias, no swizzle)"),
     FI(DXGI_FORMAT_BC5_TYPELESS,          Transcode, GL_COMPRESSED_RGBA_ASTC_4x4_KHR,        0, 0, 16, FF_FILTER | FF_SWZ_RG | TL, "LA CEM + swizzle"),
     FI(DXGI_FORMAT_BC5_UNORM,             Transcode, GL_COMPRESSED_RGBA_ASTC_4x4_KHR,        0, 0, 16, FF_FILTER | FF_SWZ_RG, "normal maps: LA CEM + swizzle"),
-    FI(DXGI_FORMAT_BC5_SNORM,             Unsupported, 0, 0, 0, 16, FF_SNORM, "todo: bias trick like BC4_SNORM"),
+    FI(DXGI_FORMAT_BC5_SNORM,             Transcode, GL_RG8_SNORM, 0, 0, 16, FF_FILTER | FF_SNORM | FF_BC_SNORM, "int8 decode -> native RG8_SNORM (no bias, no swizzle)"),
     FI(DXGI_FORMAT_BC6H_TYPELESS,         Unsupported, 0, 0, 0, 16, TL, "todo: ASTC HDR (astc_hdr is exposed)"),
     FI(DXGI_FORMAT_BC6H_UF16,             Unsupported, 0, 0, 0, 16, 0, "todo: ASTC HDR"),
     FI(DXGI_FORMAT_BC6H_SF16,             Unsupported, 0, 0, 0, 16, 0, "todo: ASTC HDR"),

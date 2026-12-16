@@ -19,6 +19,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* bionic: keep only the plain ioctl(int, int, ...) prototype so it can be defined here */
+#define BIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -84,13 +86,16 @@ typedef struct {
     uint32_t key; int foreign;   /* foreign: registered from libgbm, key = gbm_bo_get_handle().u32 */
 } bo_t;
 typedef struct { uint32_t id, w, h, fmt, pitch, handle; AHardwareBuffer* ahb; uint32_t bw, bh; } fb_t;   /* ahb: reference held while the fb exists */
-typedef struct { uint64_t user; uint32_t crtc, seq; uint64_t ns; } ev_t;
+typedef struct { uint64_t user; uint32_t crtc, seq; uint64_t ns; uint32_t lease; } ev_t;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static bo_t bos[MAX_BO + 1];
 static fb_t fbs[MAX_FB];
 static int devs[MAX_DEV];
 static uint8_t devtype[MAX_DEV];   /* DRM_NODE_PRIMARY / DRM_NODE_RENDER */
+static uint32_t devlease[MAX_DEV]; /* 0 = owner, otherwise lessee id */
+/* a lease is a set of pipes; a slot is free when pipes == 0 or no fd refers to it */
+static struct { uint32_t id; unsigned pipes; } leases[MAX_PIPE];
 
 /* true while inside AHardwareBuffer_lock/unlock/release: internal mmap/munmap go directly to libc */
 static __thread int in_ahb;
@@ -107,6 +112,12 @@ static drm_ahb_sink2_fn g_sink2; static void* g_sink2_ud;
 static uint32_t g_last_fmt[MAX_PIPE], g_last_fmt_any;
 
 /* Forward declarations */
+static uint32_t fd_lease(int fd);
+static unsigned fd_pipes(int fd);
+static int pipe_ok(int fd, int p);
+static int crtc_index(int fd, int p);
+static int is_kms(int fd);
+static int is_ours(int fd);
 /* connector properties (drmModeObjectGetProperties / drmModeGetProperty) */
 enum { PL_TYPE = 10, PL_FB, PL_CRTC, PL_SX, PL_SY, PL_SW, PL_SH, PL_CX, PL_CY, PL_CW, PL_CH,
        PL_IN_FORMATS, PL_ZPOS, PL_ALPHA, PL_ROTATION, PL_BLEND,
@@ -274,11 +285,12 @@ static int obj_pipe(uint32_t id) {
 }
 static uint32_t next_seq(int p) { return __atomic_add_fetch(&vseq[p], 1, __ATOMIC_RELAXED); }
 /* DRM_IOCTL_WAIT_VBLANK request type -> pipe (same rules as the kernel) */
-static int vblank_pipe(unsigned type) {
+static int fd_pipes_nth(int fd, int n);
+static int vblank_pipe(int fd, unsigned type) {
     mode_init();
     unsigned hi = type & _DRM_VBLANK_HIGH_CRTC_MASK;
     int p = hi ? (int)(hi >> _DRM_VBLANK_HIGH_CRTC_SHIFT) : ((type & _DRM_VBLANK_SECONDARY) ? 1 : 0);
-    return p < g_npipe ? p : -1;
+    return fd_pipes_nth(fd, p);
 }
 
 static int node_type(int fd) {
@@ -299,23 +311,54 @@ static int is_kms(int fd) {
 }
 
 /* ---- A. Macro + registrare fd ---- */
-static void dev_register(int fd, int type) {
+static void dev_register_l(int fd, int type, uint32_t lease) {
     if (fd < 0) return;
     int done = 0;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < MAX_DEV; i++)          /* întâi o intrare existentă */
-        if (devs[i] == fd) { devtype[i] = (uint8_t)type; done = 1; break; }
+        if (devs[i] == fd) { devtype[i] = (uint8_t)type; devlease[i] = lease; done = 1; break; }
     for (int i = 0; i < MAX_DEV && !done; i++) /* apoi un slot gol */
-        if (!devs[i]) { devs[i] = fd; devtype[i] = (uint8_t)type; done = 1; }
+        if (!devs[i]) { devs[i] = fd; devtype[i] = (uint8_t)type; devlease[i] = lease; done = 1; }
     pthread_mutex_unlock(&mu);
     if (!done && getenv("DRM_AHB_DEBUG"))
         fprintf(stderr, "[drm-ahb] dev table full, fd %d not tracked\n", fd);
 }
 
+static void dev_register(int fd, int type) { dev_register_l(fd, type, 0); }
+
+static uint32_t fd_lease(int fd) {
+    uint32_t r = 0;
+    if (fd < 0) return 0;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < MAX_DEV; i++) if (devs[i] == fd) { r = devlease[i]; break; }
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+/* pipes (bit = pipe index) this fd may use; a revoked lease has none */
+static unsigned fd_pipes(int fd) {
+    mode_init();
+    uint32_t l = fd_lease(fd);
+    if (!l) return (1u << g_npipe) - 1;
+    unsigned r = 0;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < MAX_PIPE; i++) if (leases[i].id == l) r = leases[i].pipes;
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+static int pipe_ok(int fd, int p) { return p >= 0 && ((fd_pipes(fd) >> p) & 1u); }
+/* index of pipe p in this fd's CRTC list (possible_crtcs is relative to it) */
+static int crtc_index(int fd, int p) { return __builtin_popcount(fd_pipes(fd) & ((1u << p) - 1)); }
+
+static int fd_pipes_nth(int fd, int n) {
+    unsigned m = fd_pipes(fd);
+    for (int p = 0; p < g_npipe; p++) if (((m >> p) & 1u) && !n--) return p;
+    return -1;
+}
+
 static void dev_unregister(int fd) {
     if (fd < 0) return;
     pthread_mutex_lock(&mu);
-    for (int i = 0; i < MAX_DEV; i++) if (devs[i] == fd) { devs[i] = 0; devtype[i] = 0; }
+    for (int i = 0; i < MAX_DEV; i++) if (devs[i] == fd) { devs[i] = 0; devtype[i] = 0; devlease[i] = 0; }
     pthread_mutex_unlock(&mu);
 }
 
@@ -797,9 +840,40 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
     case DRM_IOCTL_GET_MAGIC:  ((struct drm_auth*)arg)->magic = 1; return 0;
     case DRM_IOCTL_AUTH_MAGIC: return 0;
     case DRM_IOCTL_SET_CLIENT_CAP: case DRM_IOCTL_SET_MASTER: case DRM_IOCTL_DROP_MASTER: return 0;
+    case DRM_IOCTL_MODE_CREATE_LEASE: {
+        struct drm_mode_create_lease* a = arg;
+        if (a->object_count > 3 * MAX_PIPE) { errno = EINVAL; return -1; }
+        uint32_t id = 0;
+        int r = drmModeCreateLease(fd, (const uint32_t*)(uintptr_t)a->object_ids,
+                                   (int)a->object_count, (int)a->flags, &id);
+        if (r < 0) return -1;                      /* errno already set */
+        a->lessee_id = id; a->fd = (uint32_t)r; return 0;
+    }
+    case DRM_IOCTL_MODE_LIST_LESSEES: {
+        struct drm_mode_list_lessees* a = arg;
+        if (a->pad) { errno = EINVAL; return -1; }
+        drmModeLesseeListPtr l = drmModeListLessees(fd);
+        if (!l) return -1;
+        uint32_t* out = (uint32_t*)(uintptr_t)a->lessees_ptr;
+        for (uint32_t i = 0; i < l->count && i < a->count_lessees; i++) out[i] = l->lessees[i];
+        a->count_lessees = l->count;               /* total, as the kernel reports it */
+        free(l); return 0;
+    }
+    case DRM_IOCTL_MODE_GET_LEASE: {
+        struct drm_mode_get_lease* a = arg;
+        if (a->pad) { errno = EINVAL; return -1; }
+        drmModeObjectListPtr l = drmModeGetLease(fd);
+        if (!l) return -1;
+        uint32_t* out = (uint32_t*)(uintptr_t)a->objects_ptr;
+        for (uint32_t i = 0; i < l->count && i < a->count_objects; i++) out[i] = l->objects[i];
+        a->count_objects = l->count;
+        free(l); return 0;
+    }
+    case DRM_IOCTL_MODE_REVOKE_LEASE:
+        return drmModeRevokeLease(fd, ((struct drm_mode_revoke_lease*)arg)->lessee_id) ? -1 : 0;
     case DRM_IOCTL_WAIT_VBLANK: {
         union drm_wait_vblank* v = arg;
-        int vp = vblank_pipe(v->request.type);
+        int vp = vblank_pipe(fd, v->request.type);
         if (vp < 0) { errno = EINVAL; return -1; }
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
         v->reply.type = 0; /* relative */
@@ -809,16 +883,32 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
         return 0;
     }
     }
+    if (getenv("DRM_AHB_DEBUG"))
+        fprintf(stderr, "[drm-ahb] unhandled ioctl 0x%lx (nr 0x%x)\n", req, (unsigned)_IOC_NR(req));
     errno = ENOTTY; return -1;
 }
 
+/* direct ioctl() on a fake fd (requires LD_PRELOAD); everything else goes to the kernel */
+#ifdef __BIONIC__
+int ioctl(int fd, int request, ...) {
+    va_list ap; va_start(ap, request);
+    unsigned long req = (unsigned)request;
+#else
+int ioctl(int fd, unsigned long req, ...) {
+    va_list ap; va_start(ap, req);
+#endif
+    void* arg = va_arg(ap, void*);
+    va_end(ap);
+    if (!in_ahb && _IOC_TYPE(req) == DRM_IOCTL_BASE && is_ours(fd)) return drmIoctl(fd, req, arg);
+    return (int)syscall(SYS_ioctl, fd, req, arg);
+}
+
 /* libdrm 2.4.125 symbols used by KWin's DRM backend. The fake KMS has
- * g_npipe fixed CRTCs and no leases; provide compatible no-ops. */
+ * g_npipe fixed CRTCs; provide compatible no-ops. */
 int drmModeCloseFB(int fd, uint32_t buffer_id) { return drmModeRmFB(fd, buffer_id); }   /* frees the fb + its AHB reference */
 uint32_t drmModeConnectorGetPossibleCrtcs(int fd, const drmModeConnector* c) {
-    (void)fd;
     int p = c ? CONN_IDX(c->connector_id) : -1;
-    return p < 0 ? 1u : (1u << p);
+    return pipe_ok(fd, p) ? (1u << crtc_index(fd, p)) : 0;
 }
 int drmModeCrtcSetGamma(int fd, uint32_t crtc, uint32_t size,
         const uint16_t* r, const uint16_t* g, const uint16_t* b) {
@@ -826,16 +916,10 @@ int drmModeCrtcSetGamma(int fd, uint32_t crtc, uint32_t size,
 }
 bool drmModeFormatModifierBlobIterNext(const drmModePropertyBlobRes* blob,
         drmModeFormatModifierIterator* it) { (void)blob; (void)it; return false; }
-drmModeLesseeListPtr drmModeListLessees(int fd) {
-    (void)fd;
-    drmModeLesseeListPtr p = calloc(1, sizeof *p);
-    return p;
-}
 int drmModeObjectSetProperty(int fd, uint32_t obj, uint32_t type,
         uint32_t prop, uint64_t val) {
     (void)fd; (void)obj; (void)type; (void)prop; (void)val; return 0;
 }
-int drmModeRevokeLease(int fd, uint32_t id) { (void)fd; (void)id; errno = ENOSYS; return -1; }
 
 /* libdrm's vblank helper. The fake node answers immediately; a real fd keeps
  * the normal ioctl path. */
@@ -843,7 +927,7 @@ int drmWaitVBlank(int fd, drmVBlankPtr v) {
     if (!v) { errno = EINVAL; return -1; }
     if (!is_ours(fd))
         return ioctl(fd, DRM_IOCTL_WAIT_VBLANK, v);
-    int vp = vblank_pipe(v->request.type);
+    int vp = vblank_pipe(fd, v->request.type);
     if (vp < 0) { errno = EINVAL; return -1; }
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     v->reply.type = DRM_VBLANK_RELATIVE;
@@ -882,12 +966,81 @@ int drmModeDestroyDumbBuffer(int fd, uint32_t handle) {
     if (drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d)) return -errno;
     return 0;
 }
-/* Leases are not meaningful for a userspace virtual device. */
+/* ---- DRM leases (in-process: the lessee fd is only known to this process) ----
+ * Pipes are strictly 1:1, so a lease must name the CRTC and the connector of each
+ * pipe it takes; the primary plane is optional in the list and always included. */
+static int lease_live(int i) {   /* caller holds mu */
+    if (!leases[i].pipes) return 0;
+    for (int k = 0; k < MAX_DEV; k++) if (devs[k] && devlease[k] == leases[i].id) return 1;
+    return 0;
+}
 int drmModeCreateLease(int fd, const uint32_t* objects, int num_objects, int flags,
         uint32_t* lessee_id) {
-    (void)fd; (void)objects; (void)num_objects; (void)flags; (void)lessee_id;
-    errno = ENOSYS;
-    return -1;
+    static uint32_t next_id = 1;
+    if (!is_kms(fd) || fd_lease(fd) || !objects || num_objects <= 0 || !lessee_id ||
+        (flags & ~(O_CLOEXEC | O_NONBLOCK))) return -(errno = EINVAL);
+    mode_init();
+    unsigned crtcs = 0, conns = 0, planes = 0;
+    for (int i = 0; i < num_objects; i++) {
+        unsigned* m; int p;
+        if      ((p = CRTC_IDX(objects[i]))  >= 0) m = &crtcs;
+        else if ((p = CONN_IDX(objects[i]))  >= 0) m = &conns;
+        else if ((p = PLANE_IDX(objects[i])) >= 0) m = &planes;
+        else return -(errno = EINVAL);
+        if (*m & (1u << p)) return -(errno = EINVAL);      /* duplicate */
+        *m |= 1u << p;
+    }
+    if (!crtcs || crtcs != conns || (planes & ~crtcs)) return -(errno = EINVAL);
+
+    int lfd = eventfd(0, ((flags & O_CLOEXEC) ? EFD_CLOEXEC : 0) | ((flags & O_NONBLOCK) ? EFD_NONBLOCK : 0));
+    if (lfd < 0) return -errno;
+
+    int err = 0, slot = -1, dev = -1;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < MAX_PIPE; i++) {
+        if (!lease_live(i)) { if (slot < 0) slot = i; }
+        else if (leases[i].pipes & crtcs) err = EBUSY;
+    }
+    for (int i = 0; i < MAX_DEV; i++) if (!devs[i]) { dev = i; break; }
+    if (!err && (slot < 0 || dev < 0)) err = ENOSPC;
+    if (!err) {
+        leases[slot].id = next_id++; leases[slot].pipes = crtcs;
+        devs[dev] = lfd; devtype[dev] = DRM_NODE_PRIMARY; devlease[dev] = leases[slot].id;
+        *lessee_id = leases[slot].id;
+    }
+    pthread_mutex_unlock(&mu);
+    if (err) { close(lfd); return -(errno = err); }
+    return lfd;
+}
+drmModeLesseeListPtr drmModeListLessees(int fd) {
+    if (!is_kms(fd) || fd_lease(fd)) { errno = EINVAL; return NULL; }
+    drmModeLesseeListPtr r = calloc(1, sizeof *r + MAX_PIPE * sizeof(uint32_t));
+    if (!r) return NULL;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < MAX_PIPE; i++) if (lease_live(i)) r->lessees[r->count++] = leases[i].id;
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+drmModeObjectListPtr drmModeGetLease(int fd) {
+    if (!is_kms(fd)) { errno = EINVAL; return NULL; }
+    unsigned m = fd_pipes(fd);
+    drmModeObjectListPtr r = calloc(1, sizeof *r + 3 * MAX_PIPE * sizeof(uint32_t));
+    if (!r) return NULL;
+    for (int p = 0; p < MAX_PIPE; p++) if ((m >> p) & 1u) {
+        r->objects[r->count++] = CRTC_BASE + (uint32_t)p;
+        r->objects[r->count++] = CONN_BASE + (uint32_t)p;
+        r->objects[r->count++] = PLANE_BASE + (uint32_t)p;
+    }
+    return r;
+}
+int drmModeRevokeLease(int fd, uint32_t id) {
+    if (!is_kms(fd) || fd_lease(fd)) return -(errno = EINVAL);
+    int found = 0;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < MAX_PIPE; i++)
+        if (leases[i].id == id && lease_live(i)) { leases[i].pipes = 0; found = 1; }
+    pthread_mutex_unlock(&mu);
+    return found ? 0 : -(errno = ENOENT);
 }
 
 static int present(int pipe, uint32_t fb_id);
@@ -984,9 +1137,9 @@ int munmap(void* a, size_t l) {
 /* ---- fake KMS ---- */
 static uint32_t* one_id(uint32_t id) { uint32_t* p = malloc(4); if (p) *p = id; return p; }
 
-static uint32_t* id_list(uint32_t base) {
-    uint32_t* p = malloc(sizeof(uint32_t) * (size_t)g_npipe);
-    if (p) for (int i = 0; i < g_npipe; i++) p[i] = base + (uint32_t)i;
+static uint32_t* id_list(uint32_t base, unsigned mask) {
+    uint32_t* p = calloc(MAX_PIPE, sizeof(uint32_t));
+    if (p) for (int i = 0, n = 0; i < g_npipe; i++) if ((mask >> i) & 1u) p[n++] = base + (uint32_t)i;
     return p;
 }
 
@@ -995,8 +1148,9 @@ drmModeResPtr drmModeGetResources(int fd) {
     mode_init();
     drmModeResPtr r = calloc(1, sizeof *r);
     if (!r) return NULL;
-    r->count_crtcs = r->count_connectors = r->count_encoders = g_npipe;
-    r->crtcs = id_list(CRTC_BASE); r->connectors = id_list(CONN_BASE); r->encoders = id_list(ENC_BASE);
+    unsigned m = fd_pipes(fd);
+    r->count_crtcs = r->count_connectors = r->count_encoders = __builtin_popcount(m);
+    r->crtcs = id_list(CRTC_BASE, m); r->connectors = id_list(CONN_BASE, m); r->encoders = id_list(ENC_BASE, m);
     r->min_width = r->min_height = 1; r->max_width = r->max_height = 16384;
     return r;
 }
@@ -1006,7 +1160,7 @@ void drmModeFreeResources(drmModeResPtr r) {
 }
 drmModeConnectorPtr drmModeGetConnector(int fd, uint32_t id) {
     int p = CONN_IDX(id);
-    if (!is_kms(fd) || p < 0) { errno = ENOENT; return NULL; }
+    if (!is_kms(fd) || !pipe_ok(fd, p)) { errno = ENOENT; return NULL; }
     edid_blob_id(p);
     drmModeConnectorPtr c = calloc(1, sizeof *c);
     if (!c) return NULL;
@@ -1055,18 +1209,18 @@ void drmModeFreeConnector(drmModeConnectorPtr c) {
 }
 drmModeEncoderPtr drmModeGetEncoder(int fd, uint32_t id) {
     int p = ENC_IDX(id);
-    if (!is_kms(fd) || p < 0) { errno = ENOENT; return NULL; }
+    if (!is_kms(fd) || !pipe_ok(fd, p)) { errno = ENOENT; return NULL; }
     drmModeEncoderPtr e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->encoder_id = id; e->encoder_type = DRM_MODE_ENCODER_VIRTUAL;
-    e->crtc_id = CRTC_BASE + (uint32_t)p; e->possible_crtcs = 1u << p;
+    e->crtc_id = CRTC_BASE + (uint32_t)p; e->possible_crtcs = 1u << crtc_index(fd, p);
     return e;
 }
 void drmModeFreeEncoder(drmModeEncoderPtr e) { free(e); }
 
 drmModeCrtcPtr drmModeGetCrtc(int fd, uint32_t id) {
     int p = CRTC_IDX(id);
-    if (!is_kms(fd) || p < 0) { errno = ENOENT; return NULL; }
+    if (!is_kms(fd) || !pipe_ok(fd, p)) { errno = ENOENT; return NULL; }
     drmModeCrtcPtr c = calloc(1, sizeof *c);
     if (!c) return NULL;
     pthread_mutex_lock(&mu);
@@ -1170,24 +1324,29 @@ static int present(int pipe, uint32_t fb_id) {
     else if (g_sink && pipe == 0) g_sink(ahb, w, h, g_sink_ud);   /* legacy sink: output 0 only */
     return 0;
 }
-static void push_event(void* user, uint32_t crtc, int pipe) {   /* caller holds mu */
+static int pipe_ok_locked(unsigned mask, int p) { return p >= 0 && ((mask >> p) & 1u); }
+static uint32_t fd_lease_locked(int fd) {
+    for (int i = 0; i < MAX_DEV; i++) if (devs[i] == fd) return devlease[i];
+    return 0;
+}
+static void push_event(void* user, uint32_t crtc, int pipe, uint32_t lease) {   /* caller holds mu */
     if (ev_cnt == 32) { ev_head = (ev_head + 1) % 32; ev_cnt--; }
-    evq[(ev_head + ev_cnt++) % 32] = (ev_t){ (uint64_t)(uintptr_t)user, crtc, next_seq(pipe), now_ns() };
+    evq[(ev_head + ev_cnt++) % 32] = (ev_t){ (uint64_t)(uintptr_t)user, crtc, next_seq(pipe), now_ns(), lease };
 }
 int drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
         uint32_t* conns, int n, drmModeModeInfoPtr mode) {
     (void)x; (void)y; (void)conns; (void)n; (void)mode;
     int p = CRTC_IDX(crtc);
-    if (!is_kms(fd) || p < 0) { errno = ENOENT; return -1; }
+    if (!is_kms(fd) || !pipe_ok(fd, p)) { errno = ENOENT; return -1; }
     return fb ? present(p, fb) : 0;
 }
 int drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void* user) {
     int p = CRTC_IDX(crtc);
-    if (!is_kms(fd) || p < 0) { errno = ENOENT; return -1; }
+    if (!is_kms(fd) || !pipe_ok(fd, p)) { errno = ENOENT; return -1; }
     if (present(p, fb)) return -1;
     if (flags & DRM_MODE_PAGE_FLIP_EVENT) {
         pthread_mutex_lock(&mu);
-        push_event(user, crtc, p);
+        push_event(user, crtc, p, fd_lease_locked(fd));
         pthread_mutex_unlock(&mu);
         uint64_t one = 1; (void)!write(fd, &one, 8);
     }
@@ -1195,11 +1354,15 @@ int drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void* us
 }
 int drmHandleEvent(int fd, drmEventContextPtr ctx) {
     uint64_t c; (void)!read(fd, &c, 8);
+    uint32_t lease = fd_lease(fd);
     for (;;) {
-        ev_t e;
+        ev_t e; int k;
         pthread_mutex_lock(&mu);
-        if (!ev_cnt) { pthread_mutex_unlock(&mu); break; }
-        e = evq[ev_head]; ev_head = (ev_head + 1) % 32; ev_cnt--;
+        for (k = 0; k < ev_cnt && evq[(ev_head + k) % 32].lease != lease; k++) {}
+        if (k == ev_cnt) { pthread_mutex_unlock(&mu); break; }
+        e = evq[(ev_head + k) % 32];       /* only this fd's events: close the gap */
+        for (; k + 1 < ev_cnt; k++) evq[(ev_head + k) % 32] = evq[(ev_head + k + 1) % 32];
+        ev_cnt--;
         pthread_mutex_unlock(&mu);
         unsigned s = (unsigned)(e.ns / 1000000000ull), us = (unsigned)(e.ns % 1000000000ull / 1000);
         void* u = (void*)(uintptr_t)e.user;
@@ -1250,25 +1413,25 @@ int close(int fd) {
 }
 int dup(int oldfd) {
     REAL(int, dup, (int));
-    int t = node_type(oldfd), r = real(oldfd);
-    if (r >= 0 && t >= 0) dev_register(r, t);
+    int t = node_type(oldfd); uint32_t l = fd_lease(oldfd); int r = real(oldfd);
+    if (r >= 0 && t >= 0) dev_register_l(r, t, l);
     return r;
 }
 int dup2(int oldfd, int newfd) {
     REAL(int, dup2, (int, int));
-    int t = node_type(oldfd), r = real(oldfd, newfd);
+    int t = node_type(oldfd); uint32_t l = fd_lease(oldfd); int r = real(oldfd, newfd);
     if (r >= 0 && oldfd != newfd) {
         dev_unregister(r);                       /* newfd a fost înlocuit */
-        if (t >= 0) dev_register(r, t);
+        if (t >= 0) dev_register_l(r, t, l);
     }
     return r;
 }
 int dup3(int oldfd, int newfd, int flags) {
     REAL(int, dup3, (int, int, int));
-    int t = node_type(oldfd), r = real(oldfd, newfd, flags);
+    int t = node_type(oldfd); uint32_t l = fd_lease(oldfd); int r = real(oldfd, newfd, flags);
     if (r >= 0) {
         dev_unregister(r);
-        if (t >= 0) dev_register(r, t);
+        if (t >= 0) dev_register_l(r, t, l);
     }
     return r;
 }
@@ -1284,7 +1447,7 @@ int fcntl(int fd, int cmd, ...) {
     int r = real(fd, cmd, a);
     if (r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
         int t = node_type(fd);
-        if (t >= 0) dev_register(r, t);
+        if (t >= 0) dev_register_l(r, t, fd_lease(fd));
     }
     return r;
 }
@@ -1696,7 +1859,7 @@ drmModeObjectPropertiesPtr drmModeObjectGetProperties(int fd, uint32_t obj, uint
     int cp = CONN_IDX(obj);
     if (cp >= 0) edid_blob_id(cp);
     uint32_t ids[16];
-    int n = is_kms(fd) ? obj_props(obj, ids) : -1;
+    int n = is_kms(fd) && pipe_ok(fd, obj_pipe(obj)) ? obj_props(obj, ids) : -1;
     int p = n >= 0 ? obj_pipe(obj) : -1;
     if (n < 0 || p < 0) { errno = ENOENT; return NULL; }
     drmModeObjectPropertiesPtr r = calloc(1, sizeof *r);
@@ -1754,19 +1917,20 @@ drmModePlaneResPtr drmModeGetPlaneResources(int fd) {
     mode_init();
     drmModePlaneResPtr r = calloc(1, sizeof *r);
     if (!r) return NULL;
-    r->count_planes = (uint32_t)g_npipe; r->planes = id_list(PLANE_BASE);
+    unsigned m = fd_pipes(fd);
+    r->count_planes = (uint32_t)__builtin_popcount(m); r->planes = id_list(PLANE_BASE, m);
     return r;
 }
 void drmModeFreePlaneResources(drmModePlaneResPtr p) { if (p) { free(p->planes); free(p); } }
 drmModePlanePtr drmModeGetPlane(int fd, uint32_t id) {
     static const uint32_t fm[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888 };
     int pi = PLANE_IDX(id);
-    if (!is_kms(fd) || pi < 0) { errno = ENOENT; return NULL; }
+    if (!is_kms(fd) || !pipe_ok(fd, pi)) { errno = ENOENT; return NULL; }
     drmModePlanePtr p = calloc(1, sizeof *p);
     if (!p) return NULL;
     p->count_formats = 4; p->formats = malloc(sizeof fm);
     if (p->formats) memcpy(p->formats, fm, sizeof fm);
-    p->plane_id = id; p->possible_crtcs = 1u << pi;
+    p->plane_id = id; p->possible_crtcs = 1u << crtc_index(fd, pi);
     pthread_mutex_lock(&mu);
     p->crtc_id = kms[pi].crtc; p->fb_id = kms[pi].fb; p->crtc_x = kms[pi].cx; p->crtc_y = kms[pi].cy;
     pthread_mutex_unlock(&mu);
@@ -1779,7 +1943,7 @@ int drmModeSetPlane(int fd, uint32_t plane_id, uint32_t crtc_id, uint32_t fb_id,
     (void)flags;
     int p = PLANE_IDX(plane_id);
     /* plane N can only drive CRTC N (possible_crtcs = 1 << N) */
-    if (!is_kms(fd) || p < 0 || (crtc_id && crtc_id != CRTC_BASE + (uint32_t)p)) {
+    if (!is_kms(fd) || !pipe_ok(fd, p) || (crtc_id && crtc_id != CRTC_BASE + (uint32_t)p)) {
         errno = EINVAL; return -1;
     }
     pthread_mutex_lock(&mu);
@@ -1794,7 +1958,7 @@ int drmModeSetPlane(int fd, uint32_t plane_id, uint32_t crtc_id, uint32_t fb_id,
  * back to rendering the cursor in their scene graph. */
 int drmModeSetCursor(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h) {
     (void)bo; (void)w; (void)h;
-    if (!is_kms(fd) || CRTC_IDX(crtc) < 0) { errno = EINVAL; return -1; }
+    if (!is_kms(fd) || !pipe_ok(fd, CRTC_IDX(crtc))) { errno = EINVAL; return -1; }
     return 0;
 }
 int drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h,
@@ -1804,7 +1968,7 @@ int drmModeSetCursor2(int fd, uint32_t crtc, uint32_t bo, uint32_t w, uint32_t h
 }
 int drmModeMoveCursor(int fd, uint32_t crtc, int x, int y) {
     (void)x; (void)y;
-    if (!is_kms(fd) || CRTC_IDX(crtc) < 0) { errno = EINVAL; return -1; }
+    if (!is_kms(fd) || !pipe_ok(fd, CRTC_IDX(crtc))) { errno = EINVAL; return -1; }
     return 0;
 }
 
@@ -1829,11 +1993,13 @@ int drmModeAtomicCommit(int fd, drmModeAtomicReqPtr req, uint32_t flags, void* u
     kms_t s[MAX_PIPE];
     unsigned touched = 0;           /* pipes (bit = pipe index) that appear in this request */
     int bad = 0;
+    unsigned lm = fd_pipes(fd);
+    uint32_t lease = fd_lease(fd);
     pthread_mutex_lock(&mu);
     memcpy(s, kms, sizeof s);
     for (int i = 0; i < req->n && !bad; i++) {
         int p = obj_pipe(req->e[i].obj);
-        if (p < 0 || !prop_belongs(req->e[i].obj, req->e[i].prop) ||
+        if (!pipe_ok_locked(lm, p) || !prop_belongs(req->e[i].obj, req->e[i].prop) ||
             kset(&s[p], req->e[i].prop, req->e[i].val)) bad = 1;
         else touched |= 1u << p;
     }
@@ -1849,7 +2015,8 @@ int drmModeAtomicCommit(int fd, drmModeAtomicReqPtr req, uint32_t flags, void* u
             for (int i = 0; i < BLOB_MAX; i++) if (blobs[i].id == k->mode) bad = 0;
         }
     }
-    if (!bad && !(flags & DRM_MODE_ATOMIC_TEST_ONLY)) memcpy(kms, s, sizeof s);
+    if (!bad && !(flags & DRM_MODE_ATOMIC_TEST_ONLY))
+        for (int p = 0; p < g_npipe; p++) if ((touched >> p) & 1u) kms[p] = s[p];
     pthread_mutex_unlock(&mu);
     if (bad) { errno = EINVAL; return -1; }
     if (flags & DRM_MODE_ATOMIC_TEST_ONLY) return 0;
@@ -1857,10 +2024,10 @@ int drmModeAtomicCommit(int fd, drmModeAtomicReqPtr req, uint32_t flags, void* u
     for (int p = 0; p < g_npipe; p++)
         if (((touched >> p) & 1u) && s[p].fb && s[p].active) present(p, s[p].fb);
     if (flags & DRM_MODE_PAGE_FLIP_EVENT) {
-        if (!touched) touched = 1;                   /* no CRTC in the request: still answer */
+        if (!touched) touched = lm & -lm;            /* no CRTC in the request: still answer */
         pthread_mutex_lock(&mu);
         for (int p = 0; p < g_npipe; p++)
-            if ((touched >> p) & 1u) push_event(user, CRTC_BASE + (uint32_t)p, p);   /* one event per CRTC */
+            if ((touched >> p) & 1u) push_event(user, CRTC_BASE + (uint32_t)p, p, lease);   /* one event per CRTC */
         pthread_mutex_unlock(&mu);
         uint64_t one = 1; (void)!write(fd, &one, 8);
     }

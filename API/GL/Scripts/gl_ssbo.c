@@ -28,6 +28,27 @@ static unsigned xs_mask;                 /* slots rewritten in at least one vert
 
 static unsigned xs_tex[SSBO_MAX_SLOTS];
 static int      xs_rows[SSBO_MAX_SLOTS];
+static unsigned xs_cur_buf[SSBO_MAX_SLOTS];
+static long     xs_cur_off[SSBO_MAX_SLOTS], xs_cur_sz[SSBO_MAX_SLOTS];
+
+/* sampler uniform name -> texture unit (bound explicitly after link/use) */
+static int xs_unit(int bind);
+static char xs_tu_nm[256][48];
+static int  xs_tu_unit[256], xs_tu_n;
+static unsigned char xs_prog_done[4096];
+static unsigned char xs_prog_use[4096];
+static int xs_cur_has_ssbo;
+
+static void xs_tu_add(const char* nm, int bind) {
+    char key[64];
+    snprintf(key, sizeof key, "xs_%s_t", nm);
+    for (int i = 0; i < xs_tu_n; i++)
+        if (!strcmp(xs_tu_nm[i], key)) { xs_tu_unit[i] = xs_unit(bind); return; }
+    if (xs_tu_n < 256) {
+        snprintf(xs_tu_nm[xs_tu_n], sizeof xs_tu_nm[xs_tu_n], "%s", key);
+        xs_tu_unit[xs_tu_n++] = xs_unit(bind);
+    }
+}
 
 
 typedef void (*XS_bbb)(unsigned, unsigned, unsigned);
@@ -45,7 +66,22 @@ static int xs_base(void) {
     }
     return b;
 }
-static int xs_unit(int bind) { return xs_base() - bind; }
+static int xs_unit_map[SSBO_MAX_SLOTS];
+static int xs_unit_init, xs_unit_next;
+static int xs_unit(int bind) {
+    if (bind < 0 || bind >= SSBO_MAX_SLOTS) return 0;
+    if (!xs_unit_init) {
+        for (int i = 0; i < SSBO_MAX_SLOTS; i++) xs_unit_map[i] = -1;
+        xs_unit_init = 1;
+    }
+    if (xs_unit_map[bind] < 0) {
+        int u = xs_base() - xs_unit_next;
+        if (u < 0) u = 0;
+        xs_unit_map[bind] = u;
+        xs_unit_next++;
+    }
+    return xs_unit_map[bind];
+}
 
 static size_t xs_ws(const char* s, size_t n, size_t i) { while (i < n && s1d_ws(s[i])) i++; return i; }
 static size_t xs_id(const char* s, size_t n, size_t i) { while (i < n && gl_idch(s[i])) i++; return i; }
@@ -53,21 +89,165 @@ static size_t xs_id(const char* s, size_t n, size_t i) { while (i < n && gl_idch
 typedef struct {
     int n, stride;
     char name[48];
-    char ty[16][12], nm[16][32], bs[16];
+    char ty[16][32], nm[16][64], bs[16];
     int c[16], off[16];
 } xs_st;
 
-static int xs_mtype(const char* t, size_t l, char* base, int* cnt) {
-    if (l == 8 && !memcmp(t, "float4x4", 8)) { *base = 'f'; *cnt = 16; return 1; }
-    if (l == 4 && !memcmp(t, "mat4", 4))     { *base = 'f'; *cnt = 16; return 1; }
-    if (l == 6 && !memcmp(t, "float", 5) && t[5] >= '2' && t[5] <= '4') { *base='f'; *cnt=t[5]-'0'; return 1; }
-    if (l == 4 && !memcmp(t, "int", 3)   && t[3] >= '2' && t[3] <= '4') { *base='i'; *cnt=t[3]-'0'; return 1; }
-    if (l == 5 && !memcmp(t, "uint", 4)  && t[4] >= '2' && t[4] <= '4') { *base='u'; *cnt=t[4]-'0'; return 1; }
-    size_t p = 0; char b = 'f';
-    if (l >= 1 && t[0] == 'i') { b = 'i'; p = 1; }
-    else if (l >= 1 && t[0] == 'u') { b = 'u'; p = 1; }
-    if (l == p + 4 && !memcmp(t + p, "vec", 3) && t[p + 3] >= '2' && t[p + 3] <= '4') {
-        *base = b; *cnt = t[p + 3] - '0'; return 1;
+static int xs_sp(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+static int xs_mtype_core(const char* t, size_t l, char* base, int* cnt, int* mat) {
+    *mat = 0;
+    if (!l) return 0;
+    if (l == 4 && !memcmp(t, "vec", 3) && t[3] >= '2' && t[3] <= '4') { *base='f'; *cnt=t[3]-'0'; return 1; }
+    if (l == 5 && (!memcmp(t, "ivec", 4) || !memcmp(t, "uvec", 4) || !memcmp(t, "bvec", 4))
+        && t[4] >= '2' && t[4] <= '4') {
+        *base = t[0] == 'i' ? 'i' : t[0] == 'u' ? 'u' : 'i';
+        *cnt = t[4] - '0'; return 1;
+    }
+    if (l >= 4 && !memcmp(t, "mat", 3) && t[3] >= '2' && t[3] <= '4') {
+        int n = t[3] - '0';
+        *base = 'f'; *mat = 1;
+        if (l == 4) { *cnt = n * n; return 1; }
+        if (l == 6 && t[4] == 'x' && t[5] >= '2' && t[5] <= '4') { *cnt = n * (t[5] - '0'); return 1; }
+        return 0;
+    }
+    if (l >= 7 && !memcmp(t, "packed_", 7)) { t += 7; l -= 7; }
+    char b = 0;
+    if (l >= 5 && !memcmp(t, "float", 5)) { b = 'f'; t += 5; l -= 5; }
+    else if (l >= 4 && !memcmp(t, "half", 4)) { b = 'f'; t += 4; l -= 4; }
+    else if (l >= 4 && !memcmp(t, "uint", 4)) { b = 'u'; t += 4; l -= 4; }
+    else if (l >= 6 && !memcmp(t, "ushort", 6)) { b = 'u'; t += 6; l -= 6; }
+    else if (l >= 5 && !memcmp(t, "uchar", 5)) { b = 'u'; t += 5; l -= 5; }
+    else if (l >= 5 && !memcmp(t, "ulong", 5)) { b = 'u'; t += 5; l -= 5; }
+    else if (l >= 3 && !memcmp(t, "int", 3)) { b = 'i'; t += 3; l -= 3; }
+    else if (l >= 5 && !memcmp(t, "short", 5)) { b = 'i'; t += 5; l -= 5; }
+    else if (l >= 4 && !memcmp(t, "char", 4)) { b = 'i'; t += 4; l -= 4; }
+    else if (l >= 4 && !memcmp(t, "bool", 4)) { b = 'i'; t += 4; l -= 4; }
+    else if (l >= 4 && !memcmp(t, "long", 4)) { b = 'i'; t += 4; l -= 4; }
+    if (!b) return 0;
+    *base = b;
+    if (l == 0) { *cnt = 1; return 1; }
+    if (l == 1 && t[0] >= '2' && t[0] <= '4') { *cnt = t[0] - '0'; return 1; }
+    if (l == 3 && t[0] >= '2' && t[0] <= '4' && t[1] == 'x'
+        && t[2] >= '2' && t[2] <= '4') { *mat = 1; *cnt = (t[0] - '0') * (t[2] - '0'); return 1; }
+    return 0;
+}
+
+typedef struct { char name[48], param[32], body[96]; int fn; } xs_mac;
+
+/* Find a simple #define in src[0..n). Used only when a type token is not a
+ * built-in GLSL type (Blender's GPU headers define aliases such as
+ * packed_float3 -> float3 -> vec3 and eObjectInfoFlag -> _enum_type(...) -> uint). */
+static int xs_macro_find(const char* s, size_t n, const char* name, size_t nl, xs_mac* out) {
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        while (j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r')) j++;
+        if (j + 7 < n && s[j] == '#') {
+            size_t k = j + 1;
+            while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+            if (k + 6 <= n && !memcmp(s + k, "define", 6)
+                && (k + 6 == n || s[k + 6] == ' ' || s[k + 6] == '\t')) {
+                k += 6;
+                while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+                size_t a = k;
+                while (k < n && gl_idch(s[k])) k++;
+                size_t ml = k - a;
+                if (ml == nl && !memcmp(s + a, name, nl)) {
+                    memset(out, 0, sizeof *out);
+                    memcpy(out->name, name, ml);
+                    if (k < n && s[k] == '(') {
+                        out->fn = 1; k++;
+                        while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+                        size_t p0 = k;
+                        while (k < n && gl_idch(s[k])) k++;
+                        size_t pl = k - p0;
+                        if (pl >= sizeof out->param) pl = sizeof out->param - 1;
+                        memcpy(out->param, s + p0, pl);
+                        while (k < n && s[k] != ')' && s[k] != '\n') k++;
+                        if (k < n && s[k] == ')') k++;
+                    }
+                    while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+                    size_t b0 = k, b1 = k;
+                    while (b1 < n && s[b1] != '\n' && s[b1] != '\r') b1++;
+                    while (b1 > b0 && (s[b1 - 1] == ' ' || s[b1 - 1] == '\t')) b1--;
+                    for (size_t c = b0; c + 1 < b1; c++)
+                        if (s[c] == '/' && s[c + 1] == '/') { b1 = c; break; }
+                    size_t bl = b1 - b0;
+                    if (bl >= sizeof out->body) bl = sizeof out->body - 1;
+                    memcpy(out->body, s + b0, bl);
+                    return 1;
+                }
+            }
+        }
+        while (i < n && s[i] != '\n') i++;
+        if (i < n) i++;
+    }
+    return 0;
+}
+
+static int xs_mtype(const char* src, size_t n, const char* tok, size_t tl,
+                    char* base, int* cnt, int* mat) {
+    char cur[128];
+    if (!tl || tl >= sizeof cur) return 0;
+    memcpy(cur, tok, tl); cur[tl] = 0;
+    for (int it = 0; it < 12; it++) {
+        size_t cl = strlen(cur);
+        if (xs_mtype_core(cur, cl, base, cnt, mat)) return 1;
+        size_t a = 0;
+        while (a < cl && xs_sp(cur[a])) a++;
+        if (a >= cl) return 0;
+        size_t b = a;
+        while (b < cl && gl_idch(cur[b])) b++;
+        if (b == a) return 0;
+        size_t nl = b - a;
+        if (nl >= 48) return 0;
+        char name[48];
+        memcpy(name, cur + a, nl); name[nl] = 0;
+        xs_mac m;
+        if (!xs_macro_find(src, n, name, nl, &m)) return 0;
+        char nxt[128];
+        if (!m.fn) {
+            if (b != cl) return 0;
+            snprintf(nxt, sizeof nxt, "%s", m.body);
+        } else {
+            size_t p = b;
+            while (p < cl && xs_sp(cur[p])) p++;
+            if (p >= cl || cur[p] != '(') return 0;
+            int depth = 0; size_t e = p;
+            for (; e < cl; e++) {
+                if (cur[e] == '(') depth++;
+                else if (cur[e] == ')' && --depth == 0) { e++; break; }
+            }
+            if (depth != 0 || e == 0 || cur[e - 1] != ')') return 0;
+            size_t a0 = p + 1, a1 = e - 1;
+            while (a0 < a1 && xs_sp(cur[a0])) a0++;
+            while (a1 > a0 && xs_sp(cur[a1 - 1])) a1--;
+            size_t rn = 0;
+            for (size_t x = 0; m.body[x] && rn + 1 < sizeof nxt; ) {
+                if (gl_idch(m.body[x])) {
+                    size_t y = x;
+                    while (gl_idch(m.body[y])) y++;
+                    size_t wl = y - x;
+                    if (m.param[0] && wl == strlen(m.param) && !memcmp(m.body + x, m.param, wl)) {
+                        size_t al = a1 - a0;
+                        if (rn + al >= sizeof nxt - 1) return 0;
+                        memcpy(nxt + rn, cur + a0, al); rn += al;
+                    } else {
+                        if (rn + wl >= sizeof nxt - 1) return 0;
+                        memcpy(nxt + rn, m.body + x, wl); rn += wl;
+                    }
+                    x = y;
+                } else nxt[rn++] = m.body[x++];
+            }
+            if (e < cl) {
+                size_t z = e;
+                while (z < cl && xs_sp(cur[z])) z++;
+                while (z < cl && rn + 1 < sizeof nxt) nxt[rn++] = cur[z++];
+            }
+            nxt[rn] = 0;
+        }
+        snprintf(cur, sizeof cur, "%s", nxt);
     }
     return 0;
 }
@@ -109,8 +289,9 @@ static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* 
             if (s[j] == '#') { j = xs_skip_pp(s, n, j); continue; }
             if (s[j] == '}') break;
             size_t t0 = j; j = xs_id(s, n, j); size_t t1 = j;
-            char bs; int c;
-            if (t1 == t0 || t1 - t0 >= 12  || st->n >= 16 || !xs_mtype(s + t0, t1 - t0, &bs, &c)) {
+            char bs; int c, ismat;
+            if (t1 == t0 || t1 - t0 >= 32 || st->n >= 16
+                || !xs_mtype(s, n, s + t0, t1 - t0, &bs, &c, &ismat)) {
                 if (gl_emul_debug_enabled())
                     fprintf(stderr, "[ssbo-struct] %.*s: member type '%.*s' rejected\n",
                             (int)tl, tn, (int)(t1 - t0), s + t0);
@@ -118,7 +299,7 @@ static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* 
             }
             j = xs_ws(s, n, j);
             size_t n0 = j; j = xs_id(s, n, j); size_t n1 = j;
-            if (n1 == n0 || n1 - n0 >= 32) return 0;
+            if (n1 == n0 || n1 - n0 >= 64) return 0;
             j = xs_ws(s, n, j);
             if (j >= n || s[j] != ';') return 0;      /* array / multiple declarators: not handled */
             j++;
@@ -145,7 +326,8 @@ static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* 
 
 /* 0 = no more blocks, 1 = handled block [*ds,*de), 2 = skipped (continue from *de) */
 static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
-                   int* bind, char* nm, int* kind, xs_st* st) {
+                   int* bind, char* nm, int* kind, char* ebase, int* ecnt, int* emat,
+                   int* wonly, xs_st* st) {
     for (size_t i = from; i + 6 <= n; i++) {
         if (memcmp(s + i, "buffer", 6) || (i && gl_idch(s[i - 1])) || (i + 6 < n && gl_idch(s[i + 6]))) continue;
         size_t d = i;
@@ -153,7 +335,8 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
         const char* dc = s + d; size_t dl = i - d, k;
         *de = i + 6;
         for (k = 0; k + 7 <= dl && memcmp(dc + k, "binding", 7); k++) {}
-        if (k + 7 > dl || !gl_has(dc, dl, "readonly")) XS_SKIP();
+        if (k + 7 > dl) XS_SKIP();
+        *wonly = !gl_has(dc, dl, "readonly");
         size_t p = xs_ws(dc, dl, k + 7);
         if (p >= dl || dc[p] != '=') XS_SKIP();
         p = xs_ws(dc, dl, p + 1);
@@ -178,10 +361,15 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
         if (j >= n || s[j] != ';') XS_SKIP();                      /* instance name -> not handled */
 
         size_t tl = t1 - t0;
-        *kind = (tl == 5 && !memcmp(s + t0, "float", 5)) ? 1 :
-                (tl == 4 && !memcmp(s + t0, "uint", 4))  ? 2 :
-                (tl == 3 && !memcmp(s + t0, "int", 3))   ? 3 : 0;
-                if (!*kind) {
+        char tb; int tc, tm;
+        *ebase = 'f'; *ecnt = 1; *emat = 0;
+        if (xs_mtype(s, d, s + t0, tl, &tb, &tc, &tm)) {
+            if (tc == 1) {
+                *kind = tb == 'f' ? 1 : tb == 'u' ? 2 : 3;
+            } else {
+                *kind = 5; *ebase = tb; *ecnt = tc; *emat = tm;
+            }
+        } else {
             if (tl >= 48 || !xs_struct(s, d, s + t0, tl, st)) XS_SKIP();
             memcpy(st->name, s + t0, tl); st->name[tl] = 0;
             *kind = 4;
@@ -195,6 +383,7 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
 }
 
 static int xs_decl(char* o, size_t cap, int bind, const char* nm, int kind) {
+    xs_tu_add(nm, bind);
     const char* ty = kind == 1 ? "float" : kind == 2 ? "uint" : "int";
     const char* cv = kind == 1 ? "uintBitsToFloat" : kind == 2 ? "uint" : "int";
     return snprintf(o, cap,
@@ -205,7 +394,39 @@ static int xs_decl(char* o, size_t cap, int bind, const char* nm, int kind) {
         xs_unit(bind), nm, nm, nm, ty, nm, cv, nm, ty, nm, nm);
 }
 
+static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, int mat) {
+    xs_tu_add(nm, bind);
+    char ty[24];
+    if (mat) {
+        int n = cnt == 4 ? 2 : cnt == 9 ? 3 : cnt == 16 ? 4 : 0;
+        if (!n) { ty[0] = 0; return; }
+        snprintf(ty, sizeof ty, "mat%d", n);
+    } else {
+        const char* p = base == 'f' ? "vec" : base == 'i' ? "ivec" : "uvec";
+        snprintf(ty, sizeof ty, "%s%d", p, cnt);
+    }
+    char t[384];
+    int l = snprintf(t, sizeof t,
+        "layout(binding = %d) uniform highp usampler2D xs_%s_t; "
+        "uint xs_%s_r(int i){ return texelFetch(xs_%s_t, ivec2(i & 4095, i >> 12), 0).r; } "
+        "%s xs_%s(int i){ int xs_b = i * %d; return %s(",
+        xs_unit(bind), nm, nm, nm, ty, nm, cnt, ty);
+    sb_put(b, t, (size_t)l);
+    for (int q = 0; q < cnt; q++) {
+        if (base == 'f')
+            l = snprintf(t, sizeof t, "%suintBitsToFloat(xs_%s_r(xs_b + %d))", q ? ", " : "", nm, q);
+        else if (base == 'i')
+            l = snprintf(t, sizeof t, "%sint(xs_%s_r(xs_b + %d))", q ? ", " : "", nm, q);
+        else
+            l = snprintf(t, sizeof t, "%sxs_%s_r(xs_b + %d)", q ? ", " : "", nm, q);
+        sb_put(b, t, (size_t)l);
+    }
+    l = snprintf(t, sizeof t, "); } %s xs_%s(uint i){ return xs_%s(int(i)); }", ty, nm, nm);
+    sb_put(b, t, (size_t)l);
+}
+
 static void xs_decl_struct(gl_sb* b, int bind, const char* nm, const xs_st* st) {
+    xs_tu_add(nm, bind);
     char t[640];
     int l = snprintf(t, sizeof t,
         "layout(binding = %d) uniform highp usampler2D xs_%s_t; "
@@ -257,21 +478,100 @@ static void xs_accesses(gl_sb* b, const char* s, size_t n, const char* nm, const
     }
 }
 
+static int xs_name_eq(const char* s, size_t n, size_t i, const char* nm, size_t nl) {
+    return i + nl <= n && !memcmp(s + i, nm, nl)
+        && (i == 0 || !gl_idch(s[i - 1]))
+        && (i + nl == n || !gl_idch(s[i + nl]));
+}
+
+/* drop writes to a write-only output storage block (e.g. out_select_buf[..] = x;) */
+static void xs_strip_writes(gl_sb* b, const char* s, size_t n, const char* nm) {
+    char alt[48];
+    size_t al = 0;
+    if (nm[0] == '_' && strlen(nm) > 1) {
+        al = strlen(nm + 1);
+        if (al < sizeof alt) memcpy(alt, nm + 1, al + 1);
+    }
+    size_t nl = strlen(nm);
+    for (size_t i = 0; i < n; ) {
+        size_t ml = 0;
+        if (xs_name_eq(s, n, i, nm, nl)) ml = nl;
+        else if (al && xs_name_eq(s, n, i, alt, al)) ml = al;
+        if (ml) {
+            size_t j = xs_ws(s, n, i + ml);
+            if (j < n && s[j] == '[') {
+                int depth = 0; size_t k = j;
+                for (; k < n; k++) {
+                    if (s[k] == '[') depth++;
+                    else if (s[k] == ']' && --depth == 0) { k++; break; }
+                }
+                size_t e = xs_ws(s, n, k);
+                if (e < n && s[e] == '=' && !(e + 1 < n && s[e + 1] == '=')) {
+                    int br = 0, par = 0;
+                    size_t semi = e + 1;
+                    for (; semi < n; semi++) {
+                        char c = s[semi];
+                        if (c == '[') br++;
+                        else if (c == ']' && br) br--;
+                        else if (c == '(') par++;
+                        else if (c == ')' && par) par--;
+                        else if (c == ';' && br == 0 && par == 0) break;
+                    }
+                    if (semi < n) {
+                        sb_put(b, ";", 1);
+                        for (size_t q = i; q <= semi; q++)
+                            if (s[q] == '\n') sb_put(b, "\n", 1);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        sb_put(b, s + i, 1);
+        i++;
+    }
+}
+
 /* returns a new malloc'd source or NULL when nothing was rewritten. Keeps the line count unchanged. */
 static char* xs_rewrite(const char* src) {
     char* cur = NULL;
     const char* s = src;
     size_t n = strlen(src), from = 0;
     for (int guard = 0; guard < 64; guard++) {
-        size_t ds = 0, de = 0; int bind = 0, kind = 0; char nm[48];
+        size_t ds = 0, de = 0; int bind = 0, kind = 0;
+        char nm[48], ebase = 'f'; int ecnt = 1, emat = 0, wonly = 0;
         xs_st st;
-        int r = xs_find(s, n, from, &ds, &de, &bind, nm, &kind, &st);
+        int r = xs_find(s, n, from, &ds, &de, &bind, nm, &kind, &ebase, &ecnt, &emat, &wonly, &st);
         if (!r) break;
         if (r == 2) { from = de; continue; }
 
         gl_sb b = { 0 };
-        sb_put(&b, s, ds);
+        if (wonly) {
+            sb_put(&b, s, ds);
+            for (size_t q = ds; q < de; q++)
+                if (s[q] == '\n') sb_put(&b, "\n", 1);
+            from = b.n;
+            gl_sb t1 = { 0 };
+            xs_strip_writes(&t1, s + de, n - de, nm);
+            sb_put(&b, t1.p ? t1.p : "", t1.n);
+            free(t1.p);
+            free(cur);
+            cur = b.p; s = cur; n = b.n;
+            if (gl_emul_debug_enabled())
+                fprintf(stderr, "[ssbo] output block '%s' (binding %d) -> dropped\n", nm, bind);
+            continue;
+        }
+        gl_sb pre = { 0 };
+        xs_accesses(&pre, s, ds, nm, nm);
+        if (nm[0] == '_') {
+            gl_sb pre2 = { 0 };
+            xs_accesses(&pre2, pre.p ? pre.p : "", pre.n, nm + 1, nm);
+            free(pre.p); pre = pre2;
+        }
+        sb_put(&b, pre.p ? pre.p : "", pre.n);
+        free(pre.p);
         if (kind == 4) xs_decl_struct(&b, bind, nm, &st);
+        else if (kind == 5) xs_decl_agg(&b, bind, nm, ebase, ecnt, emat);
         else {
             char decl[768];
             int dl = xs_decl(decl, sizeof decl, bind, nm, kind);
@@ -298,11 +598,42 @@ static char* xs_rewrite(const char* src) {
     return cur;
 }
 
+/* Bind our sampler uniforms explicitly: layout(binding=) is not necessarily
+ * honored on every ES 3.2 driver. Called with the program current. */
+static void xs_bind_uniforms(unsigned prog) {
+    if (!prog) { xs_cur_has_ssbo = 0; return; }
+    if (prog < 4096 && xs_prog_done[prog]) {
+        xs_cur_has_ssbo = xs_prog_use[prog];
+        return;
+    }
+    int any = 0;
+    if (xs_tu_n) {
+        typedef int  (*X_gul)(unsigned, const char*);
+        typedef void (*X_u1i)(int, int);
+        for (int i = 0; i < xs_tu_n; i++) {
+            int loc = RP(glGetUniformLocation, X_gul)(prog, xs_tu_nm[i]);
+            if (loc >= 0) {
+                RP(glUniform1i, X_u1i)(loc, xs_tu_unit[i]);
+                any = 1;
+            }
+        }
+    }
+    if (prog < 4096) {
+        xs_prog_done[prog] = 1;
+        xs_prog_use[prog] = (unsigned char)any;
+    }
+    xs_cur_has_ssbo = any;
+}
+
+static void xs_reset_program(unsigned prog) {
+    if (prog < 4096) { xs_prog_done[prog] = 0; xs_prog_use[prog] = 0; }
+}
+
 /* ---- runtime: copy the SSBO range into the slot's texture ---- */
 static void xs_sync(unsigned idx, unsigned buf, long off, long size) {
     if (!buf || idx >= SSBO_MAX_SLOTS || !((xs_mask >> idx) & 1)) return;
     static const unsigned pn[4] = { 0x0CF2, 0x0CF3, 0x0CF4, 0x0CF5 };
-    int ub = 0, at = 0, tx = 0, bsz = 0, mx = 4096, sv[4], i;
+    int ub = 0, at = 0, bsz = 0, mx = 4096, sv[4], i;
 
     RP(glGetIntegerv, F_geti)(0x88EF, &ub);                      /* PIXEL_UNPACK_BUFFER_BINDING */
     RP(glBindBuffer, F_uiui)(0x88EC, buf);
@@ -316,11 +647,9 @@ static void xs_sync(unsigned idx, unsigned buf, long off, long size) {
 
     RP(glMemoryBarrier, F_ui)(0x2000 | 0x0200 | 0x0080);         /* SSBO | BUFFER_UPDATE | PIXEL_BUFFER */
     RP(glGetIntegerv, F_geti)(0x84E0, &at);                      /* ACTIVE_TEXTURE */
-    RP(glGetIntegerv, F_geti)(0x8069, &tx);                      /* TEXTURE_BINDING_2D (on the target unit, below) */
     for (i = 0; i < 4; i++) { RP(glGetIntegerv, F_geti)(pn[i], &sv[i]); RP(glPixelStorei, F_pstore)(pn[i], i == 3 ? 4 : 0); }
 
     RP(glActiveTexture, F_ui)(0x84C0 + (unsigned)xs_unit((int)idx));
-    RP(glGetIntegerv, F_geti)(0x8069, &tx);
     if (!xs_tex[idx]) RP(glGenTextures, F_gentex)(1, &xs_tex[idx]);
     RP(glBindTexture, F_uiui)(0x0DE1, xs_tex[idx]);
     if (rows > xs_rows[idx]) {
@@ -340,18 +669,33 @@ static void xs_sync(unsigned idx, unsigned buf, long off, long size) {
         RP(glTexSubImage2D, F_teximg)(0x0DE1, 0, 0, (int)fr, (int)rem, 1, 0x8D94, 0x1405,
                                       (const void*)(uintptr_t)(off + fr * XS_W * 4));
 
-    RP(glBindTexture, F_uiui)(0x0DE1, (unsigned)tx);
+    /* Keep our texture bound on its reserved unit so the rewritten sampler
+     * accessors actually sample it at draw time. */
+    RP(glBindTexture, F_uiui)(0x0DE1, xs_tex[idx]);
     RP(glActiveTexture, F_ui)((unsigned)at);
     for (i = 0; i < 4; i++) RP(glPixelStorei, F_pstore)(pn[i], sv[i]);
     RP(glBindBuffer, F_uiui)(0x88EC, (unsigned)ub);
 }
 
+static void xs_sync_all(void) {
+    if (!xs_cur_has_ssbo) return;
+    for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++)
+        if (xs_cur_buf[i] && ((xs_mask >> i) & 1u))
+            xs_sync(i, xs_cur_buf[i], xs_cur_off[i], xs_cur_sz[i]);
+}
+
 GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
     RP(glBindBufferBase, XS_bbb)(target, idx, buf);
-    if (target == XS_SSBO) xs_sync(idx, buf, 0, -1);
+    if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
+        xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
+        if (buf) xs_sync(idx, buf, 0, -1);
+    }
 }
 
 GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off, long size) {
     RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
-    if (target == XS_SSBO) xs_sync(idx, buf, off, size);
+    if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
+        xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
+        if (buf) xs_sync(idx, buf, off, size);
+    }
 }

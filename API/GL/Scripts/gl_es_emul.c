@@ -1417,13 +1417,21 @@ static char* glsl_to_es(const char* src) {
             "precision highp sampler2D;\nprecision highp samplerCube;\nprecision highp sampler3D;\n"
             "precision highp sampler2DArray;\nprecision highp sampler2DShadow;\n"
             "precision highp samplerCubeShadow;\nprecision highp sampler2DArrayShadow;\n"
+            "precision highp samplerCubeArray;\nprecision highp samplerCubeArrayShadow;\n"
+            "precision highp samplerBuffer;\nprecision highp sampler2DMS;\n"
+            "precision highp sampler2DMSArray;\n"
             "precision highp isampler2D;\nprecision highp isampler3D;\nprecision highp isamplerCube;\n"
-            "precision highp isampler2DArray;\nprecision highp usampler2D;\nprecision highp usampler3D;\n"
+            "precision highp isampler2DArray;\nprecision highp isamplerBuffer;\n"
+            "precision highp isampler2DMS;\nprecision highp isampler2DMSArray;\n"
+            "precision highp usampler2D;\nprecision highp usampler3D;\n"
             "precision highp usamplerCube;\nprecision highp usampler2DArray;\n"
+            "precision highp usamplerBuffer;\nprecision highp usampler2DMS;\n"
+            "precision highp usampler2DMSArray;\n"
             "precision highp image2D;\nprecision highp iimage2D;\nprecision highp uimage2D;\n"
             "precision highp image3D;\nprecision highp iimage3D;\nprecision highp uimage3D;\n"
             "precision highp image2DArray;\nprecision highp iimage2DArray;\nprecision highp uimage2DArray;\n"
-            "precision highp imageCube;\nprecision highp iimageCube;\nprecision highp uimageCube;\n");
+            "precision highp imageCube;\nprecision highp iimageCube;\nprecision highp uimageCube;\n"
+            "precision highp imageBuffer;\nprecision highp iimageBuffer;\nprecision highp uimageBuffer;\n");
         if (has1d) on += s1d_wrappers(out + on);
         if (has2r) on += s2r_wrappers(out + on);
         if (has1a) on += s1a_wrappers(out + on);
@@ -1579,6 +1587,104 @@ static void ud_apply_one(unsigned prog, const ud_ent* u) {
     else if (!strcmp(t, "vec4"))   RP(glUniform4f, UD_f4)(loc, f[0], f[1], f[2], f[3]);
 }
 
+static char* gl_es_rename_normalize(char* t) {
+    if (!t) return t;
+    if (!strstr(t, "normalize(float2x2") && !strstr(t, "normalize(float3x3")
+        && !strstr(t, "normalize(float4x4")) return t;
+    const char* l1 = NULL;
+    for (const char* p = t; p && *p; ) {
+        if (!strncmp(p, "#line 1 ", 8)) { l1 = p; break; }
+        const char* e = strchr(p, '\n');
+        p = e ? e + 1 : NULL;
+    }
+    gl_sb b = { 0 };
+    const char* p = t;
+    if (l1) {
+        sb_put(&b, t, (size_t)(l1 - t));
+        const char* proto = "vec2 xs_normalize(vec2);\nvec3 xs_normalize(vec3);\nvec4 xs_normalize(vec4);\n";
+        sb_put(&b, proto, strlen(proto));
+        p = l1;
+    }
+    for (; *p; ) {
+        if (!strncmp(p, "normalize", 9) && (p == t || !gl_idch(p[-1])) && !gl_idch(p[9])) {
+            sb_put(&b, "xs_normalize", 12);
+            p += 9;
+            continue;
+        }
+        sb_put(&b, p, 1);
+        p++;
+    }
+    if (!b.p) return t;
+    free(t);
+    return b.p;
+}
+
+static char* gl_es_wrap_mod(char* t) {
+    if (!t) return t;
+    int has_mod = 0;
+    for (const char* p = t; (p = strstr(p, "mod")) != NULL; p += 3) {
+        if ((p == t || !gl_idch(p[-1])) && p[3] == '(') { has_mod = 1; break; }
+    }
+    if (!has_mod) return t;
+    const char* l1 = NULL;
+    for (const char* p = t; p && *p; ) {
+        if (!strncmp(p, "#line 1 ", 8)) { l1 = p; break; }
+        const char* e = strchr(p, '\n');
+        p = e ? e + 1 : NULL;
+    }
+    if (!l1) return t;
+    static const char wrappers[] =
+        "float xs_mod(float x, float y){return mod(x,y);}\n"
+        "vec2 xs_mod(vec2 x, vec2 y){return mod(x,y);}\n"
+        "vec3 xs_mod(vec3 x, vec3 y){return mod(x,y);}\n"
+        "vec4 xs_mod(vec4 x, vec4 y){return mod(x,y);}\n"
+        "vec2 xs_mod(vec2 x, float y){return mod(x,y);}\n"
+        "vec3 xs_mod(vec3 x, float y){return mod(x,y);}\n"
+        "vec4 xs_mod(vec4 x, float y){return mod(x,y);}\n"
+        "int xs_mod(int x, int y){return x % y;}\n"
+        "uint xs_mod(uint x, uint y){return x % y;}\n";
+    gl_sb b = { 0 };
+    sb_put(&b, t, (size_t)(l1 - t));
+    sb_put(&b, wrappers, sizeof wrappers - 1);
+    const char* p = l1;
+    for (; *p; ) {
+        if (!strncmp(p, "mod", 3) && (p == t || !gl_idch(p[-1])) && !gl_idch(p[3])) {
+            sb_put(&b, "xs_mod", 6);
+            p += 3;
+            continue;
+        }
+        sb_put(&b, p, 1);
+        p++;
+    }
+    if (!b.p) return t;
+    free(t);
+    return b.p;
+}
+
+static char* gl_es_repl(char* t, const char* from, const char* to) {
+    if (!t || !strstr(t, from)) return t;
+    size_t fl = strlen(from), tl = strlen(to);
+    gl_sb b = { 0 };
+    for (const char* p = t; *p; ) {
+        const char* q = strstr(p, from);
+        if (!q) { sb_put(&b, p, strlen(p)); break; }
+        sb_put(&b, p, (size_t)(q - p));
+        sb_put(&b, to, tl);
+        p = q + fl;
+    }
+    if (!b.p) return t;
+    free(t);
+    return b.p;
+}
+
+static char* gl_es_fix_macros(char* t) {
+    if (!t) return t;
+    t = gl_es_repl(t, "tan(M_PI / 8)", "tan(M_PI / 8.0)");
+    t = gl_es_repl(t, "tan(3 * M_PI / 8)", "tan(3.0 * M_PI / 8.0)");
+    t = gl_es_repl(t, "(M_SQRT2 / 2)", "(M_SQRT2 / 2.0)");
+    return t;
+}
+
 static void ud_apply(unsigned prog) {
     if (!ud_n || prog >= sizeof ud_done || ud_done[prog]) return;
     ud_done[prog] = 1;
@@ -1615,6 +1721,9 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
     if (t) {
         char* px = gl_expand_paste(t);
         if (px) { free(t); t = px; }
+        t = gl_es_rename_normalize(t);
+        t = gl_es_wrap_mod(t);
+        t = gl_es_fix_macros(t);
     }
     if (t) {
         for (int idx = 0; idx < ud_n; ) {
@@ -1664,6 +1773,7 @@ GLC void glUseProgram(unsigned p) {
     cc_prog = p; ad_install(); dl_install();
     RP(glUseProgram, F_ui)(p); dsb_on_use(p); cc_apply();
     if (p) ud_apply(p);
+    xs_bind_uniforms(p);
 }
 
 /* ===== F) Texture 1D Emulation & Buffer Reading Functions ===== */
@@ -2288,6 +2398,7 @@ GLC void glEndTransformFeedback(void) {
 }
 
 GLC void glDrawTransformFeedback(unsigned mode, unsigned id) {
+    xs_sync_all();
     unsigned n = 0;
     if (id < TFO_MAX && tfo_q[id]) {
         RP(glGetQueryObjectuiv, N_gqo)(tfo_q[id], 0x8866, &n);
@@ -2297,10 +2408,12 @@ GLC void glDrawTransformFeedback(unsigned mode, unsigned id) {
 }
 
 GLC void glDrawTransformFeedbackStream(unsigned mode, unsigned id, unsigned stream) {
+    xs_sync_all();
     (void)stream; glDrawTransformFeedback(mode, id);
 }
 
 GLC void glDrawTransformFeedbackInstanced(unsigned mode, unsigned id, int inst) {
+    xs_sync_all();
     unsigned n = 0;
     if (id < TFO_MAX && tfo_q[id]) {
         RP(glGetQueryObjectuiv, N_gqo)(tfo_q[id], 0x8866, &n);
@@ -2366,6 +2479,7 @@ static void bi_restore(const bi_sv* s) {
 }
 
 GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, int inst, unsigned bi) {
+    xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
     xb_set("xl_BaseInstance", (int)bi);
     DP(glDrawArraysInstanced, P_dai0)(mode, first, count, inst);
@@ -2375,12 +2489,14 @@ GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, 
       
 GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                              int inst, unsigned bi) {
+    xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
     DP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst);
     bi_restore(&s);
 }
 GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                                        int inst, int bv, unsigned bi) {
+    xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
     DP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv);
     bi_restore(&s);
@@ -3213,6 +3329,7 @@ GLC void glGetQueryIndexediv(unsigned target, unsigned index, unsigned pname, in
 /* Non-count multi draw: same approach as glMultiDraw*IndirectCount above.
  * `indirect` is an offset into GL_DRAW_INDIRECT_BUFFER; stride 0 = tightly packed. */
 GLC void glMultiDrawArraysIndirect(unsigned mode, const void* indirect, int drawcount, int stride) {
+    xs_sync_all();
     if (drawcount <= 0 || stride < 0) return;
     size_t st = stride ? (size_t)stride : 16;                    /* DrawArraysIndirectCommand */
     for (int i = 0; i < drawcount; i++)
@@ -3220,6 +3337,7 @@ GLC void glMultiDrawArraysIndirect(unsigned mode, const void* indirect, int draw
 }
 GLC void glMultiDrawElementsIndirect(unsigned mode, unsigned type, const void* indirect,
                                      int drawcount, int stride) {
+    xs_sync_all();
     if (drawcount <= 0 || stride < 0) return;
     size_t st = stride ? (size_t)stride : 20;                    /* DrawElementsIndirectCommand */
     for (int i = 0; i < drawcount; i++)

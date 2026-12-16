@@ -104,6 +104,11 @@
 #define glShaderBinary glx_ovr_glShaderBinary
 #define glBindBuffer glx_ovr_glBindBuffer
 #define glBindFramebuffer glx_ovr_glBindFramebuffer
+#define glDrawArraysInstanced     glx_ovr_glDrawArraysInstanced
+#define glDrawElementsInstanced   glx_ovr_glDrawElementsInstanced
+#define glDrawArraysIndirect      glx_ovr_glDrawArraysIndirect
+#define glDrawElementsIndirect    glx_ovr_glDrawElementsIndirect
+#define glDrawElementsBaseVertex  glx_ovr_glDrawElementsBaseVertex
 
 #include "libGLESv2_shim.c"
 
@@ -130,6 +135,11 @@
 #undef glTexImage2D
 #undef glDrawElements
 #undef glDrawArrays
+#undef glDrawElementsBaseVertex
+#undef glDrawElementsIndirect
+#undef glDrawArraysIndirect
+#undef glDrawElementsInstanced
+#undef glDrawArraysInstanced
 #undef glLogicOp
 #undef glIsEnabled
 #undef glGetTexLevelParameterfv

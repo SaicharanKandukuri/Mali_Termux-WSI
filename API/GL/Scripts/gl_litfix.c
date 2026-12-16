@@ -15,6 +15,7 @@
 #define LF_FLOAT 1
 #define LF_UINT  2
 #define LF_CONST 4
+#define LF_CALL  8
 
 typedef struct { char* p; size_t n, cap; } gl_sb;
 
@@ -77,32 +78,279 @@ static int lf_is_intmacro(const char* s, size_t n) {
 }
 
 /* int / uint variable declarations in translated source; on error lines wrap in float(...) / uint(...) near binops */
-static __thread char lf_iv[128][48];
+typedef struct { char name[48]; unsigned char kind; } lf_var;   /* 1 = int, 2 = uint */
+static __thread lf_var lf_iv[512];
 static __thread int  lf_niv;
+
+static int lf_type_token(const char* p, size_t* tl) {
+    static const struct { const char* s; unsigned char k; } ty[] = {
+        { "uint32_t", 2 }, { "int32_t", 1 },
+        { "uint", 2 }, { "int", 1 },
+        { "uint2", 2 }, { "uint3", 2 }, { "uint4", 2 },
+        { "uvec2", 2 }, { "uvec3", 2 }, { "uvec4", 2 },
+        { "int2", 1 }, { "int3", 1 }, { "int4", 1 },
+        { "ivec2", 1 }, { "ivec3", 1 }, { "ivec4", 1 },
+    };
+    for (unsigned i = 0; i < sizeof ty / sizeof ty[0]; i++) {
+        size_t l = strlen(ty[i].s);
+        if (!strncmp(p, ty[i].s, l) && !lf_idch(p[l])) { *tl = l; return ty[i].k; }
+    }
+    const char* q = p;
+    while (lf_idch(*q)) q++;
+    size_t l = (size_t)(q - p);
+    if (l >= 4 && ((!memcmp(p, "float", 5) && l >= 5) || !memcmp(p, "vec", 3)
+                   || !memcmp(p, "mat", 3) || !memcmp(p, "dvec", 4) || !memcmp(p, "dmat", 4)
+                   || !memcmp(p, "bool", 4) || !memcmp(p, "bvec", 4)
+                   || (!memcmp(p, "double", 6) && l >= 6) || !memcmp(p, "half", 4))) {
+        size_t start = !memcmp(p, "float", 5) ? 5 : !memcmp(p, "double", 6) ? 6
+                     : (!memcmp(p, "vec", 3) || !memcmp(p, "mat", 3)) ? 3
+                     : !memcmp(p, "half", 4) ? 4 : 4;
+        int ok = 1;
+        for (size_t k = start; k < l; k++)
+            if (!((p[k] >= '0' && p[k] <= '9') || p[k] == 'x' || p[k] == 'X')) { ok = 0; break; }
+        if (ok) { *tl = l; return 3; }
+    }
+    return 0;
+}
+
+static void lf_add_var(const char* nm, size_t nl, int kind) {
+    if (!nl || nl >= 48 || lf_niv >= 512) return;
+    for (int i = 0; i < lf_niv; i++)
+        if (strlen(lf_iv[i].name) == nl && !memcmp(lf_iv[i].name, nm, nl)) return;
+    memcpy(lf_iv[lf_niv].name, nm, nl);
+    lf_iv[lf_niv].name[nl] = 0;
+    lf_iv[lf_niv].kind = (unsigned char)kind;
+    lf_niv++;
+}
+
+static void lf_scan_enums(const char* t) {
+    const char* p = t;
+    while ((p = strstr(p, "_enum_decl(")) != NULL) {
+        const char* e = strchr(p, '\n');
+        if (!e) break;
+        const char* q = e + 1;
+        while (*q) {
+            const char* le = strchr(q, '\n');
+            if (!le) le = q + strlen(q);
+            int end = 0;
+            for (const char* r = q; r + 9 <= le; r++)
+                if (!memcmp(r, "_enum_end", 9)) { end = 1; break; }
+            const char* r = q;
+            while (r < le && (*r == ' ' || *r == '\t')) r++;
+            if (lf_alpha(*r)) {
+                const char* nm = r;
+                while (r < le && lf_idch(*r)) r++;
+                size_t nl = (size_t)(r - nm);
+                const char* u = r;
+                while (u < le && (*u == ' ' || *u == '\t')) u++;
+                if (u < le && *u == '=' && !(u + 1 < le && u[1] == '='))
+                    lf_add_var(nm, nl, 2);
+            }
+            if (end) { q = *le ? le + 1 : le; break; }
+            if (!*le) { q = le; break; }
+            q = le + 1;
+        }
+        p = q;
+        if (!*p) break;
+    }
+}
+
+static __thread char lf_uf[128][48];
+static __thread int  lf_nuf;
+
+static void lf_uf_add(const char* nm, size_t nl) {
+    if (!nl || nl >= 48 || lf_nuf >= 128) return;
+    for (int i = 0; i < lf_nuf; i++)
+        if (strlen(lf_uf[i]) == nl && !memcmp(lf_uf[i], nm, nl)) return;
+    memcpy(lf_uf[lf_nuf], nm, nl);
+    lf_uf[lf_nuf++][nl] = 0;
+}
+
+static int lf_is_uf(const char* nm, size_t nl) {
+    for (int i = 0; i < lf_nuf; i++)
+        if (strlen(lf_uf[i]) == nl && !memcmp(lf_uf[i], nm, nl)) return 1;
+    return 0;
+}
+
+static void lf_scan_uint_fields(const char* t) {
+    lf_nuf = 0;
+    const char* p = t;
+    while ((p = strstr(p, "struct ")) != NULL) {
+        const char* b = strchr(p, '{');
+        if (!b) break;
+        const char* e = strchr(b, '}');
+        if (!e) break;
+        const char* q = b + 1;
+        while (q < e) {
+            if (!lf_alpha(*q)) { q++; continue; }
+            const char* nm = q;
+            while (q < e && lf_idch(*q)) q++;
+            size_t wl = (size_t)(q - nm);
+            if ((wl == 4 && !memcmp(nm, "uint", 4))
+                || (wl == 8 && !memcmp(nm, "uint32_t", 8))) {
+                while (q < e && (*q == ' ' || *q == '\t')) q++;
+                const char* fn = q;
+                while (q < e && lf_idch(*q)) q++;
+                size_t fl = (size_t)(q - fn);
+                if (fl && fl < 48) lf_uf_add(fn, fl);
+            }
+        }
+        p = e + 1;
+    }
+}
+
+static __thread char lf_ifn[128][48];
+static __thread int  lf_nifn;
+
+static void lf_scan_intfuncs(const char* t) {
+    lf_nifn = 0;
+    int at_bol = 1, in_pp = 0;
+    for (const char* p = t; *p; p++) {
+        if (at_bol) {
+            const char* q = p;
+            while (*q == ' ' || *q == '\t') q++;
+            in_pp = (*q == '#');
+            at_bol = 0;
+        }
+        if (*p == '\n') { at_bol = 1; continue; }
+        if (in_pp) continue;
+        if (p != t && lf_idch(p[-1])) continue;
+        size_t tl = 0;
+        int kind = lf_type_token(p, &tl);
+        if (kind != 1 && kind != 2) continue;
+        const char* q = p + tl;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!lf_alpha(*q)) continue;
+        const char* nm = q;
+        while (lf_idch(*q)) q++;
+        size_t nl = (size_t)(q - nm);
+        while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+        if (*q != '(' || nl >= 48) continue;
+        int dup = 0;
+        for (int i = 0; i < lf_nifn; i++)
+            if (strlen(lf_ifn[i]) == nl && !memcmp(lf_ifn[i], nm, nl)) { dup = 1; break; }
+        if (!dup && lf_nifn < 128) {
+            memcpy(lf_ifn[lf_nifn], nm, nl);
+            lf_ifn[lf_nifn++][nl] = 0;
+        }
+    }
+}
+
+static int lf_is_intfunc(const char* s, size_t n) {
+    for (int i = 0; i < lf_nifn; i++)
+        if (strlen(lf_ifn[i]) == n && !memcmp(lf_ifn[i], s, n)) return 1;
+    return 0;
+}
 
 static void lf_scan_intvars(const char* t) {
     lf_niv = 0;
-    for (const char* p = t; *p && lf_niv < 128; p++) {
+    lf_scan_enums(t);
+    lf_scan_uint_fields(t);
+    lf_scan_intfuncs(t);
+    int at_bol = 1, in_pp = 0;
+    for (const char* p = t; *p && lf_niv < 512; p++) {
+        if (at_bol) {
+            const char* q = p;
+            while (*q == ' ' || *q == '\t') q++;
+            in_pp = (*q == '#');
+            at_bol = 0;
+        }
+        if (*p == '\n') { at_bol = 1; continue; }
+        if (in_pp) continue;
         if (p != t && lf_idch(p[-1])) continue;
-        int ul = !strncmp(p, "uint", 4) ? 4 : !strncmp(p, "int", 3) ? 3 : 0;
-        if (!ul) continue;
-        const char* q = p + ul;
-        if (lf_idch(*q)) continue;
+        size_t tl = 0;
+        int kind = lf_type_token(p, &tl);
+        if (kind != 1 && kind != 2) continue;
+        const char* q = p + tl;
         while (*q == ' ' || *q == '\t') q++;
         if (!lf_alpha(*q)) continue;                 /* int( / uint( */
         const char* nm = q;
         while (lf_idch(*q)) q++;
         size_t nl = (size_t)(q - nm);
         while (*q == ' ' || *q == '\t') q++;
-        if (*q == '(' || *q == '[' || nl >= 48) continue;   /* function / array */
-        memcpy(lf_iv[lf_niv], nm, nl); lf_iv[lf_niv++][nl] = 0;
+        if (*q == '(' || nl >= 48) continue;         /* function declaration */
+        int dup = 0;
+        for (int i = 0; i < lf_niv; i++)
+            if (strlen(lf_iv[i].name) == nl && !memcmp(lf_iv[i].name, nm, nl)) { dup = 1; break; }
+        if (!dup) {
+            memcpy(lf_iv[lf_niv].name, nm, nl);
+            lf_iv[lf_niv].name[nl] = 0;
+            lf_iv[lf_niv].kind = (unsigned char)kind;
+            lf_niv++;
+        }
     }
 }
 
-static int lf_is_intvar(const char* s, size_t n) {
+static int lf_var_kind(const char* s, size_t n) {
     for (int i = 0; i < lf_niv; i++)
-        if (strlen(lf_iv[i]) == n && !memcmp(lf_iv[i], s, n)) return 1;
+        if (strlen(lf_iv[i].name) == n && !memcmp(lf_iv[i].name, s, n))
+            return lf_iv[i].kind == 1 || lf_iv[i].kind == 2 ? lf_iv[i].kind : 0;
     return 0;
+}
+
+/* advance past .member / [index] chains attached to an identifier */
+static size_t lf_expr_end(const char* s, size_t n, size_t e) {
+    for (;;) {
+        size_t k = e;
+        while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+        if (k < n && s[k] == '.') {
+            k++;
+            while (k < n && lf_idch(s[k])) k++;
+            e = k;
+            continue;
+        }
+        if (k < n && s[k] == '[') {
+            int depth = 0; size_t m = k;
+            for (; m < n; m++) {
+                if (s[m] == '[') depth++;
+                else if (s[m] == ']' && --depth == 0) { m++; break; }
+            }
+            if (depth == 0) { e = m; continue; }
+        }
+        break;
+    }
+    return e;
+}
+
+static int lf_prefix_access(const char* s, size_t i) {
+    while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t')) i--;
+    return i > 0 && (s[i - 1] == '.' || (i > 1 && s[i - 1] == '>' && s[i - 2] == '-'));
+}
+
+static int lf_assign_target(const char* s, size_t n, size_t j) {
+    while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+    if (j >= n) return 0;
+    if (s[j] == '=' && !(j + 1 < n && s[j + 1] == '=')) return 1;
+    if (strchr("+-*/%&|^", s[j]) && j + 1 < n && s[j + 1] == '=') return 1;
+    if ((s[j] == '+' || s[j] == '-') && j + 1 < n && s[j + 1] == s[j]) return 1;
+    return 0;
+}
+
+static int lf_line_start(const char* s, size_t i) {
+    while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t')) i--;
+    return i == 0;
+}
+
+static int lf_uint_decl_line(const char* s, size_t n) {
+    size_t k = 0;
+    while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+    size_t a = k;
+    while (k < n && lf_idch(s[k])) k++;
+    size_t l = k - a;
+    if (l != 4 && l != 8) return 0;
+    if (l == 4 && memcmp(s + a, "uint", 4)) return 0;
+    if (l == 8 && memcmp(s + a, "uint32_t", 8)) return 0;
+    return k < n && (s[k] == ' ' || s[k] == '\t');
+}
+
+/* preceding identifier before s[i] (skipping spaces/tabs) */
+static int lf_after_kw(const char* s, size_t i, const char* kw) {
+    size_t k = i;
+    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
+    size_t e = k;
+    while (k > 0 && lf_idch(s[k - 1])) k--;
+    size_t l = strlen(kw);
+    return e - k == l && !memcmp(s + k, kw, l);
 }
 
 static int lf_binop_adjacent(const char* s, size_t n, size_t i, size_t j) {
@@ -124,13 +372,95 @@ static int lf_binop_adjacent(const char* s, size_t n, size_t i, size_t j) {
     return 0;
 }
 
+static int lf_has_uintish(const char* s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (i + 4 <= n && !memcmp(s + i, "uint", 4) && (i == 0 || !lf_idch(s[i - 1]))) return 1;
+        if (i + 4 <= n && !memcmp(s + i, "uvec", 4) && (i == 0 || !lf_idch(s[i - 1]))) return 1;
+        if (i > 0 && (s[i] == 'u' || s[i] == 'U') && lf_digit(s[i - 1])) return 1;
+    }
+    return 0;
+}
+
+static int lf_line_type_mask(const char* s, size_t n) {
+    int mask = 0;
+    for (size_t i = 0; i < n; ) {
+        if (!lf_alpha(s[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && lf_idch(s[j])) j++;
+        int k = lf_var_kind(s + i, j - i);
+        if (k == 1) mask |= 1;
+        else if (k == 2) mask |= 2;
+        i = j;
+    }
+    return mask;
+}
+
+static int lf_unary_sign_before(const char* s, size_t i) {
+    size_t k = i;
+    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
+    if (k == 0) return 0;
+    if (s[k - 1] != '-' && s[k - 1] != '+') return 0;
+    k--;
+    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
+    if (k == 0) return 1;
+    char c = s[k - 1];
+    if (strchr("=(,[{?:;+-*/%&|^<>!", c)) return 1;
+    size_t e = k;
+    while (k > 0 && lf_idch(s[k - 1])) k--;
+    size_t l = e - k;
+    return (l == 6 && !memcmp(s + k, "return", 6)) || (l == 4 && !memcmp(s + k, "case", 4));
+}
+
+static int lf_preceded_by_float_cast(const char* s, size_t i) {
+    size_t k = i;
+    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
+    if (k == 0 || s[k - 1] != '(') return 0;
+    k--;
+    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
+    return k >= 5 && !memcmp(s + k - 5, "float", 5)
+        && (k == 5 || !lf_idch(s[k - 6]));
+}
+
+static __thread int lf_allow_fb = 1;
+static __thread unsigned lf_dbg_sh;
+
 /* copies line s[0..n) into b, promoting integer literals, macros and int-vars to float or uint. Returns 1 if changed. */
 static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
     size_t i = 0;
     int changed = 0, br = 0;
       int pst[32], pd = 0, pend = 0;
+    int want_u = (mode == LF_UINT || mode == LF_CALL);
+    int u_decl = want_u && lf_uint_decl_line(s, n);
     while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
     if (i < n && s[i] == '#') { sb_put(b, s, n); return 0; }                 /* preprocessor directive */
+    if (mode == LF_UINT) {
+        int tm = lf_line_type_mask(s, n);
+        if (!(lf_has_uintish(s, n) || (tm & 2)) && (tm & 1)) {
+            sb_put(b, s, n); return 0;                                       /* wrong line for uint fix */
+        }
+    }
+    {
+        int is_for = 0;
+        for (size_t k = i; k + 3 <= n; k++) {
+            if (k != i && lf_idch(s[k - 1])) continue;
+            if (memcmp(s + k, "for", 3) || lf_idch(s[k + 3])) continue;
+            size_t m = k + 3;
+            while (m < n && (s[m] == ' ' || s[m] == '\t')) m++;
+            if (m < n && s[m] == '(') { is_for = 1; break; }
+        }
+        if (is_for) { sb_put(b, s, n); return 0; }                           /* loop counters stay int */
+        size_t tl = 0;
+        int tk = lf_type_token(s + i, &tl);
+        if (tk >= 1 && tk <= 2) {
+            const char* r = s + i + tl;
+            while (r < s + n && (*r == ' ' || *r == '\t')) r++;
+            if (r < s + n && lf_alpha(*r) && mode == LF_FLOAT) {
+                sb_put(b, s, n); return 0;
+            }
+        }
+    }
+    int uctx = (mode != LF_UINT) || lf_has_uintish(s, n) || (lf_line_type_mask(s, n) & 2);
+    size_t out_start = b->n;
     i = 0;
     while (i < n) {
         char c = s[i];
@@ -139,23 +469,79 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
             size_t j = i;
             while (j < n && lf_idch(s[j])) j++;
             int is_layout = (j - i == 6 && !memcmp(s + i, "layout", 6));
-            if (!is_layout && br == 0 && lf_is_intvar(s + i, j - i) && lf_binop_adjacent(s, n, i, j)) {
-                sb_put(b, mode == LF_UINT ? "uint(" : "float(", mode == LF_UINT ? 5 : 6);
-                sb_put(b, s + i, j - i);
-                sb_put(b, ")", 1);
-                changed = 1; i = j; continue;
+            if (mode == LF_FLOAT && !is_layout && !lf_prefix_access(s, i)
+                && lf_is_intfunc(s + i, j - i)) {
+                size_t k = j;
+                while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+                if (k < n && s[k] == '(') {
+                    int depth = 0; size_t m = k;
+                    for (; m < n; m++) {
+                        if (s[m] == '(') depth++;
+                        else if (s[m] == ')' && --depth == 0) { m++; break; }
+                    }
+                    if (depth == 0) {
+                        for (;;) {
+                            size_t z = m;
+                            while (z < n && (s[z] == ' ' || s[z] == '\t')) z++;
+                            if (z < n && s[z] == '.') {
+                                z++;
+                                while (z < n && lf_idch(s[z])) z++;
+                                m = z;
+                                continue;
+                            }
+                            if (z < n && s[z] == '[') {
+                                int d2 = 0; size_t z2 = z;
+                                for (; z2 < n; z2++) {
+                                    if (s[z2] == '[') d2++;
+                                    else if (s[z2] == ']' && --d2 == 0) { z2++; break; }
+                                }
+                                if (d2 == 0) { m = z2; continue; }
+                            }
+                            break;
+                        }
+                        if (!lf_preceded_by_float_cast(s, i)) {
+                            sb_put(b, "float(", 6);
+                            sb_put(b, s + i, m - i);
+                            sb_put(b, ")", 1);
+                            changed = 1; i = m; continue;
+                        }
+                    }
+                }
             }
-            if (!is_layout && (br == 0 || mode == LF_UINT) && lf_is_intmacro(s + i, j - i)) {
-                sb_put(b, mode == LF_UINT ? "uint(" : "float(", mode == LF_UINT ? 5 : 6);
-                sb_put(b, s + i, j - i);
-                sb_put(b, ")", 1);
-                changed = 1; i = j; continue;
+            if (!is_layout && br == 0 && !lf_prefix_access(s, i)) {
+                int vk = lf_var_kind(s + i, j - i);
+                if (vk == 1 && (mode == LF_FLOAT || (mode == LF_UINT && uctx))) {
+                    size_t e = lf_expr_end(s, n, j);
+                    if (!lf_assign_target(s, n, e) && lf_binop_adjacent(s, n, i, e)) {
+                        const char* open = mode == LF_FLOAT ? "float(" : "uint(";
+                        sb_put(b, open, strlen(open));
+                        sb_put(b, s + i, e - i);
+                        sb_put(b, ")", 1);
+                        changed = 1; i = e; continue;
+                    }
+                }
+            }
+            if (!is_layout && !lf_prefix_access(s, i) && !lf_assign_target(s, n, j)
+                && lf_is_intmacro(s + i, j - i)) {
+                int ok = (mode == LF_FLOAT)
+                    ? (lf_binop_adjacent(s, n, i, j) || lf_after_kw(s, i, "return")
+                       || lf_line_start(s, i))
+                    : (mode == LF_CALL || u_decl || lf_line_start(s, i)
+                       || lf_binop_adjacent(s, n, i, j)
+                       || lf_after_kw(s, i, "return") || lf_after_kw(s, i, "case"));
+                if (ok) {
+                    const char* open = want_u ? "uint(" : "float(";
+                    sb_put(b, open, want_u ? 5 : 6);
+                    sb_put(b, s + i, j - i);
+                    sb_put(b, ")", 1);
+                    changed = 1; i = j; continue;
+                }
             }
                         sb_put(b, s + i, j - i);
             pend = 0;
             {
                 static const char* const ic[] = { "ivec2","ivec3","ivec4","uvec2","uvec3","uvec4",
-                                  "texelFetch","textureSize","int","uint",
+                                  "texelFetch","textureSize",
                                   "texelFetchOffset" };
                 size_t wl = j - i;
                 for (unsigned q = 0; q < sizeof ic / sizeof ic[0]; q++)
@@ -192,7 +578,10 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
             int is_float = 0, is_hex = 0, is_u = 0;
             if (c == '0' && i + 1 < n && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
                 is_hex = 1; j = i + 2;
-                while (j < n && lf_idch(s[j])) j++;
+                while (j < n && ((s[j] >= '0' && s[j] <= '9')
+                                 || (s[j] >= 'a' && s[j] <= 'f')
+                                 || (s[j] >= 'A' && s[j] <= 'F'))) j++;
+                if (j < n && (s[j] == 'u' || s[j] == 'U')) { is_u = 1; j++; }
             } else {
                 while (j < n && lf_digit(s[j])) j++;
                 if (j < n && s[j] == '.') { is_float = 1; j++; while (j < n && lf_digit(s[j])) j++; }
@@ -205,10 +594,14 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
                 else if (j < n && (s[j] == 'u' || s[j] == 'U')) { is_u = 1; j++; }
             }
             sb_put(b, s + i, j - i);
-            if (!is_float && !is_hex && !is_u && br == 0 &&
+            if (!is_float && !is_u && (br == 0 || mode == LF_UINT) &&
     !(pd > 0 && pd <= 32 && pst[pd - 1]) &&
-    ((mode == LF_FLOAT) || (mode == LF_UINT && lf_binop_adjacent(s, n, i, j)))) {
-                if (mode == LF_UINT) sb_put(b, "u", 1);
+    (!is_hex && ((mode == LF_FLOAT) ||
+     (want_u && !(lf_unary_sign_before(s, i) && mode == LF_UINT) &&
+      (mode == LF_CALL || u_decl || lf_line_start(s, i)
+               || lf_binop_adjacent(s, n, i, j)
+               || lf_after_kw(s, i, "return") || lf_after_kw(s, i, "case")))))) {
+                if (want_u) sb_put(b, "u", 1);
                 else sb_put(b, ".0", 2);
                 changed = 1;
             }
@@ -217,6 +610,65 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
         }
         sb_put(b, &s[i], 1);
         i++;
+    }
+    if (!changed && mode == LF_UINT && lf_allow_fb) {
+        size_t eq = 0, semi = 0, lstart = 0;
+        int depth = 0;
+        for (size_t k = 0; k < n; k++) {
+            char c = s[k];
+            if (c == '/' && k + 1 < n && (s[k + 1] == '/' || s[k + 1] == '*')) break;
+            if (c == '(' || c == '[' || c == '{') { depth++; continue; }
+            if (c == ')' || c == ']' || c == '}') { if (depth) depth--; continue; }
+            if (depth == 0 && c && strchr("+-*/%&|^", c) && k + 1 < n && s[k + 1] == '='
+                && !(k + 2 < n && s[k + 2] == '=')) {
+                if (!eq) { lstart = k; eq = k + 2; }
+                k++;
+                continue;
+            }
+            if (c == '=' && depth == 0) {
+                if (k + 1 < n && s[k + 1] == '=') { k++; continue; }
+                if (k > 0 && (s[k - 1] == '=' || s[k - 1] == '!' || s[k - 1] == '<' || s[k - 1] == '>'
+                              || strchr("+-*/%&|^", s[k - 1]))) continue;
+                if (!eq) { lstart = k; eq = k + 1; }
+                continue;
+            }
+            if (c == ';' && depth == 0 && eq) { semi = k; break; }
+        }
+        int lhs_ok = u_decl;
+        if (eq && !lhs_ok) {
+            size_t le = lstart;
+            while (le > 0 && (s[le - 1] == ' ' || s[le - 1] == '\t')) le--;
+            size_t ls = le;
+            while (ls > 0 && (lf_idch(s[ls - 1]) || s[ls - 1] == '.' || s[ls - 1] == ']' || s[ls - 1] == '[')) ls--;
+            const char* dot = NULL;
+            for (size_t k = ls; k < le; k++) if (s[k] == '.') dot = s + k;
+            if (dot) {
+                size_t a = (size_t)(dot - s) + 1;
+                while (a < le && s[a] == ' ') a++;
+                if (a < le) lhs_ok = lf_is_uf(s + a, le - a);
+            } else {
+                size_t nl = le - ls;
+                lhs_ok = (nl && lf_var_kind(s + ls, nl) == 2);
+            }
+        }
+        if (!lhs_ok) { eq = 0; }
+        if (eq && semi == 0) {
+            /* single-line statement without trailing semicolon? don't touch */
+            eq = 0;
+        }
+        size_t rs = eq;
+        while (rs < semi && (s[rs] == ' ' || s[rs] == '\t')) rs++;
+        int already = (rs + 5 <= semi && !memcmp(s + rs, "uint(", 5));
+        if (eq && semi > eq + 1 && !already) {
+            b->n = out_start;
+            if (b->p) b->p[b->n] = 0;
+            sb_put(b, s, eq);
+            sb_put(b, " uint(", 6);
+            sb_put(b, s + eq, semi - eq);
+            sb_put(b, ")", 1);
+            sb_put(b, s + semi, n - semi);
+            changed = 1;
+        }
     }
     return changed;
 }
@@ -240,7 +692,7 @@ static int lf_parse_log(const char* log, lf_err* er, int max) {
         char msg[256];
         if (ml >= sizeof msg) ml = sizeof msg - 1;
         memcpy(msg, p, ml); msg[ml] = 0;
-        int mode = LF_FLOAT; char name[48] = "";
+        int mode = 0; char name[48] = "";
         const char* c = strstr(msg, "const variable '");
         if (c) {
             mode = LF_CONST; c += 16;
@@ -250,6 +702,20 @@ static int lf_parse_log(const char* log, lf_err* er, int max) {
         } else if ((strstr(msg, "'uint'") && strstr(msg, "'int'")) ||
            strstr(msg, "Cannot compare 'uint'") ||
            strstr(msg, "with 'uint'")) mode = LF_UINT;
+        else if (strstr(msg, "No matching overload") || strstr(msg, "No matching function for call")) {
+            const char* fn = strstr(msg, "function '");
+            if (fn) fn += 10; else { fn = strstr(msg, "call to '"); if (fn) fn += 9; }
+            if (fn && (!strncmp(fn, "texture", 7) || !strncmp(fn, "mod", 3)
+                       || !strncmp(fn, "mix", 3) || !strncmp(fn, "smoothstep", 10)
+                       || !strncmp(fn, "pow", 3) || !strncmp(fn, "clamp", 5)))
+                mode = LF_FLOAT;
+            else
+                mode = LF_CALL;
+        }
+        else if (strstr(msg, "cannot convert") || strstr(msg, "Type mismatch")
+                 || strstr(msg, "Cannot compare") || strstr(msg, "arithmetic operation"))
+            mode = LF_FLOAT;
+        if (!mode) continue;
         int dup = 0;
         for (int k = 0; k < n; k++)
             if (er[k].line == L && er[k].mode == mode && !strcmp(er[k].name, name)) dup = 1;
@@ -301,7 +767,8 @@ static char lf_lastch(const char* p, size_t L) {
     return L > i ? p[L-1] : 0;
 }
 
-static char* gl_promote_errors(const char* text, const char* log) {
+static char* gl_promote_errors(const char* text, const char* log, int next_line) {
+    lf_allow_fb = 1;
     lf_scan_macros(text);
     lf_scan_intvars(text);
     lf_err er[32];
@@ -343,11 +810,26 @@ static char* gl_promote_errors(const char* text, const char* log) {
 
     /* mark the error line + preceding lines of the same statement */
     for (int k = 0; k < ne; k++) {
-        if (!(er[k].mode & (LF_UINT | LF_FLOAT))) continue;
+        if (!(er[k].mode & (LF_UINT | LF_FLOAT | LF_CALL))) continue;
         int idx = er[k].line - base;
         if (idx < 0 || idx >= nl) continue;
-        mk[idx] |= er[k].mode;
-        for (int j = idx - 1; j >= 0 && j >= idx - 40; j--) {
+        int tgt = idx;
+        /* Mali attributes errors inside preprocessor branches to #endif/#else:
+         * point at the next real source line instead. */
+        if (lf_lastch(ls[tgt], ll[tgt]) == '#' || lf_blank(ls[tgt], ll[tgt])) {
+            for (int q = tgt + 1; q < nl && q <= tgt + 16; q++) {
+                if (lf_lastch(ls[q], ll[q]) == '#' || lf_blank(ls[q], ll[q])) continue;
+                tgt = q; break;
+            }
+        }
+        if (next_line) {
+            tgt++;
+            while (tgt < nl && (lf_lastch(ls[tgt], ll[tgt]) == '#' || lf_blank(ls[tgt], ll[tgt]))) tgt++;
+            if (tgt >= nl) continue;
+        }
+        mk[tgt] |= er[k].mode;
+        if (!next_line && (er[k].mode & (LF_FLOAT | LF_UINT)))
+            for (int j = tgt - 1; j >= 0 && j >= tgt - 40; j--) {
             char c = lf_lastch(ls[j], ll[j]);
             if (c == 0 || c == '#') continue;
             if (c == ';' || c == '{' || c == '}') break;
@@ -378,13 +860,14 @@ static char* gl_promote_errors(const char* text, const char* log) {
             while (z < L && (p[z] == ' ' || p[z] == '\t')) z++;
             sb_put(&b, p, a); sb_put(&b, p + z, L - z);
             ch = 1;
-        } else if (mode & (LF_UINT | LF_FLOAT)) {
-            ch = gl_promote_line(&b, p, L, (mode & LF_UINT) ? LF_UINT : LF_FLOAT);
+        } else if (mode & (LF_UINT | LF_FLOAT | LF_CALL)) {
+            int pm = (mode & LF_CALL) ? LF_CALL : (mode & LF_UINT) ? LF_UINT : LF_FLOAT;
+            ch = gl_promote_line(&b, p, L, pm);
         } else sb_put(&b, p, L);
         changed |= ch;
         if (dbg && mode) {
-            if (ch) fprintf(stderr, "[litfix] line %d -> %s\n", ln, b.p + line_start);
-            else    fprintf(stderr, "[litfix] line %d unchanged: %.*s\n", ln, (int)L, p);
+            if (ch) fprintf(stderr, "[litfix] sh=%u line %d mode=%d -> %s\n", lf_dbg_sh, ln, mode, b.p + line_start);
+            else    fprintf(stderr, "[litfix] sh=%u line %d mode=%d unchanged: %.*s\n", lf_dbg_sh, ln, mode, (int)L, p);
         }
         if (p[L] == '\n') sb_put(&b, "\n", 1);
     }
@@ -398,6 +881,70 @@ static char* gl_promote_errors(const char* text, const char* log) {
     free(ls); free(ll); free(mk);
     if (!changed) { free(b.p); return NULL; }
     return b.p;
+}
+
+static char* gl_promote_forward(const char* text, const char* log) {
+    lf_err er[32];
+    int ne = lf_parse_log(log, er, 32);
+    if (!ne) return NULL;
+    const char* d = lf_last_line_dir(text);
+    int ln = 1;
+    const char* body = text;
+    if (d) {
+        ln = atoi(d + 6);
+        const char* e = strchr(d, '\n');
+        body = e ? e + 1 : d + strlen(d);
+    }
+    int base = ln, nl = 0;
+    for (const char* p = body; *p; nl++) {
+        const char* e = strchr(p, '\n');
+        p = e ? e + 1 : p + strlen(p);
+    }
+    const char** ls = malloc((nl + 1) * sizeof *ls);
+    size_t* ll = malloc((nl + 1) * sizeof *ll);
+    int i = 0;
+    for (const char* p = body; *p && i < nl; i++) {
+        const char* e = strchr(p, '\n');
+        ls[i] = p; ll[i] = e ? (size_t)(e - p) : strlen(p);
+        p = e ? e + 1 : p + ll[i];
+    }
+    char* out = NULL;
+    for (int pass = 0; pass < 2 && !out; pass++) {
+        lf_allow_fb = pass;
+        for (int k = 0; k < ne && !out; k++) {
+            int mode = er[k].mode & (LF_FLOAT | LF_UINT | LF_CALL);
+            if (!mode) continue;
+            int idx = er[k].line - base;
+            if (idx < 0) idx = 0;
+            if (idx >= nl) idx = nl - 1;
+            for (int dist = 0; dist <= 128 && !out; dist++) {
+                for (int side = 0; side < 2 && !out; side++) {
+                    if (side == 1 && dist == 0) continue;
+                    int q = side == 0 ? idx + dist : idx - dist;
+                    if (q < 0 || q >= nl) continue;
+                    if (lf_lastch(ls[q], ll[q]) == '#' || lf_blank(ls[q], ll[q])) continue;
+                    gl_sb b = { 0 };
+                    if (gl_promote_line(&b, ls[q], ll[q], mode)) {
+                        if (getenv("GLX_LITFIX_DEBUG"))
+                            fprintf(stderr, "[litfix] sh=%u fwd %s line %d mode=%d -> %s\n",
+                                    lf_dbg_sh, pass ? "fb" : "lit", base + q, mode, b.p);
+                        gl_sb full = { 0 };
+                        sb_put(&full, text, (size_t)(ls[q] - text));
+                        sb_put(&full, b.p, b.n);
+                        const char* rest = ls[q] + ll[q];
+                        sb_put(&full, rest, strlen(rest));
+                        out = full.p;
+                        free(b.p);
+                        break;
+                    }
+                    free(b.p);
+                }
+            }
+        }
+    }
+    lf_allow_fb = 1;
+    free(ls); free(ll);
+    return out;
 }
 
 static void lf_dump_lines(const char* text, const char* log) {
@@ -629,6 +1176,7 @@ static char* gl_expand_paste(const char* src) {
 static unsigned char df_flag[4096];   /* shaders with "not defined": deferred compilation */
 
 GLC void glCompileShader(unsigned sh) {
+    lf_dbg_sh = sh;
     unsigned e0 = RP(glGetError, unsigned (*)(void))();
     if (e0 && gl_emul_debug_enabled()) fprintf(stderr, "[gl-err] pre-compile sh=%u err=0x%x\n", sh, e0);
 
@@ -658,13 +1206,16 @@ GLC void glCompileShader(unsigned sh) {
     char* cur = t;
     int fixed = 0;
     int deferred = 0;
+    int lf_iters = 0;
+    int fwd_used = 0;
     if (!getenv("GLX_NO_LITFIX")) {
-        for (int it = 0; it < 32 && !fixed && !deferred; it++) {
+        for (; lf_iters < 512 && !fixed && !deferred; lf_iters++) {
             char log[4096];
             log[0] = 0;
             RP(glGetShaderInfoLog, F_gsil)(sh, (int)sizeof log, NULL, log);
             if (strstr(log, "not defined") || strstr(log, "Missing main")) { deferred = 1; break; }
-            char* nw = gl_promote_errors(cur, log);
+            char* nw = gl_promote_errors(cur, log, 0);
+            if (!nw && fwd_used < 16) { nw = gl_promote_forward(cur, log); if (nw) fwd_used++; }
             if (!nw) break;
             if (cur != t) free(cur);
             cur = nw;
@@ -680,10 +1231,12 @@ GLC void glCompileShader(unsigned sh) {
             if (getenv("GLX_LITFIX_DEBUG")) {
                 char l2[2048]; l2[0] = 0;
                 RP(glGetShaderInfoLog, F_gsil)(sh, sizeof l2, NULL, l2);
-                fprintf(stderr, "[litfix] iter %d ok=%d log: %.400s\n", it, ok, l2);
+                fprintf(stderr, "[litfix] sh=%u iter %d ok=%d log: %.400s\n", sh, lf_iters, ok, l2);
             }
             if (ok) fixed = 1;
         }
+        if (!fixed && !deferred && lf_iters >= 512)
+            fprintf(stderr, "[litfix] shader %u exhausted %d passes\n", sh, lf_iters);
     }
     if (deferred) {
         if (cur != t) free(t);
@@ -701,6 +1254,21 @@ GLC void glCompileShader(unsigned sh) {
         sh_tr_store(sh, cur);                             /* cur: taken by store */
         free(t);
     } else {
+        char fail_log[512];
+        fail_log[0] = 0;
+        if (!deferred && !getenv("GLX_NO_LITFIX"))
+            RP(glGetShaderInfoLog, F_gsil)(sh, sizeof fail_log, NULL, fail_log);
+        if (!deferred && !getenv("GLX_NO_LITFIX"))
+            fprintf(stderr, "[litfix] retry failed sh=%u after %d passes: %.300s\n", sh, lf_iters, fail_log);
+        const char* fd = getenv("GLX_DUMP_FAIL");
+        if (fd && *fd) {
+            static int dumpseq;
+            char path[256];
+            snprintf(path, sizeof path, "%s.%u.%d", fd, sh, ++dumpseq);
+            FILE* ff = fopen(path, "wb");
+            if (ff) { fputs(cur ? cur : t, ff); fclose(ff); }
+            fprintf(stderr, "[litfix] dumped %s\n", path);
+        }
         if (cur != t) free(cur);
         const char* src = t;
         RP(glShaderSource, F_shsrc)(sh, 1, &src, NULL);   /* initial source: app log = original log */

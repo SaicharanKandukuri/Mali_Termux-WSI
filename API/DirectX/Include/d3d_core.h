@@ -323,6 +323,7 @@ inline void log(const char* fmt, ...) {
     X(void, GetInternalformativ, (GLenum, GLenum, GLenum, GLsizei, GLint*)) \
     X(void, Flush, (void)) \
     X(void, GetIntegerv, (GLenum, GLint*)) \
+    X(const GLubyte*, GetString, (GLenum)) \
     X(void, GenQueries, (GLsizei, GLuint*)) \
     X(void, DeleteQueries, (GLsizei, const GLuint*)) \
     X(void, BeginQuery, (GLenum, GLuint)) \

@@ -11,10 +11,12 @@ static void dx_warn(const char* m) {
 }
 
 GLC void glMultiDrawArrays(unsigned mode, const int* first, const int* count, int n) {
+    xs_sync_all();
     for (int i = 0; i < n; i++) if (count[i] > 0) RP(glDrawArrays, F_da)(mode, first[i], count[i]);
 }
 
 GLC void glMultiDrawElements(unsigned mode, const int* count, unsigned type, const void* const* idx, int n) {
+    xs_sync_all();
     for (int i = 0; i < n; i++) if (count[i] > 0) RP(glDrawElements, F_de)(mode, count[i], type, idx[i]);
 }
 
@@ -100,7 +102,34 @@ static void prim_draw_idx(unsigned mode, const unsigned* v, int n) {
     free(o);
 }
 
+GLC void glDrawArraysInstanced(unsigned mode, int first, int count, int inst) {
+    xs_sync_all();
+    typedef void (*P)(unsigned, int, int, int);
+    RP(glDrawArraysInstanced, P)(mode, first, count, inst);
+}
+GLC void glDrawElementsInstanced(unsigned mode, int count, unsigned type, const void* idx, int inst) {
+    xs_sync_all();
+    typedef void (*P)(unsigned, int, unsigned, const void*, int);
+    RP(glDrawElementsInstanced, P)(mode, count, type, idx, inst);
+}
+GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
+    xs_sync_all();
+    typedef void (*P)(unsigned, const void*);
+    RP(glDrawArraysIndirect, P)(mode, ind);
+}
+GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
+    xs_sync_all();
+    typedef void (*P)(unsigned, unsigned, const void*);
+    RP(glDrawElementsIndirect, P)(mode, type, ind);
+}
+GLC void glDrawElementsBaseVertex(unsigned mode, int count, unsigned type, const void* idx, int bv) {
+    xs_sync_all();
+    typedef void (*P)(unsigned, int, unsigned, const void*, int);
+    RP(glDrawElementsBaseVertex, P)(mode, count, type, idx, bv);
+}
+
 GLC void glDrawArrays(unsigned mode, int first, int count) {
+    xs_sync_all();
     if (pm_mode != 0x1B02 && mode >= 4 && mode <= 6 && count >= 3 && dx_emulated()) {
         unsigned* v = malloc((size_t)count * sizeof *v);
         if (v) {
@@ -112,6 +141,7 @@ GLC void glDrawArrays(unsigned mode, int first, int count) {
 }
 
 GLC void glDrawElements(unsigned mode, int count, unsigned type, const void* ind) {
+    xs_sync_all();
     int tb = type == 0x1401 ? 1 : type == 0x1403 ? 2 : type == 0x1405 ? 4 : 0;
     if (pm_mode == 0x1B02 || mode < 4 || mode > 6 || count < 3 || !tb || !dx_emulated()) {
         RP(glDrawElements, F_de)(mode, count, type, ind); return;

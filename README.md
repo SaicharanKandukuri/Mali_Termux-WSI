@@ -1189,7 +1189,6 @@ Not implemented: `VG_NDS_paint_generation` and `VG_NDS_projective_geometry`.
 
 ## Roadmap
 
-- fixing issues on blender crashing without clue
 - real implementations for the OpenGL 4.6 extensions that are only advertised
   today (see the OpenGL limitations)
 - and much more!

@@ -1341,9 +1341,15 @@ int drmModeAddFB2(int fd, uint32_t w, uint32_t h, uint32_t fmt, const uint32_t h
 }
 int drmModeAddFB(int fd, uint32_t w, uint32_t h, uint8_t depth, uint8_t bpp, uint32_t pitch,
         uint32_t handle, uint32_t* id) {
-    (void)depth; (void)bpp;
+    /* legacy depth/bpp -> fourcc, as the kernel does; only the 32-bit formats exist here */
+    uint32_t fmt = (bpp == 32 && depth == 24) ? DRM_FORMAT_XRGB8888 :
+                   (bpp == 32 && depth == 32) ? DRM_FORMAT_ARGB8888 : 0;
+    if (!fmt) {
+        if (getenv("DRM_AHB_DEBUG")) fprintf(stderr, "[drm-ahb] AddFB: unsupported depth %u bpp %u\n", depth, bpp);
+        errno = EINVAL; return -1;
+    }
     uint32_t hs[4] = { handle }, p[4] = { pitch }, o[4] = { 0 };
-    return drmModeAddFB2WithModifiers(fd, w, h, 0, hs, p, o, NULL, id, 0);
+    return drmModeAddFB2WithModifiers(fd, w, h, fmt, hs, p, o, NULL, id, 0);
 }
 int drmModeRmFB(int fd, uint32_t id) {
     (void)fd;

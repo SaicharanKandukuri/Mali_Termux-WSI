@@ -840,6 +840,24 @@ int drmIoctl(int fd, unsigned long req, void* arg) {
     case DRM_IOCTL_GET_MAGIC:  ((struct drm_auth*)arg)->magic = 1; return 0;
     case DRM_IOCTL_AUTH_MAGIC: return 0;
     case DRM_IOCTL_SET_CLIENT_CAP: case DRM_IOCTL_SET_MASTER: case DRM_IOCTL_DROP_MASTER: return 0;
+    case DRM_IOCTL_MODE_GETRESOURCES: {
+        struct drm_mode_card_res* a = arg;
+        drmModeResPtr r = drmModeGetResources(fd);   /* filtered for lessees */
+        if (!r) return -1;
+        /* two-call protocol: copy what fits, always report the total */
+#define COPY_IDS(ptr, cnt, src, n) do { \
+        uint32_t* out = (uint32_t*)(uintptr_t)a->ptr; \
+        for (int i = 0; out && i < (n) && (uint32_t)i < a->cnt; i++) out[i] = (src)[i]; \
+        a->cnt = (uint32_t)(n); } while (0)
+        COPY_IDS(crtc_id_ptr, count_crtcs, r->crtcs, r->count_crtcs);
+        COPY_IDS(connector_id_ptr, count_connectors, r->connectors, r->count_connectors);
+        COPY_IDS(encoder_id_ptr, count_encoders, r->encoders, r->count_encoders);
+#undef COPY_IDS
+        a->count_fbs = 0;                            /* same as drmModeGetResources */
+        a->min_width = r->min_width;   a->max_width = r->max_width;
+        a->min_height = r->min_height; a->max_height = r->max_height;
+        drmModeFreeResources(r); return 0;
+    }
     case DRM_IOCTL_MODE_CREATE_LEASE: {
         struct drm_mode_create_lease* a = arg;
         if (a->object_count > 3 * MAX_PIPE) { errno = EINVAL; return -1; }

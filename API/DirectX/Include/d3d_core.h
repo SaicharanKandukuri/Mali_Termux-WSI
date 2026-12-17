@@ -12,6 +12,7 @@
 // MSAA: Texture2D with sampleCount > 1 (GL_TEXTURE_2D_MULTISAMPLE, GLES 3.1), RTV/DSV/SRV (Texture2DMS.Load needs
 //       ps_4_1: SM4.0 only allows a literal sample index), ResolveSubresource (glBlitFramebuffer).
 // Present: PresentToDefaultFramebuffer (Y-flipped blit of the back buffer into framebuffer 0).
+// Texture1D (+ arrays): a Texture2D of height 1 (SPIRV-Cross fakes 1D as 2D on ES). No BCn, no MSAA (as in D3D10).
 // Texture2D arrays: arraySize > 1 -> GL_TEXTURE_2D_ARRAY. Subresource = layer * mips + mip (D3D10CalcSubresource).
 //   SRV: a mip range (TEXTURE_BASE_LEVEL / MAX_LEVEL) but ALL slices (GLES has no texture views).
 //   RTV/DSV: exactly ONE slice (glFramebufferTextureLayer); several slices need a GS / SV_RenderTargetArrayIndex.
@@ -26,7 +27,9 @@
 // Geometry shaders (GLES 3.2: create the context with minor = 2): CreateGeometryShader / GSSet*, programs VS+GS+PS,
 //   adjacency topologies, SV_RenderTargetArrayIndex -> gl_Layer. An RTV/DSV that covers ALL slices of an array is
 //   attached layered (glFramebufferTexture). Partial slice ranges stay refused (GL attaches whole arrays only).
-// Not yet: stream output, SV_ViewportArrayIndex, multisampled arrays (MSAA on 2D_ARRAY), pipeline statistics.
+// Queries: EVENT, OCCLUSION / OCCLUSION_PREDICATE (overlapping allowed; the count is 0 or 1), TIMESTAMP(_DISJOINT),
+//   PIPELINE_STATISTICS (CPU-counted; PSInvocations = 0), SetPredication (CPU wait, ES has no conditional render).
+// Not yet: stream output (and its queries), SV_ViewportArrayIndex, multisampled arrays (MSAA on 2D_ARRAY).
 //
 // Needs: d3d_format_map.h, d3d_shader_xlat.h (+ shader_xlat.h, gles_ctx.h for getProc).
 #pragma once
@@ -80,15 +83,27 @@
 #define GL_QUERY_RESULT_EXT 0x8866
 #endif
 
+#ifndef GL_PRIMITIVES_GENERATED
+#define GL_PRIMITIVES_GENERATED 0x8C87
+#endif
+
+#include <algorithm>
+
 namespace d3dc {
 
-// D3D10_QUERY values. PIPELINE_STATISTICS and the stream-output queries are not available.
+// D3D10_QUERY values. The stream-output queries are not available.
 enum QueryType : uint32_t {
     QUERY_EVENT = 0, QUERY_OCCLUSION = 1, QUERY_TIMESTAMP = 2, QUERY_TIMESTAMP_DISJOINT = 3,
     QUERY_PIPELINE_STATISTICS = 4, QUERY_OCCLUSION_PREDICATE = 5,
 };
 // Same layout as D3D10_QUERY_DATA_TIMESTAMP_DISJOINT (UINT64 Frequency; BOOL Disjoint;), 16 bytes.
 struct QueryDataTimestampDisjoint { uint64_t frequency; int32_t disjoint; int32_t pad; };
+// D3D10_QUERY_DATA_PIPELINE_STATISTICS. Counted on the CPU from the draw arguments, except GSPrimitives
+// (GL_PRIMITIVES_GENERATED). VSInvocations = IAVertices (no vertex-cache reuse), CPrimitives = CInvocations
+// (clipping is not visible on ES), PSInvocations = 0 (no ES counter).
+struct QueryDataPipelineStatistics {
+    uint64_t iaVertices, iaPrimitives, vsInvocations, gsInvocations, gsPrimitives, cInvocations, cPrimitives, psInvocations;
+};
 
 // D3D10_FORMAT_SUPPORT values, returned by Device::FormatSupport (ID3D10Device::CheckFormatSupport).
 enum FormatSupportFlag : uint32_t {
@@ -143,6 +158,16 @@ struct Texture2DDesc {
     uint32_t bindFlags = BIND_SHADER_RESOURCE;
     uint32_t usage = USAGE_DEFAULT;   // USAGE_STAGING: CPU-only memory, used with CopyResource/Map
     uint32_t sampleCount = 1;         // >1: multisampled (needs BIND_RENDER_TARGET or BIND_DEPTH_STENCIL, 1 mip, no init data)
+    bool forceArray = false;          // GL_TEXTURE_2D_ARRAY even with arraySize == 1
+};
+struct Texture1DDesc {
+    uint32_t width = 0;
+    uint32_t mipLevels = 1;     // 0 = full chain
+    uint32_t arraySize = 1;
+    bool arrayView = false;     // set it if shaders declare Texture1DArray and arraySize == 1
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t bindFlags = BIND_SHADER_RESOURCE;
+    uint32_t usage = USAGE_DEFAULT;
 };
 
 struct SubresourceData { const void* data = nullptr; uint32_t rowPitch = 0; uint32_t depthPitch = 0; };   // depthPitch: 3D only (0 = tight)
@@ -298,6 +323,7 @@ inline void log(const char* fmt, ...) {
     X(void, Viewport, (GLint, GLint, GLsizei, GLsizei)) \
     X(void, DepthRangef, (GLfloat, GLfloat)) \
     X(GLint, GetUniformLocation, (GLuint, const GLchar*)) \
+    X(void, Uniform1i, (GLint, GLint)) \
     X(void, Uniform4fv, (GLint, GLsizei, const GLfloat*)) \
     X(void, Enable, (GLenum)) \
     X(void, Disable, (GLenum)) \
@@ -522,6 +548,7 @@ public:
     }
 
     bool UpdateBuffer(Handle h, uint32_t offset, const void* data, uint32_t size) {
+        if (predicatedOut()) return true;
         Buffer* b = find(buffers_, h);
         if (!b || offset + size > b->size) return false;
         gl.BindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
@@ -552,7 +579,7 @@ public:
         t.w = d.width; t.h = d.height; t.fmt = d.format; t.fi = fi; t.bindFlags = d.bindFlags;
         t.samples = ms ? d.sampleCount : 1;
         t.layers = d.arraySize;
-        t.target = ms ? GL_TEXTURE_2D_MULTISAMPLE : d.cube ? GL_TEXTURE_CUBE_MAP : (d.arraySize > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D);
+        t.target = ms ? GL_TEXTURE_2D_MULTISAMPLE : d.cube ? GL_TEXTURE_CUBE_MAP : (d.arraySize > 1 || d.forceArray ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D);
         t.mips = ms ? 1 : (d.mipLevels ? d.mipLevels : fullMipCount(d.width, d.height));
         while (gl.GetError() != GL_NO_ERROR) {}
         gl.GenTextures(1, &t.gl);
@@ -575,6 +602,25 @@ public:
         }
         if (gl.GetError() != GL_NO_ERROR) { log("CreateTexture2D: GL error for %s (samples=%u)", fi->name, t.samples); gl.DeleteTextures(1, &t.gl); return 0; }
         return add(textures_, std::move(t));
+    }
+
+    // init: one SubresourceData per subresource (layer * mips + mip); pitches are ignored, as in D3D10.
+    Handle CreateTexture1D(const Texture1DDesc& d, const SubresourceData* init = nullptr) {
+        if (!d.width || !d.arraySize) return 0;
+        if (IsBlockCompressed(d.format)) { log("CreateTexture1D: block-compressed formats are not allowed"); return 0; }
+        Texture2DDesc t;
+        t.width = d.width; t.height = 1; t.arraySize = d.arraySize; t.format = d.format;
+        t.mipLevels = d.mipLevels ? d.mipLevels : fullMipCount(d.width, 1);
+        t.bindFlags = d.bindFlags; t.usage = d.usage;
+        t.forceArray = d.arrayView;
+        std::vector<SubresourceData> tight;
+        if (init) {
+            tight.assign(init, init + size_t(t.mipLevels) * t.arraySize);
+            for (SubresourceData& s : tight) s.rowPitch = s.depthPitch = 0;
+        }
+        const Handle h = CreateTexture2D(t, init ? tight.data() : nullptr);
+        if (Texture2D* tex = find(textures_, h)) tex->is1d = true;
+        return h;
     }
 
     // init: one SubresourceData per mip (rowPitch / depthPitch as in D3D10; 0 = tight).
@@ -795,6 +841,7 @@ public:
     }
 
     void ClearRenderTargetView(Handle rtv, const float color[4]) {
+        if (predicatedOut()) return;
         View* v = find(views_, rtv);
         Texture2D* t = v ? find(textures_, v->tex) : nullptr;
         if (!t) return;
@@ -812,6 +859,7 @@ public:
 
     // flags: 1 = depth, 2 = stencil (D3D10_CLEAR_*)
     void ClearDepthStencilView(Handle dsv, uint32_t flags, float depth, uint8_t stencil) {
+        if (predicatedOut()) return;
         View* v = find(views_, dsv);
         Texture2D* t = v ? find(textures_, v->tex) : nullptr;
         if (!t) return;
@@ -832,6 +880,7 @@ public:
     // ---------------- resource operations ----------------
     // depthPitch: Texture3D only (0 = rowPitch * box height).
     bool UpdateSubresource(Handle res, uint32_t sub, const Box* box, const void* data, uint32_t rowPitch, uint32_t depthPitch = 0) {
+        if (predicatedOut()) return true;
         if (Buffer* b = find(buffers_, res)) {
             const uint32_t off = box ? box->left : 0;
             const uint32_t size = box ? box->right - box->left : b->size;
@@ -910,6 +959,7 @@ public:
     // Texture3D: dz = destination W offset, box->front/back = source W range.
     bool CopySubresourceRegion(Handle dst, uint32_t dstSub, uint32_t dx, uint32_t dy,
                                Handle src, uint32_t srcSub, const Box* box, uint32_t dz = 0) {
+        if (predicatedOut()) return true;
         Buffer* sb = find(buffers_, src);
         Buffer* db = find(buffers_, dst);
         if (sb || db) {
@@ -927,6 +977,9 @@ public:
         if (!st || !dt || srcSub >= subCount(*st) || dstSub >= subCount(*dt)) { log("CopySubresourceRegion: invalid resource"); return false; }
         if (st->samples != dt->samples) { log("CopySubresourceRegion: sample counts differ (use ResolveSubresource)"); return false; }
         if (st->is3d != dt->is3d) { log("CopySubresourceRegion: 2D and 3D textures cannot be mixed"); return false; }
+        if (st->is1d != dt->is1d) { log("CopySubresourceRegion: 1D and 2D textures cannot be mixed"); return false; }
+        Box line;
+        if (st->is1d && box) { line.left = box->left; line.right = box->right; line.bottom = 1; box = &line; }
         const uint32_t sMip = subMip(*st, srcSub), dMip = subMip(*dt, dstSub), sLayer = subLayer(*st, srcSub), dLayer = subLayer(*dt, dstSub);
         const SubInfo ss = subInfo(*st, sMip), ds = subInfo(*dt, dMip);
         const bool bc = IsBlockCompressed(st->fmt);
@@ -965,6 +1018,7 @@ public:
     }
 
     bool CopyResource(Handle dst, Handle src) {
+        if (predicatedOut()) return true;
         if (Buffer* sb = find(buffers_, src)) {
             Buffer* db = find(buffers_, dst);
             if (!db) { log("CopyResource: buffer/texture mix"); return false; }
@@ -986,6 +1040,7 @@ public:
 
     // D3D10 ResolveSubresource: multisampled colour texture -> single-sample texture of the same format and size.
     bool ResolveSubresource(Handle dst, uint32_t dstSub, Handle src, uint32_t srcSub) {
+        if (predicatedOut()) return true;
         Texture2D* st = find(textures_, src);
         Texture2D* dt = find(textures_, dst);
         if (!st || !dt || st->staging || dt->staging) { log("ResolveSubresource: invalid resource"); return false; }
@@ -1050,6 +1105,7 @@ public:
 
     // Needs a filterable + renderable format (not BCn, not depth).
     bool GenerateMips(Handle srv) {
+        if (predicatedOut()) return true;
         View* v = find(views_, srv);
         Texture2D* t = v ? find(textures_, v->tex) : nullptr;
         if (!t || t->staging || t->samples > 1 || IsBlockCompressed(t->fmt) || (t->fi->flags & FF_DEPTH) || !(t->fi->flags & FF_FILTER) || !(t->fi->flags & FF_RENDER)) {
@@ -1074,10 +1130,9 @@ public:
         switch (type) {
         case QUERY_EVENT:
         case QUERY_TIMESTAMP_DISJOINT:
-            break;
-        case QUERY_OCCLUSION:
+        case QUERY_OCCLUSION:              // GL query objects are created per segment
         case QUERY_OCCLUSION_PREDICATE:
-            gl.GenQueries(1, &q.id);
+        case QUERY_PIPELINE_STATISTICS:
             break;
         case QUERY_TIMESTAMP:
             if (!loadTimerExt()) { log("CreateQuery: GL_EXT_disjoint_timer_query is not available"); return 0; }
@@ -1095,16 +1150,29 @@ public:
         if (!q) return;
         if (q->id) gl.DeleteQueries(1, &q->id);
         if (q->sync) gl.DeleteSync(q->sync);
+        const bool wasActive = deactivate(h);
+        if (predQuery_ == h) predQuery_ = 0;
         queries_.erase(h);
+        if (wasActive) restartOcclusion();
     }
 
-    // ID3D10Asynchronous::Begin (occlusion and disjoint queries; EVENT and TIMESTAMP only have End).
+    // ID3D10Device::SetPredication: draws, clears, copies and updates are skipped while the predicate's result
+    // equals `value`. ES has no conditional rendering, so the CPU waits for the result. 0 = no predication.
+    void SetPredication(Handle h, bool value) {
+        Query* q = find(queries_, h);
+        if (h && (!q || q->type != QUERY_OCCLUSION_PREDICATE)) { log("SetPredication: not an occlusion predicate"); return; }
+        predQuery_ = h; predValue_ = value;
+    }
+
+    // ID3D10Asynchronous::Begin (occlusion, statistics and disjoint queries; EVENT and TIMESTAMP only have End).
     void QueryBegin(Handle h) {
         Query* q = find(queries_, h);
         if (!q) return;
-        if (q->type == QUERY_OCCLUSION || q->type == QUERY_OCCLUSION_PREDICATE) {
-            gl.BeginQuery(GL_ANY_SAMPLES_PASSED, q->id);
-            q->issued = false;
+        if (q->type == QUERY_OCCLUSION || q->type == QUERY_OCCLUSION_PREDICATE || q->type == QUERY_PIPELINE_STATISTICS) {
+            deactivate(h);                                  // Begin on an active query starts it over
+            q->segments.clear(); q->acc = 0; q->active = true; q->issued = false;
+            if (q->type == QUERY_PIPELINE_STATISTICS) { q->stats = stats_; activeStats_.push_back(h); }
+            else { activeOcc_.push_back(h); restartOcclusion(); }
         } else if (q->type == QUERY_TIMESTAMP_DISJOINT && loadTimerExt()) {
             GLint clear = 0;
             gl.GetIntegerv(GL_GPU_DISJOINT_EXT, &clear);        // reading the flag resets it
@@ -1118,7 +1186,15 @@ public:
         switch (q->type) {
         case QUERY_OCCLUSION:
         case QUERY_OCCLUSION_PREDICATE:
-            gl.EndQuery(GL_ANY_SAMPLES_PASSED);
+            if (!deactivate(h)) return;                     // End without Begin
+            restartOcclusion();
+            break;
+        case QUERY_PIPELINE_STATISTICS:
+            if (!deactivate(h)) return;
+            q->stats.iaVertices = stats_.iaVertices - q->stats.iaVertices;
+            q->stats.iaPrimitives = stats_.iaPrimitives - q->stats.iaPrimitives;
+            q->stats.gsInvocations = stats_.gsInvocations - q->stats.gsInvocations;
+            q->stats.cInvocations = stats_.cInvocations - q->stats.cInvocations;   // primitives of draws without GS
             break;
         case QUERY_EVENT:
             if (q->sync) gl.DeleteSync(q->sync);
@@ -1155,14 +1231,24 @@ public:
         }
         case QUERY_OCCLUSION:
         case QUERY_OCCLUSION_PREDICATE: {
-            GLuint avail = 0, result = 0;
-            gl.GetQueryObjectuiv(q->id, GL_QUERY_RESULT_AVAILABLE, &avail);
-            if (!avail) return 0;
-            gl.GetQueryObjectuiv(q->id, GL_QUERY_RESULT, &result);
+            if (!collect(*q, false)) { if (flush) gl.Flush(); return 0; }
+            const uint64_t result = q->acc;
             if (q->type == QUERY_OCCLUSION) { if (data && size >= 8) *static_cast<uint64_t*>(data) = result ? 1 : 0; }
             else                            { if (data && size >= 4) *static_cast<int32_t*>(data) = result ? 1 : 0; }
             return 1;
         }
+        case QUERY_PIPELINE_STATISTICS:
+            if (!collect(*q, false)) { if (flush) gl.Flush(); return 0; }
+            if (data && size >= sizeof(QueryDataPipelineStatistics)) {
+                QueryDataPipelineStatistics d = q->stats;
+                d.vsInvocations = d.iaVertices;
+                d.gsPrimitives = q->acc;
+                d.cInvocations += q->acc;
+                d.cPrimitives = d.cInvocations;
+                d.psInvocations = 0;
+                *static_cast<QueryDataPipelineStatistics*>(data) = d;
+            }
+            return 1;
         case QUERY_TIMESTAMP: {
             GLuint avail = 0;
             gl.GetQueryObjectuiv(q->id, GL_QUERY_RESULT_AVAILABLE, &avail);
@@ -1203,6 +1289,7 @@ public:
         const bool msaa = maxSampleCount(*fi) > 1;
 
         uint32_t s = FS_TEXTURE2D | FS_MIP;
+        if (!bc) s |= FS_TEXTURE1D;
         VFmt vf;
         if (!bc && !depth && vertexFormat(f, vf)) s |= FS_IA_VERTEX_BUFFER;
         if (f == DXGI_FORMAT_R16_UINT || f == DXGI_FORMAT_R32_UINT) s |= FS_IA_INDEX_BUFFER;
@@ -1263,29 +1350,32 @@ public:
 
     // ---------------- draws ----------------
     void Draw(uint32_t vertexCount, uint32_t startVertex) {
-        if (!prepareDraw() || singleSampleMaskedOut()) return;
-        gl.DrawArrays(glTopology(), startVertex, vertexCount);
+        if (vertexCount && predicatedOut()) return;          // Draw(0, 0) is also used internally
+        if (!prepareDraw()) return;
+        submit(vertexCount, 1, [&] { gl.DrawArrays(glTopology(), startVertex, vertexCount); });
     }
     void DrawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) {
         if (startInstance) log("DrawInstanced: StartInstanceLocation not available on ES (ignored)");
-        if (!prepareDraw() || singleSampleMaskedOut()) return;
-        gl.DrawArraysInstanced(glTopology(), startVertex, vertexCountPerInstance, instanceCount);
+        if (predicatedOut() || !prepareDraw()) return;
+        submit(vertexCountPerInstance, instanceCount, [&] { gl.DrawArraysInstanced(glTopology(), startVertex, vertexCountPerInstance, instanceCount); });
     }
     void DrawIndexed(uint32_t indexCount, uint32_t startIndex, int32_t baseVertex) {
-        if (!prepareDraw() || singleSampleMaskedOut()) return;
+        if (predicatedOut() || !prepareDraw()) return;
         const bool is32 = ibFmt_ == DXGI_FORMAT_R32_UINT;
         const uintptr_t off = ibOffset_ + uintptr_t(startIndex) * (is32 ? 4 : 2);
-        gl.DrawElementsBaseVertex(glTopology(), indexCount, is32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                                  reinterpret_cast<const void*>(off), baseVertex);
+        submit(indexCount, 1, [&] { gl.DrawElementsBaseVertex(glTopology(), indexCount, is32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                                              reinterpret_cast<const void*>(off), baseVertex); });
     }
     void DrawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndex,
                               int32_t baseVertex, uint32_t startInstance) {
         if (startInstance) log("DrawIndexedInstanced: StartInstanceLocation not available on ES (ignored)");
-        if (!prepareDraw() || singleSampleMaskedOut()) return;
+        if (predicatedOut() || !prepareDraw()) return;
         const bool is32 = ibFmt_ == DXGI_FORMAT_R32_UINT;
         const uintptr_t off = ibOffset_ + uintptr_t(startIndex) * (is32 ? 4 : 2);
-        gl.DrawElementsInstancedBaseVertex(glTopology(), indexCountPerInstance, is32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                                           reinterpret_cast<const void*>(off), instanceCount, baseVertex);
+        submit(indexCountPerInstance, instanceCount, [&] {
+            gl.DrawElementsInstancedBaseVertex(glTopology(), indexCountPerInstance, is32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                               reinterpret_cast<const void*>(off), instanceCount, baseVertex);
+        });
     }
 
     // Readback of 4-byte-per-texel RGBA-like formats, returned in D3D memory order (BGRA formats are swapped back).
@@ -1316,7 +1406,7 @@ public:
     }
 
     // Call while the GL context is still current (the transcoder owns GL programs/textures).
-    void shutdown() { snorm_.reset(); toAstc_.reset(); codec_.reset(); }
+    void shutdown() { activeOcc_.clear(); activeStats_.clear(); occSegment_.reset(); queries_.clear(); snorm_.reset(); toAstc_.reset(); codec_.reset(); }
     ~Device() { shutdown(); }
 
     CoreGL gl;
@@ -1328,6 +1418,7 @@ private:
         uint32_t samples = 1; GLenum target = GL_TEXTURE_2D;   // MSAA: GL_TEXTURE_2D_MULTISAMPLE, arrays: GL_TEXTURE_2D_ARRAY
         uint32_t layers = 1;                          // array size (subresource = layer * mips + mip)
         uint32_t depth = 1; bool is3d = false;        // Texture3D (target GL_TEXTURE_3D; subresource = mip)
+        bool is1d = false;                            // Texture1D: h == 1
         int32_t baseLevel = 0, maxLevel = 1000;       // cached GL_TEXTURE_BASE_LEVEL / MAX_LEVEL (GL defaults)
         DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; const FormatInfo* fi = nullptr; uint32_t bindFlags = 0;
         bool staging = false;                         // CPU-only: data lives in cpu[], no GL object
@@ -1339,7 +1430,7 @@ private:
     // SRV: mip = most detailed mip, mipCount = levels (0 = all remaining). RTV/DSV: mip = mip slice, firstLayer = array slice.
     // RTV/DSV: layerCount 1 = one slice (firstLayer); layerCount > 1 = ALL slices, attached layered (a GS picks the slice via gl_Layer).
     struct View      { Handle tex = 0; uint32_t mip = 0, mipCount = 0, firstLayer = 0, layerCount = 1; };
-    struct Sampler   { GLuint gl = 0; GLuint glPoint = 0; SamplerDesc desc; };   // glPoint: lazily built point variant
+    struct Sampler   { GLuint gl = 0; GLuint glPoint = 0; SamplerDesc desc; GLuint gl1d[2] = {}; };   // glPoint: lazily built point variant
     struct Shader    { XlatShader xs; };
     struct Layout {
         struct Elem { std::string name; uint32_t index = 0; int size = 0; GLenum type = 0; bool norm = false, intg = false;
@@ -1483,6 +1574,11 @@ private:
 
     bool texUpdate(Texture2D& t, uint32_t sub, const Box* box, const void* data, uint32_t rowPitch, uint32_t depthPitch = 0) {
         if (t.is3d) return texUpdate3D(t, sub, box, data, rowPitch, depthPitch);
+        Box line;
+        if (t.is1d) {                      // only left/right matter; the source pitch is ignored
+            rowPitch = 0;
+            if (box) { line.left = box->left; line.right = box->right; line.bottom = 1; box = &line; }
+        }
         const uint32_t mip = subMip(t, sub), layer = subLayer(t, sub);
         const SubInfo si = subInfo(t, mip);
         const bool bc = IsBlockCompressed(t.fmt);
@@ -1949,11 +2045,23 @@ private:
         return s.glPoint;
     }
 
+    // 1D textures have no V axis: a Border V mode must not blend the border colour into the single row.
+    GLuint variant1d(Sampler& s, bool point) {
+        GLuint& out = s.gl1d[point];
+        if (!out) {
+            SamplerDesc d = s.desc;
+            d.v = AddressMode::Clamp;
+            if (point) d.filter &= 0x80;
+            out = makeGlSampler(d);
+        }
+        return out;
+    }
+
     // Texture + sampler per unit. On GLES a texture whose format is not texture-filterable (depth, 32-bit float,
     // integer-backed emulated formats) is INCOMPLETE - and samples as zero - unless its min/mag filters are NEAREST,
     // so those get a point sampler. Depth + comparison sampler stays filterable (hardware PCF). Load() has no
     // sampler in D3D: it gets the point sampler too, which is what keeps the texture complete.
-    void bindStageTextures(const std::vector<XlatCombo>& combos, const StageState& ss) {
+    void bindStageTextures(GLuint program, const std::vector<XlatCombo>& combos, const StageState& ss) {
         for (const XlatCombo& c : combos) {
             GLuint tex = nullTex_;
             Texture2D* t = nullptr;
@@ -1975,9 +2083,16 @@ private:
                 const bool compares = s && (s->desc.filter & 0x80);
                 const bool filterable = !t || ((t->fi->flags & FF_DEPTH) ? compares : (t->fi->flags & FF_FILTER) != 0);
                 if (!s) smp = filterable ? defaultSampler_ : pointSampler_;
+                else if (t && t->is1d && s->desc.v == AddressMode::Border) smp = variant1d(*s, !filterable);
                 else    smp = filterable ? s->gl : pointVariant(*s);
             }
             gl.BindSampler(c.unit, smp);
+            if (!c.mipsUniform.empty()) {                                     // resinfo mip count (0 = no SRV)
+                if (c.mipsLoc == -2) c.mipsLoc = gl.GetUniformLocation(program, c.mipsUniform.c_str());
+                uint32_t levels = 0;
+                if (t) levels = t->samples > 1 ? 1 : (v->mipCount ? v->mipCount : t->mips - v->mip);
+                if (c.mipsLoc >= 0) gl.Uniform1i(c.mipsLoc, GLint(levels));
+            }
         }
     }
 
@@ -2066,10 +2181,93 @@ private:
         applyRenderTargets();
         applyInputLayout();
         applyVertexBuffers();
-        bindStageTextures(p->src.vsCombos, vs_);
-        if (p->src.hasGs) bindStageTextures(p->src.gsCombos, gs_);
-        bindStageTextures(p->src.psCombos, ps_);
+        bindStageTextures(p->gl, p->src.vsCombos, vs_);
+        if (p->src.hasGs) bindStageTextures(p->gl, p->src.gsCombos, gs_);
+        bindStageTextures(p->gl, p->src.psCombos, ps_);
         return true;
+    }
+
+    // ---- query bookkeeping. GL allows one active query per target, D3D10 any number of overlapping ones: a GL
+    // query covers a "segment", and every D3D query sums the segments issued while it was active.
+    struct Query;                                           // defined below; collect() takes it by reference
+    struct Segment { GLuint id = 0; bool ready = false; GLuint value = 0; };
+    using SegmentPtr = std::shared_ptr<Segment>;
+    SegmentPtr newSegment() {
+        SegmentPtr s(new Segment(), [this](Segment* p) { gl.DeleteQueries(1, &p->id); delete p; });
+        gl.GenQueries(1, &s->id);
+        return s;
+    }
+    void restartOcclusion() {
+        if (occSegment_) { gl.EndQuery(GL_ANY_SAMPLES_PASSED); occSegment_.reset(); }
+        if (activeOcc_.empty()) return;
+        occSegment_ = newSegment();
+        gl.BeginQuery(GL_ANY_SAMPLES_PASSED, occSegment_->id);
+        for (Handle h : activeOcc_)
+            if (Query* q = find(queries_, h)) { collect(*q, false); q->segments.push_back(occSegment_); }
+    }
+    bool deactivate(Handle h) {
+        Query* q = find(queries_, h);
+        if (!q || !q->active) return false;
+        q->active = false;
+        std::vector<Handle>& v = q->type == QUERY_PIPELINE_STATISTICS ? activeStats_ : activeOcc_;
+        v.erase(std::remove(v.begin(), v.end(), h), v.end());
+        return true;
+    }
+    // Folds finished segments into q.acc, oldest first. true = none left.
+    bool collect(Query& q, bool wait) {
+        size_t n = 0;
+        for (; n < q.segments.size(); n++) {
+            Segment& s = *q.segments[n];
+            if (!s.ready) {
+                if (&s == occSegment_.get()) break;                 // still running
+                GLuint avail = 0;
+                if (!wait) { gl.GetQueryObjectuiv(s.id, GL_QUERY_RESULT_AVAILABLE, &avail); if (!avail) break; }
+                gl.GetQueryObjectuiv(s.id, GL_QUERY_RESULT, &s.value);
+                s.ready = true;
+            }
+            q.acc += s.value;
+        }
+        q.segments.erase(q.segments.begin(), q.segments.begin() + std::ptrdiff_t(n));
+        return q.segments.empty();
+    }
+    bool predicatedOut() {
+        Query* q = find(queries_, predQuery_);
+        if (!q || !q->issued) return false;
+        if (!q->segments.empty()) { gl.Flush(); collect(*q, true); }
+        return (q->acc != 0) == predValue_;
+    }
+    uint64_t primitiveCount(uint64_t n) const {
+        switch (topo_) {
+        case TOPO_POINTLIST:         return n;
+        case TOPO_LINELIST:          return n / 2;
+        case TOPO_LINESTRIP:         return n >= 2 ? n - 1 : 0;
+        case TOPO_TRIANGLESTRIP:     return n >= 3 ? n - 2 : 0;
+        case TOPO_LINELIST_ADJ:      return n / 4;
+        case TOPO_LINESTRIP_ADJ:     return n >= 4 ? n - 3 : 0;
+        case TOPO_TRIANGLELIST_ADJ:  return n / 6;
+        case TOPO_TRIANGLESTRIP_ADJ: return n >= 6 ? (n - 4) / 2 : 0;
+        default:                     return n / 3;
+        }
+    }
+    // Every draw goes through here: statistics counters, then the GL call (unless the sample mask kills it).
+    template <class F> void submit(uint32_t vertices, uint32_t instances, F&& draw) {
+        const bool counting = !activeStats_.empty() && vertices && instances;
+        const bool hasGs = gs_.shader != 0;
+        if (counting) {
+            const uint64_t prims = primitiveCount(vertices) * instances;
+            stats_.iaVertices += uint64_t(vertices) * instances;
+            stats_.iaPrimitives += prims;
+            if (hasGs) stats_.gsInvocations += prims;
+            else       stats_.cInvocations += prims;
+        }
+        if (singleSampleMaskedOut()) return;
+        if (!counting || !hasGs) { draw(); return; }
+        SegmentPtr s = newSegment();
+        gl.BeginQuery(GL_PRIMITIVES_GENERATED, s->id);
+        draw();
+        gl.EndQuery(GL_PRIMITIVES_GENERATED);
+        for (Handle h : activeStats_)
+            if (Query* q = find(queries_, h)) { collect(*q, false); q->segments.push_back(s); }
     }
 
     Handle nextId_ = 1;
@@ -2088,8 +2286,19 @@ private:
     std::unique_ptr<DesktopToAstc> toAstc_;
     std::unique_ptr<BcSnormTranscoder> snorm_;
 
-    struct Query { uint32_t type = 0; GLuint id = 0; GLsync sync = nullptr; bool issued = false; int disjoint = 0; };
+    struct Query {
+        uint32_t type = 0; GLuint id = 0; GLsync sync = nullptr; bool issued = false; int disjoint = 0;
+        bool active = false;                                // between Begin and End
+        uint64_t acc = 0;                                   // sum of the collected segments
+        std::vector<std::shared_ptr<struct Segment>> segments;
+        QueryDataPipelineStatistics stats = {};             // active: counters at Begin; ended: the deltas
+    };
     std::unordered_map<Handle, Query> queries_;
+    std::vector<Handle> activeOcc_, activeStats_;
+    std::shared_ptr<struct Segment> occSegment_;
+    QueryDataPipelineStatistics stats_ = {};                // running totals (counted while a statistics query is active)
+    Handle predQuery_ = 0;
+    bool predValue_ = false;
 
     // ---- capability probing -------------------------------------------------------------------
     DeviceCaps caps_;

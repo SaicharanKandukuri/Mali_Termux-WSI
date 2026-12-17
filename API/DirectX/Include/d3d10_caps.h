@@ -183,8 +183,6 @@ inline D3D10Report BuildD3D10Report(Device& dev) {
         "stream output (D3D10_BIND_STREAM_OUTPUT, SOSetTargets, DrawAuto)",
         "SV_ViewportArrayIndex / more than one viewport",
         "multisampled Texture2D arrays",
-        "pipeline statistics and occlusion predicate queries beyond what Query supports",
-        "Texture1D / Texture1D arrays",
         "buffer shader resource views (Buffer<T>)",
         "norm16 formats: no mip filtering, clamp-to-edge only, no render target yet",
         "TextureCubeArray and the other SM4.1 sample operations (D3D10.1)",

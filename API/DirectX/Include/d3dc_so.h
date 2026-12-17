@@ -28,13 +28,21 @@ enum { D3DC_USAGE_DEFAULT = 0, D3DC_USAGE_IMMUTABLE = 1, D3DC_USAGE_DYNAMIC = 2,
 enum { D3DC_MAP_READ = 1, D3DC_MAP_WRITE = 2, D3DC_MAP_READ_WRITE = 3, D3DC_MAP_WRITE_DISCARD = 4, D3DC_MAP_WRITE_NO_OVERWRITE = 5 };
 /* query types */
 enum { D3DC_QUERY_EVENT = 0, D3DC_QUERY_OCCLUSION = 1, D3DC_QUERY_TIMESTAMP = 2, D3DC_QUERY_TIMESTAMP_DISJOINT = 3,
-       D3DC_QUERY_OCCLUSION_PREDICATE = 5 };
+       D3DC_QUERY_PIPELINE_STATISTICS = 4, D3DC_QUERY_OCCLUSION_PREDICATE = 5 };
+typedef struct d3dc_pipeline_statistics {            /* data of D3DC_QUERY_PIPELINE_STATISTICS */
+    uint64_t ia_vertices, ia_primitives, vs_invocations, gs_invocations, gs_primitives, c_invocations, c_primitives, ps_invocations;
+} d3dc_pipeline_statistics;
 /* D3D10_APPEND_ALIGNED_ELEMENT */
 #define D3DC_APPEND_ALIGNED 0xFFFFFFFFu
 /* feature levels */
 enum { D3DC_FEATURE_LEVEL_NONE = 0, D3DC_FEATURE_LEVEL_10_0 = 0xa000, D3DC_FEATURE_LEVEL_10_1 = 0xa100 };
 
 typedef struct d3dc_buffer_desc    { uint32_t byte_width, bind_flags; int32_t dynamic; } d3dc_buffer_desc;
+typedef struct d3dc_texture1d_desc {
+    uint32_t width, mip_levels /* 0 = full chain */, array_size;
+    int32_t  array_view;                 /* shaders declare Texture1DArray (needed when array_size == 1) */
+    uint32_t format, bind_flags, usage;
+} d3dc_texture1d_desc;
 typedef struct d3dc_texture2d_desc {
     uint32_t width, height, mip_levels /* 0 = full chain */, array_size;
     int32_t  cube;                       /* array_size must be 6, width == height */
@@ -121,6 +129,7 @@ void d3dc_blend_desc_default(d3dc_blend_desc*);
 /* ---- resources (init may be NULL; otherwise one entry per subresource) ---- */
 d3dc_handle d3dc_create_buffer(d3dc_device, const d3dc_buffer_desc*, const void* init_data);
 int         d3dc_update_buffer(d3dc_device, d3dc_handle buf, uint32_t offset, const void* data, uint32_t size);
+d3dc_handle d3dc_create_texture1d(d3dc_device, const d3dc_texture1d_desc*, const d3dc_subresource_data* init);
 d3dc_handle d3dc_create_texture2d(d3dc_device, const d3dc_texture2d_desc*, const d3dc_subresource_data* init);
 d3dc_handle d3dc_create_texture3d(d3dc_device, const d3dc_texture3d_desc*, const d3dc_subresource_data* init);
 d3dc_handle d3dc_create_srv(d3dc_device, d3dc_handle tex, uint32_t most_detailed_mip, uint32_t mip_levels, uint32_t first_slice, uint32_t slice_count);
@@ -197,6 +206,7 @@ d3dc_handle d3dc_create_query(d3dc_device, uint32_t query_type);
 void        d3dc_destroy_query(d3dc_device, d3dc_handle);
 void        d3dc_query_begin(d3dc_device, d3dc_handle);
 void        d3dc_query_end(d3dc_device, d3dc_handle);
+void        d3dc_set_predication(d3dc_device, d3dc_handle predicate /* 0 = off */, int predicate_value);
 int         d3dc_query_get_data(d3dc_device, d3dc_handle, void* data, uint32_t size, int flush);   /* Device::QueryGetData: 1 ready, 0 not ready, -1 invalid/unissued */
 
 #ifdef __cplusplus

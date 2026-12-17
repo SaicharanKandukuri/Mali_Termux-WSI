@@ -190,6 +190,14 @@ D3DC_API int d3dc_update_buffer(d3dc_device h, d3dc_handle buf, uint32_t off, co
     return h && data && dev(h)->UpdateBuffer(buf, off, data, size) ? 1 : 0;
 }
 
+D3DC_API d3dc_handle d3dc_create_texture1d(d3dc_device h, const d3dc_texture1d_desc* d, const d3dc_subresource_data* init) {
+    if (!h || !d) return 0;
+    d3dc::Texture1DDesc t;
+    t.width = d->width; t.mipLevels = d->mip_levels; t.arraySize = d->array_size ? d->array_size : 1;
+    t.arrayView = d->array_view != 0; t.format = fmt(d->format); t.bindFlags = d->bind_flags; t.usage = d->usage;
+    return dev(h)->CreateTexture1D(t, sub(init));
+}
+
 D3DC_API d3dc_handle d3dc_create_texture2d(d3dc_device h, const d3dc_texture2d_desc* d, const d3dc_subresource_data* init) {
     if (!h || !d) return 0;
     d3dc::Texture2DDesc t;
@@ -389,6 +397,7 @@ D3DC_API void d3dc_finish(d3dc_device h) { if (h) dev(h)->gl.Finish(); }
 D3DC_API d3dc_handle d3dc_create_query(d3dc_device h, uint32_t type) { return h ? dev(h)->CreateQuery(type) : 0; }
 D3DC_API void d3dc_destroy_query(d3dc_device h, d3dc_handle q) { if (h) dev(h)->DestroyQuery(q); }
 D3DC_API void d3dc_query_begin(d3dc_device h, d3dc_handle q) { if (h) dev(h)->QueryBegin(q); }
+D3DC_API void d3dc_set_predication(d3dc_device h, d3dc_handle q, int v) { if (h) dev(h)->SetPredication(q, v != 0); }
 D3DC_API void d3dc_query_end(d3dc_device h, d3dc_handle q) { if (h) dev(h)->QueryEnd(q); }
 D3DC_API int d3dc_query_get_data(d3dc_device h, d3dc_handle q, void* data, uint32_t size, int flush) {
     return h ? dev(h)->QueryGetData(q, data, size, flush != 0) : -1;

@@ -23,6 +23,7 @@
 #pragma once
 
 #include "shader_xlat.h"
+#include "d3d_1d_xlat.h"       // Texture1D call fixes, resinfo mip count
 #include "d3d_clip_emul.h"
 #include "d3d_snorm_xlat.h"     // norm16 emulated SRVs: isampler2D / usampler2D + manual filtering
 
@@ -53,6 +54,8 @@ struct XlatCombo {
     unsigned texSlot = 0;                // D3D t<N>
     unsigned samplerSlot = kNoSampler;   // D3D s<N> or kNoSampler
     unsigned unit = 0;                   // GL texture unit (bind the SRV's texture and the sampler object here)
+    std::string mipsUniform;             // != "": uniform that receives the SRV's mip count (resinfo)
+    mutable int mipsLoc = -2;            // cached location (-2 = not looked up yet)
 };
 
 struct XlatShader {                      // result of the per-shader step (cache this)
@@ -269,8 +272,11 @@ inline bool xlatEmit(const XlatShader& sh, const XlatOptions& xo, const std::map
     spvc_compiler comp = nullptr;
     spvc_compiler_options opts = nullptr;
     const char* out = nullptr;
+    std::vector<uint32_t> spirv = sh.spirv;
+    XlatImageInfo images;
+    xlatScanImages(spirv, images);
     bool ok =
-        spvc_context_parse_spirv(ctx, reinterpret_cast<const SpvId*>(sh.spirv.data()), sh.spirv.size(), &ir) == SPVC_SUCCESS &&
+        spvc_context_parse_spirv(ctx, reinterpret_cast<const SpvId*>(spirv.data()), spirv.size(), &ir) == SPVC_SUCCESS &&
         spvc_context_create_compiler(ctx, SPVC_BACKEND_GLSL, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &comp) == SPVC_SUCCESS &&
         spvc_compiler_create_compiler_options(comp, &opts) == SPVC_SUCCESS;
     if (ok) {
@@ -334,6 +340,7 @@ inline bool xlatEmit(const XlatShader& sh, const XlatOptions& xo, const std::map
                 std::string nm = std::string(kTag[s]) + "_T" + std::to_string(c.texSlot) +
                                  (c.samplerSlot == kNoSampler ? "_load" : "_S" + std::to_string(c.samplerSlot));
                 spvc_compiler_set_name(comp, arr[k].combined_id, nm.c_str());
+                if (images.levels.count(c.texSlot)) c.mipsUniform = std::string("d3d_mips_") + kTag[s] + "_T" + std::to_string(c.texSlot);
                 combos.push_back(c);
             }
         }
@@ -341,6 +348,16 @@ inline bool xlatEmit(const XlatShader& sh, const XlatOptions& xo, const std::map
     }
     if (ok && out) essl = out;
     spvc_context_destroy(ctx);
+    if (ok && out) {
+        for (const XlatCombo& c : combos) {
+            const bool array = images.tex1dArray.count(c.texSlot) != 0;
+            if (array || images.tex1d.count(c.texSlot))
+                xlatPatch1dCalls(essl, std::string(kTag[s]) + "_T" + std::to_string(c.texSlot) +
+                                 (c.samplerSlot == kNoSampler ? "_load" : "_S" + std::to_string(c.samplerSlot)), array);
+        }
+        for (unsigned slot : images.levels)
+            xlatPatchMips(essl, slot, std::string("d3d_mips_") + kTag[s] + "_T" + std::to_string(slot));
+    }
     return ok && out;
 }
 

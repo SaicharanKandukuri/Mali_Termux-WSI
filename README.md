@@ -81,6 +81,7 @@ To run this WSI shim and achieve hardware acceleration, your device and environm
 - [DRM](#drm)
 - [OpenCL](#opencl)
 - [OpenVG](#openvg)
+- [DirectX](#directx)
 - [VA-API driver](#va-api-driver)
 - [Roadmap](#roadmap)
 - [Notes from Arm engineers](#notes-from-arm-engineers)
@@ -101,6 +102,7 @@ To run this WSI shim and achieve hardware acceleration, your device and environm
 | EGL | `API/EGL` | `libEGL.so.1` | EGL over the Mali blob: X11, XCB, Wayland, GBM, surfaceless; zero-copy AHB + DRI3 / linux-dmabuf |
 | OpenCL | `API/CL` | `libOpenCL.so` | Trampolines to the Mali OpenCL driver, no ICD loader |
 | OpenVG | `API/VG` | `libOpenVG.so.1` | OpenVG 1.1 subset over GLES 3.0: paths, strokes, gradients, VGU |
+| DirectX | `API/DirectX` | `libd3dc10.so` | D3D10 device over GLES 3.1/3.2 with a flat C API: DXBC via vkd3d-shader + SPIRV-Cross, BCn via ASTC (early, no COM layer yet) |
 
 Repository layout:
 
@@ -115,6 +117,7 @@ Repository layout:
     API/EGL/GBM/       GBM over AHardwareBuffer
     API/CL/  OpenCL shim (trampolines to the Mali driver)
     API/VG/            OpenVG + VGU shim over GLES 3.0
+    API/DirectX/       D3D10 device over GLES (libd3dc10.so, C API)
     API/drm/           Kernel-less DRM/KMS emulation
     API/dri/           VA-API driver (MediaCodec backend)
     src/               Bundled third-party code (libtess2, GLFW headers, bcdec, OpenVG headers)
@@ -127,7 +130,7 @@ When using X11 with `-glamor` (`termux-x11 ... -glamor`), run GL/GLES apps with 
 ## Building
 
     make               # build everything into build/
-    make vulkan        # or: glfw, glu, glut, gles, gles1, drm, dri, egl, gl, cl, vg, vginfo
+    make vulkan        # or: glfw, glu, glut, gles, gles1, drm, dri, egl, gl, cl, vg, vginfo, d3d
     make clean
 
 Run an application against the freshly built libraries:
@@ -1188,6 +1191,148 @@ Not implemented: `VG_NDS_paint_generation` and `VG_NDS_projective_geometry`.
 - One context per process.
 
 
+## DirectX
+
+Path: `API/DirectX`
+
+A native D3D10-style device on top of GLES 3.1/3.2, built as `libd3dc10.so`.
+It is plain C++ (no COM, no Windows headers) with a flat C API on top, so a
+later COM / PE layer (for Wine and Hangover) can wrap the calls one to one.
+Handles are 32-bit integers (0 = invalid), so they can cross a PE ↔ unixlib
+boundary unchanged.
+
+Status: early. The library builds and exports the whole API; there is no test
+suite yet and no `d3d10.dll` / COM layer, so Windows applications cannot use it
+directly.
+
+### Layout
+
+- `Scripts/d3dc_so.cpp` – the C API (`d3dc_*`) over `d3dc::Device`
+- `Include/d3dc_so.h` – public C header, the only file an application needs
+- `Include/d3d_core.h` – the device: resources, views, states, draws, queries
+- `Include/d3d10_caps.h` – feature level, adapter identity, limits, report
+- `Include/d3d_format_map.h` – DXGI format → GL format table
+- `Include/shader_xlat.h`, `Include/d3d_shader_xlat.h` – DXBC → SPIR-V → ESSL
+- `Include/d3d_clip_emul.h`, `Include/d3d_snorm_xlat.h` – shader rewrites
+  (clip space, norm16 formats)
+- `Include/gles_ctx.h` – EGL pbuffer context and GL function loader
+
+### Dependencies
+
+    pkg install clang make binutils spirv-cross
+
+- **vkd3d-shader** (library and headers, same version): DXBC → SPIR-V. It is
+  LGPL-2.1+ and is linked dynamically; it is not bundled. To use a local build:
+
+      make d3d VKD3D_LIBS="-L$HOME/vkd3d-2.1/build/.libs -lvkd3d-shader -Wl,-rpath,$HOME/vkd3d-2.1/build/.libs"
+
+- **SPIRV-Cross** C API (system package, same `SPV_LIBS` as the OpenGL shim):
+  SPIR-V → GLSL ES.
+- Headers: `dxgiformat.h` from mingw-w64 (`src/mingw-w64/Include`),
+  `vkd3d_shader.h` (`src/vkd3d/Include`), plus `gl_desktop_astc.h`,
+  `gl_bc_snorm.h` and `decal_depth_bias.h` from this repository.
+
+### Build
+
+    make d3d               # build/libd3dc10.so
+
+### Usage
+
+The API is declared in `d3dc_so.h`; link with `-ld3dc10` (or `dlopen`).
+
+    #include "d3dc_so.h"
+
+    d3dc_device dev = d3dc_create();       /* own EGL context if none is current */
+    d3dc_report(dev);                      /* prints the D3D10 caps report */
+    /* ... d3dc_create_buffer, d3dc_create_texture2d, d3dc_draw ... */
+    d3dc_destroy(dev);
+
+The API covers: device and caps (`d3dc_get_info`, `d3dc_format_support`,
+`d3dc_check_multisample_quality_levels`), buffers, Texture2D/3D/cube, SRV/RTV/DSV,
+samplers, VS/GS/PS from DXBC, input layouts, rasterizer / depth-stencil / blend
+states, the IA/VS/GS/PS/RS/OM binding calls, clears, the four draw calls,
+`d3dc_update_subresource`, `d3dc_map`, copy, resolve, `d3dc_generate_mips`,
+`d3dc_present`, `d3dc_readback_texture` and queries. Numeric values of all
+enums and flags are the D3D10 ones. `d3dc_*_desc_default()` fills a descriptor
+with the D3D10 defaults; a zeroed descriptor is not the default.
+
+### Context
+
+A GLES context must be current on the calling thread for every call. If one
+already is, `d3dc_create()` uses it and leaves it alone. If not, it creates its
+own (EGL pbuffer, ES 3.2 with a fallback to 3.1) and makes it current;
+`d3dc_destroy()` then destroys it. `d3dc_create_ex(minor, w, h)` chooses the ES
+version and the pbuffer size (the size of the default framebuffer).
+`d3dc_make_current()` / `d3dc_release_current()` move an own context between
+threads. The device is not thread safe. Geometry shaders need ES 3.2.
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `D3D10_FEATURE_LEVEL` | `10_0` (default) or `10_1`: the feature level that is claimed |
+| `D3D10_VRAM_MB` | dedicated video memory reported to applications, in MB |
+
+### How it works
+
+- **Shaders:** DXBC goes through vkd3d-shader to SPIR-V once per shader, with
+  explicit bindings. The VS [+ GS] + PS combination is then turned into ESSL by
+  SPIRV-Cross once per combination, and cached.
+- **BCn textures:** BC1-BC5 and BC7 are transcoded on the GPU to ASTC 4×4,
+  per mip level. BC4/BC5_SNORM use native `R8_SNORM` / `RG8_SNORM`.
+- **Norm16 formats** (`R16`, `RG16`, `RGBA16` UNORM / SNORM) are emulated with
+  integer textures and manual filtering in the shader.
+- **Dual-source blending** (`SRC1_*`) is emulated in the pixel shader with
+  framebuffer fetch. Without it, the blend factor falls back to `ONE` and a
+  message is logged.
+- **Depth bias clamp:** ES has no `polygon_offset_clamp`; an approximation is
+  available through `d3dc_set_depth_bias_clamp_emulation()`.
+- **Clip space:** the D3D clip space is converted to GL's in the generated
+  vertex and geometry shaders.
+- **MSAA:** multisampled Texture2D, resolve with `glBlitFramebuffer`.
+  `Texture2DMS.Load` needs `ps_4_1`, as SM4.0 only allows a literal sample index.
+- **Queries:** occlusion and timestamp, the latter through
+  `GL_EXT_disjoint_timer_query` (nanosecond ticks).
+- **Feature level:** 10_0 is claimed even when a requirement is not met, since
+  most applications only test the level. `d3dc_report()` and `d3dc_get_info()`
+  list the gaps, and `honest_level` is what the measurements alone allow. 10_1
+  is only claimed when `D3D10_FEATURE_LEVEL=10_1` is set.
+
+### Limitations
+
+- A C API, not the COM `d3d10.dll` ABI. No DXGI, swap chain or window handling:
+  `d3dc_present` blits a back buffer into framebuffer 0 of the current surface.
+- No stream output, `SV_ViewportArrayIndex`, multisampled arrays, pipeline
+  statistics, 1D textures or buffer SRVs.
+- Depth formats in Texture3D are not supported.
+- An SRV covers a mip range but all array slices (GLES has no texture views).
+  An RTV/DSV covers one slice or all slices of an array, not a partial range.
+- BCn textures are sampled only (never render targets), partial updates are
+  refused, and they cannot be mapped for reading. BCn in 3D needs
+  `GL_KHR_texture_compression_astc_sliced_3d`, except BC4/BC5_SNORM.
+- Emulated norm16 textures can only be point sampled or `Load()`ed.
+- Depth bias clamp is an approximation.
+- Resources (buffers, textures, views, shaders, states) have no destroy call
+  yet; they are freed with the device. Only queries can be destroyed.
+
+### Build vkd3d-shader from source
+
+**build vkd3d:** (I suggest at `$HOME` or `~/`)
+```bash
+wget https://dl.winehq.org/vkd3d/source/vkd3d-2.1.tar.xz
+tar -xf vkd3d-2.1.tar.xz
+cd vkd3d-2.1 && mkdir -p build && cd build
+../configure --prefix=$PREFIX --disable-static --without-ncurses
+make -j4 vkd3d_version.h include/private/vkd3d_version.h
+make -j4 libvkd3d-shader.la
+```
+The library is at `vkd3d-2.1/build/.libs/libvkd3d-shader.so`.
+
+**For makefile:**
+```bash
+make d3d VKD3D_LIBS="-L$HOME/vkd3d-2.1/build/.libs -lvkd3d-shader -Wl,-rpath,$HOME/vkd3d-2.1/build/.libs"
+```
+
 ## Roadmap
 
 - real implementations for the OpenGL 4.6 extensions that are only advertised
@@ -1195,6 +1340,7 @@ Not implemented: `VG_NDS_paint_generation` and `VG_NDS_projective_geometry`.
 - and much more!
 - hook ASTC → BCn into the upload path (optional per-texture block cache)
 - OpenVG: `BW_1`/`A_1`/`A_4` formats, gamma-correct filters, the NDS extensions, anti-aliasing
+- DirectX: tests, resource destroy calls, stream output, `SV_ViewportArrayIndex`, the COM / DXGI layer
 
 ## Notes from Arm engineers
 
@@ -1707,3 +1853,10 @@ VA-API applications (mpv, ffmpeg, ...) use the phone's hardware decoder.
 - [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) – not bundled;
   linked from the system package by the OpenGL shim for SPIR-V → GLSL ES
   conversion. See its repository for the license.
+- [vkd3d](https://gitlab.winehq.org/wine/vkd3d) – `vkd3d-shader`, LGPL-2.1+. Not
+  bundled: only the headers in `src/vkd3d/Include` are used at build time, and
+  the library is linked dynamically by `libd3dc10.so`. Keep it as a separate
+  shared library so that it can be replaced.
+  For build instructions, see [vkd3d build](#build-vkd3d-shader-from-source).
+- `src/mingw-w64` – mingw-w64 headers (`dxgiformat.h`), used for DXGI format
+  values. See the license notices in the headers.

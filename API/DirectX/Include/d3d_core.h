@@ -106,6 +106,7 @@ enum FormatSupportFlag : uint32_t {
 struct DeviceCaps {
     bool floatBlend = false;     // blending into R32F / RG32F / RGBA32F render targets
     bool floatLinear = false;    // linear filtering of 32-bit float textures (OES_texture_float_linear)
+    bool astc3d = false;         // ASTC 4x4 storage on GL_TEXTURE_3D (needed for BC1-5/7 UNORM volume textures)
 };
 
 using Handle = uint32_t;   // 0 = invalid
@@ -1206,7 +1207,10 @@ public:
         if (!bc && !depth && vertexFormat(f, vf)) s |= FS_IA_VERTEX_BUFFER;
         if (f == DXGI_FORMAT_R16_UINT || f == DXGI_FORMAT_R32_UINT) s |= FS_IA_INDEX_BUFFER;
         if (!depth) s |= FS_TEXTURECUBE;
-        if (!bc && !depth) s |= FS_TEXTURE3D;
+        // BC4/5_SNORM are native R8/RG8_SNORM; other BCn need ASTC sliced 3D (same rule as CreateTexture3D)
+        DtFormat dt = DT_BC1;
+        const bool bc3d = bc && dxgiToDt(f, dt) && ((fi->flags & FF_BC_SNORM) || caps_.astc3d);
+        if (!depth && (!bc || bc3d)) s |= FS_TEXTURE3D;
         if (typeless) return s | FS_CAST_WITHIN_BIT_LAYOUT;
         if (dsv) {
             s |= FS_DEPTH_STENCIL;
@@ -2121,10 +2125,25 @@ private:
         return n > 0 ? uint32_t(counts[0]) : (fi.flags & (FF_RENDER | FF_DEPTH) ? 1u : 0u);
     }
 
+    bool probeAstc3d() {
+        GLint prev = 0;
+        gl.GetIntegerv(0x806A /* GL_TEXTURE_BINDING_3D */, &prev);
+        while (gl.GetError() != GL_NO_ERROR) {}
+        GLuint tex = 0;
+        gl.GenTextures(1, &tex);
+        gl.BindTexture(GL_TEXTURE_3D, tex);
+        gl.TexStorage3D(GL_TEXTURE_3D, 1, GL_COMPRESSED_RGBA_ASTC_4x4_KHR, 4, 4, 4);
+        const bool ok = gl.GetError() == GL_NO_ERROR;
+        gl.BindTexture(GL_TEXTURE_3D, GLuint(prev));
+        gl.DeleteTextures(1, &tex);
+        return ok;
+    }
+
     void probeCaps() {
         if (capsProbed_) return;
         capsProbed_ = true;
         caps_.floatBlend = probeFloatBlend();
+        caps_.astc3d = probeAstc3d();
         caps_.floatLinear = probeFloatLinear();
         log("caps probe: float_blend=%s float_linear=%s", caps_.floatBlend ? "yes" : "no", caps_.floatLinear ? "yes" : "no");
     }

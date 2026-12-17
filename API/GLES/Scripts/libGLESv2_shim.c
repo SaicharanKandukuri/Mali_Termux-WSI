@@ -1064,6 +1064,10 @@ static void wsi_swap(void) {
     g_current_slot = (k + 1) % NUM_BUF;
 }
 
+#ifdef GLX_SHIM_BUILD
+void glx_bind_image_texture_hook(unsigned, unsigned, int, unsigned char, int, unsigned, unsigned);
+#endif
+
 __attribute__((constructor))
 static void gles_shim_init(void) {
     G_mali = mali_sphal_load(MALI_SPHAL_DEFAULT);
@@ -1072,6 +1076,9 @@ static void gles_shim_init(void) {
 #define X(n) p_##n = dlsym(G_mali, #n);
 #include "../Include/gles_list.h"
 #undef X
+#ifdef GLX_SHIM_BUILD
+    p_glBindImageTexture = (void*)glx_bind_image_texture_hook;
+#endif
     essl_install_hooks();
 
     *(void**)&real_bind                  = dlsym(G_mali, "glBindFramebuffer");

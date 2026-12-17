@@ -66,11 +66,13 @@ static void cd_restore(unsigned prog) {
     for (int i = 0; i < k; i++) {
         RP(glDetachShader, F_uiui)(prog, c[i]);
         RP(glAttachShader, F_uiui)(prog, o[i]);
-        RP(glDeleteShader, F_ui)(c[i]);
+        glDeleteShader(c[i]);
     }
 }
 
 GLC void glAttachShader(unsigned prog, unsigned sh) {
+    sh_life_attach(prog, sh);
+    int do_mali = cm_note_attach(prog, sh);
     pthread_mutex_lock(&sh_mu);
     cd_prog* P = cd_prog_get(prog);
     if (P) {
@@ -79,12 +81,15 @@ GLC void glAttachShader(unsigned prog, unsigned sh) {
         if (!dup && P->n < CD_MAXSH) P->att[P->n++] = sh;
     }
     pthread_mutex_unlock(&sh_mu);
-    RP(glAttachShader, F_uiui)(prog, sh);
+    if (do_mali) RP(glAttachShader, F_uiui)(prog, sh);
     dsb_on_attach(prog, sh);
 }
 
 GLC void glDetachShader(unsigned prog, unsigned sh) {
+    sh_life_detach(prog, sh);
+    cm_restore(prog);
     cd_restore(prog);
+    cm_note_detach(prog, sh);
     pthread_mutex_lock(&sh_mu);
     if (prog < cd_pr_cap) {
         cd_prog* P = &cd_pr[prog];
@@ -100,11 +105,13 @@ GLC void glDetachShader(unsigned prog, unsigned sh) {
 }
 
 GLC void glLinkProgram(unsigned prog) {
+    double pf_l0 = pf_on() ? pf_now_ms() : 0.0;
     unsigned att[CD_MAXSH];
     int cdn[CD_MAXSH], na = 0, N = 0;
 
     df_prepare(prog);                                    /* merge deferred shaders */
     cd_restore(prog);                                    /* relink: start from the application's shaders */
+    cm_prepare(prog);                                    /* merge multiple compute shader objects */
     pthread_mutex_lock(&sh_mu);
     if (prog < cd_pr_cap) {
         cd_prog* P = &cd_pr[prog];
@@ -144,7 +151,7 @@ GLC void glLinkProgram(unsigned prog) {
             free(t2);
             if (!ok) {
                 if (gl_emul_debug_enabled()) fprintf(stderr, "[clipdist] fragment shader clone %u fails to compile: no clipping\n", att[i]);
-                RP(glDeleteShader, F_ui)(ns);
+                glDeleteShader(ns);
                 continue;
             }
             RP(glDetachShader, F_uiui)(prog, att[i]);
@@ -156,10 +163,17 @@ GLC void glLinkProgram(unsigned prog) {
         }
         if (gl_emul_debug_enabled()) fprintf(stderr, "[clipdist] program %u: %d clip distances emulated\n", prog, N);
     }
+    double pf_l1 = pf_on() ? pf_now_ms() : 0.0;
+    double pf_r0 = pf_now_ms();
     RP(glLinkProgram, F_ui)(prog);
+    double pf_l2 = pf_now_ms();
+    img_program_linked(prog);
+    mrt_link_program(prog);
     xs_reset_program(prog);
     cc_forget(prog);
     if (prog == cc_prog) cc_apply();
     dsb_on_link(prog);
+    if (pf_on()) fprintf(stderr, "[prof] L prog=%u tot=%.2f pre=%.2f drvlink=%.2f post=%.2f rss=%ld\n",
+                         prog, pf_now_ms() - pf_l0, pf_l1 - pf_l0, pf_l2 - pf_l1, pf_now_ms() - pf_l2, pf_rss_kb());
 }
 

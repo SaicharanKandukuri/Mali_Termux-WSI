@@ -137,7 +137,6 @@ STUB(glGetActiveSubroutineUniformiv)
 STUB(glGetActiveSubroutineUniformName)
 STUB(glGetActiveSubroutineName)
 /* texture views / clear texture (needs a texture target+format lookup; not implemented) */
-STUB(glTextureView)
 STUB(glClearTexImage)
 STUB(glClearTexSubImage)
 /* ARB_robustness n-variants with a no-op backing function */

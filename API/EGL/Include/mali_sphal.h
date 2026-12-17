@@ -22,8 +22,29 @@ static inline int mali_debug_enabled(void) {
     return (env_gl && env_gl[0] != '0') || (env_mali && env_mali[0] != '0');
 }
 
+static inline void mali_sphal_preload_deps(const int debug) {
+    /* Android 13+ sphal namespace does not resolve libbinder_ndk.so needed by
+     * libui.so (pulled in by the Mali GLES driver) unless it is already
+     * loaded in the process.  Preload it globally; harmless if already
+     * present or absent on older releases. */
+    static const char* const deps[] = {
+        "/system/lib64/libbinder_ndk.so",
+        "/system/lib64/libbase.so",
+        "/system/lib64/libutils.so",
+        "/system/lib64/libcutils.so",
+        NULL
+    };
+    for (int i = 0; deps[i]; i++) {
+        void* h = dlopen(deps[i], RTLD_NOW | RTLD_GLOBAL);
+        if (debug) fprintf(stderr, "[shim] preload %s -> %p%s\n", deps[i], h,
+                           h ? "" : dlerror());
+        (void)h;
+    }
+}
+
 static inline void* mali_sphal_load(const char* path) {
     const int debug = mali_debug_enabled();
+    mali_sphal_preload_deps(debug);
 
     {
         const char* drv = getenv("MALI_DRIVER");

@@ -37,6 +37,9 @@
 #define glBlendEquationSeparate    glx_ovr_glBlendEquationSeparate
 #define glBlendColor               glx_ovr_glBlendColor
 #define glUseProgram               glx_ovr_glUseProgram
+#define glUniform1i                glx_ovr_glUniform1i
+#define glUniform1iv               glx_ovr_glUniform1iv
+#define glGetUniformLocation       glx_ovr_glGetUniformLocation
 #define glDeleteProgram            glx_ovr_glDeleteProgram
 
 #define glNormal3f                 glx_ovr_glNormal3f
@@ -71,6 +74,7 @@
 #define glFlush                    glx_ovr_glFlush
 #define glFinish                   glx_ovr_glFinish
 #define glCompileShader            glx_ovr_glCompileShader
+#define glDeleteShader             glx_ovr_glDeleteShader
 #define glTexParameteri            glx_ovr_glTexParameteri
 #define glTexParameterf            glx_ovr_glTexParameterf
 #define glTexParameteriv           glx_ovr_glTexParameteriv
@@ -109,6 +113,8 @@
 #define glDrawArraysIndirect      glx_ovr_glDrawArraysIndirect
 #define glDrawElementsIndirect    glx_ovr_glDrawElementsIndirect
 #define glDrawElementsBaseVertex  glx_ovr_glDrawElementsBaseVertex
+#define glDispatchCompute         glx_ovr_glDispatchCompute
+#define glDispatchComputeIndirect glx_ovr_glDispatchComputeIndirect
 
 #include "libGLESv2_shim.c"
 
@@ -136,6 +142,8 @@
 #undef glDrawElements
 #undef glDrawArrays
 #undef glDrawElementsBaseVertex
+#undef glDispatchCompute
+#undef glDispatchComputeIndirect
 #undef glDrawElementsIndirect
 #undef glDrawArraysIndirect
 #undef glDrawElementsInstanced
@@ -152,6 +160,7 @@
 #undef glTexParameterf
 #undef glTexParameteri
 #undef glCompileShader
+#undef glDeleteShader
 #undef glFinish
 #undef glFlush
 #undef glCompressedTexSubImage3D
@@ -185,6 +194,9 @@
 #undef glNormal3f
 #undef glDeleteProgram
 #undef glUseProgram
+#undef glUniform1i
+#undef glUniform1iv
+#undef glGetUniformLocation
 #undef glBlendColor
 #undef glBlendEquationSeparate
 #undef glBlendEquation
@@ -293,6 +305,172 @@ static void (*glx_real_renderbuffer_storage_oes)(unsigned, unsigned, int, int);
 static void (*glx_real_renderbuffer_storage_ms)(unsigned, int, unsigned, int, int);
 static void (*glx_real_renderbuffer_storage_ms_ext)(unsigned, int, unsigned, int, int);
 static pthread_once_t glx_renderbuffer_once = PTHREAD_ONCE_INIT;
+static void (*glx_real_ts2_mem)(unsigned, int, unsigned, int, int);
+static void (*glx_real_ts3_mem)(unsigned, int, unsigned, int, int, int);
+static void (*glx_real_bd_mem)(unsigned, long, const void*, unsigned);
+static void glx_ts2_mem_hook(unsigned t, int l, unsigned f, int w, int h) {
+    typedef void (*TS_GI)(unsigned, int*);
+    static TS_GI gi;
+    if (!gi) gi = (TS_GI)dlsym(G_mali, "glGetIntegerv");
+    int tex = 0;
+    unsigned bp = tv_bind_pname(t);
+    if (gi && bp) gi(bp, &tex);
+    { const char* e = getenv("GLX_MEMLOG"); if (e && e[0] && e[0] != '0') fprintf(stderr, "[mem] storage2d tex=%d tgt=0x%x lvl=%d %dx%d ifmt=0x%x rss=%ld\n", tex, t, l, w, h, f, pf_rss_kb()); }
+    if (tex) tv_set((unsigned)tex, t, f, l, w, h, 1);
+    if (ts_get_limit() > 0 && t == 0x0DE1 && tex) ts_prepare(t, (unsigned)tex, f, &l, &w, &h);
+    if (glx_real_ts2_mem) glx_real_ts2_mem(t, l, gl_map_es_storage_format(f), w, h);
+}
+static void glx_ts3_mem_hook(unsigned t, int l, unsigned f, int w, int h, int d) {
+    typedef void (*TS_GI)(unsigned, int*);
+    static TS_GI gi;
+    if (!gi) gi = (TS_GI)dlsym(G_mali, "glGetIntegerv");
+    int tex = 0; unsigned bp = tv_bind_pname(t);
+    if (gi && bp) gi(bp, &tex);
+    { const char* e = getenv("GLX_MEMLOG"); if (e && e[0] && e[0] != '0') fprintf(stderr, "[mem] storage3d tex=%d tgt=0x%x lvl=%d %dx%dx%d ifmt=0x%x rss=%ld\n", tex, t, l, w, h, d, f, pf_rss_kb()); }
+    if (tex) tv_set((unsigned)tex, t, f, l, w, h, d);
+    if (glx_real_ts3_mem) glx_real_ts3_mem(t, l, gl_map_es_storage_format(f), w, h, d);
+}
+static void glx_bd_mem_hook(unsigned tgt, long sz, const void* d, unsigned u) {
+    ml_buffer("bufferdata", tgt, sz, u);
+    if (glx_real_bd_mem) glx_real_bd_mem(tgt, sz, d, u);
+}
+static void (*glx_real_ti3)(unsigned, int, int, int, int, int, int, unsigned, unsigned, const void*);
+static void glx_ti3_hook(unsigned t, int l, int ifmt, int w, int h, int d, int b, unsigned f, unsigned ty, const void* px) {
+    typedef void (*TS_GI)(unsigned, int*);
+    static TS_GI gi;
+    if (!gi) gi = (TS_GI)dlsym(G_mali, "glGetIntegerv");
+    int tex = 0; unsigned bp = tv_bind_pname(t);
+    if (gi && bp) gi(bp, &tex);
+    { const char* e = getenv("GLX_MEMLOG"); if (e && e[0] && e[0] != '0') fprintf(stderr, "[mem] tex3d tex=%d tgt=0x%x lvl=%d %dx%dx%d ifmt=0x%x fmt=0x%x ty=0x%x p=%d rss=%ld\n", tex, t, l, w, h, d, (unsigned)ifmt, f, ty, px != NULL, pf_rss_kb()); }
+    if (tex) tv_set((unsigned)tex, t, (unsigned)ifmt, l + 1, w, h, d);
+    if (glx_real_ti3) glx_real_ti3(t, l, ifmt, w, h, d, b, f, ty, px);
+}
+static void (*glx_real_fbt2)(unsigned, unsigned, unsigned, unsigned, int);
+static void (*glx_real_fbtl)(unsigned, unsigned, unsigned, int, int);
+static void (*glx_real_fbt)(unsigned, unsigned, unsigned, int);
+static void (*glx_real_deltex)(int, const unsigned*);
+static int glx_tvdbg_n;
+static void glx_fbt2_hook(unsigned t, unsigned a, unsigned tt, unsigned tex, int lv) {
+    if (tex) tv_sync_views_for(tv_orig(tex));
+    if (tex) { unsigned nt = tex; int nl = lv; if (tv_tr_fb2(&nt, &tt, &nl)) { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0' && glx_tvdbg_n++ < 60) fprintf(stderr, "[tvfb] fbt2 view=%u -> orig=%u lv=%d\n", tex, nt, nl); tex = nt; lv = nl; } }
+    mrt_fbo_attach_tex(t, a, 1, tt, tex, lv, 0);
+    if (mrt_att_shadow(a)) return;
+    if (glx_real_fbt2) glx_real_fbt2(t, a, tt, tex, lv);
+}
+static void glx_fbtl_hook(unsigned t, unsigned a, unsigned tex, int lv, int layer) {
+    if (tex) tv_sync_views_for(tv_orig(tex));
+    if (tex) { unsigned nt = tex; int nl = lv, nla = layer; if (tv_tr_fbl(&nt, &nl, &nla)) { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0' && glx_tvdbg_n++ < 60) fprintf(stderr, "[tvfb] fbtl view=%u -> orig=%u lv=%d layer=%d\n", tex, nt, nl, nla); tex = nt; lv = nl; layer = nla; } }
+    mrt_fbo_attach_tex(t, a, 2, 0, tex, lv, layer);
+    if (mrt_att_shadow(a)) return;
+    if (glx_real_fbtl) glx_real_fbtl(t, a, tex, lv, layer);
+}
+static void glx_fbt_hook(unsigned t, unsigned a, unsigned tex, int lv) {
+    if (tex) tv_sync_views_for(tv_orig(tex));
+    if (tex) { unsigned nt = tex; int nl = lv; if (tv_tr_fb2(&nt, NULL, &nl)) { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0' && glx_tvdbg_n++ < 60) fprintf(stderr, "[tvfb] fbt view=%u -> orig=%u lv=%d\n", tex, nt, nl); tex = nt; lv = nl; } }
+    mrt_fbo_attach_tex(t, a, 3, 0x0DE1, tex, lv, 0);
+    if (mrt_att_shadow(a)) return;
+    if (glx_real_fbt) glx_real_fbt(t, a, tex, lv);
+}
+static void (*glx_real_fbr)(unsigned, unsigned, unsigned, unsigned);
+static void glx_fbr_hook(unsigned t, unsigned a, unsigned rbt, unsigned rb) {
+    mrt_fbo_attach_rbo(t, a, rbt, rb);
+    if (mrt_att_shadow(a)) return;
+    if (glx_real_fbr) glx_real_fbr(t, a, rbt, rb);
+}
+static void (*glx_real_delfb)(int, const unsigned*);
+static void glx_delfb_hook(int n, const unsigned* ids) {
+    mrt_fbo_delete(n, ids);
+    if (glx_real_delfb) glx_real_delfb(n, ids);
+}
+static void (*glx_real_cbfv)(unsigned, int, const float*);
+static void glx_cbfv_hook(unsigned buf, int db, const float* v) {
+    if (mrt_clear_buffer_color(buf, db, mrt_current_fb(), 0, v)) return;
+    if (glx_real_cbfv) glx_real_cbfv(buf, db, v);
+}
+static void (*glx_real_cbiv)(unsigned, int, const int*);
+static void glx_cbiv_hook(unsigned buf, int db, const int* v) {
+    if (mrt_clear_buffer_color(buf, db, mrt_current_fb(), 1, v)) return;
+    if (glx_real_cbiv) glx_real_cbiv(buf, db, v);
+}
+static void (*glx_real_cbuiv)(unsigned, int, const unsigned*);
+static void glx_cbuiv_hook(unsigned buf, int db, const unsigned* v) {
+    if (mrt_clear_buffer_color(buf, db, mrt_current_fb(), 2, v)) return;
+    if (glx_real_cbuiv) glx_real_cbuiv(buf, db, v);
+}
+static void (*glx_real_clear)(unsigned);
+static void glx_clear_hook(unsigned mask) {
+    mrt_gl_clear_hook_impl(mask, glx_real_clear);
+}
+static void glx_deltex_hook(int n, const unsigned* texs) {
+    if (texs) for (int i = 0; i < n; i++) {
+        unsigned dead[64]; int nd = 0;
+        unsigned tex = texs[i];
+        dead[nd++] = tex;
+        for (int vi = 0; vi < tv_nviews && nd < 64; vi++)
+            if (tv_views[vi].orig == tex) dead[nd++] = tv_views[vi].view;
+        for (int k = 0; k < nd; k++) {
+            mrt_texture_deleted(dead[k]);
+            dsa_texture_deleted(dead[k]);
+        }
+        gl_texture_deleted_notify(tex);
+        for (int k = 1; k < nd; k++) gl_texture_deleted_notify(dead[k]);
+    }
+    if (glx_real_deltex) glx_real_deltex(n, texs);
+}
+static void glx_install_mem_hooks(void) {
+    if (p_glFramebufferTexture2D && !glx_real_fbt2) {
+        *(void**)&glx_real_fbt2 = p_glFramebufferTexture2D; p_glFramebufferTexture2D = (void*)glx_fbt2_hook;
+    }
+    if (p_glFramebufferTextureLayer && !glx_real_fbtl) {
+        *(void**)&glx_real_fbtl = p_glFramebufferTextureLayer; p_glFramebufferTextureLayer = (void*)glx_fbtl_hook;
+    }
+    if (p_glFramebufferTexture && !glx_real_fbt) {
+        *(void**)&glx_real_fbt = p_glFramebufferTexture; p_glFramebufferTexture = (void*)glx_fbt_hook;
+    }
+    if (p_glDeleteTextures && !glx_real_deltex) {
+        *(void**)&glx_real_deltex = p_glDeleteTextures; p_glDeleteTextures = (void*)glx_deltex_hook;
+    }
+    if (p_glFramebufferRenderbuffer && !glx_real_fbr) {
+        *(void**)&glx_real_fbr = p_glFramebufferRenderbuffer;
+        p_glFramebufferRenderbuffer = (void*)glx_fbr_hook;
+    }
+    if (p_glDeleteFramebuffers && !glx_real_delfb) {
+        *(void**)&glx_real_delfb = p_glDeleteFramebuffers;
+        p_glDeleteFramebuffers = (void*)glx_delfb_hook;
+    }
+    if (p_glClearBufferfv && !glx_real_cbfv) {
+        *(void**)&glx_real_cbfv = p_glClearBufferfv;
+        p_glClearBufferfv = (void*)glx_cbfv_hook;
+    }
+    if (p_glClearBufferiv && !glx_real_cbiv) {
+        *(void**)&glx_real_cbiv = p_glClearBufferiv;
+        p_glClearBufferiv = (void*)glx_cbiv_hook;
+    }
+    if (p_glClearBufferuiv && !glx_real_cbuiv) {
+        *(void**)&glx_real_cbuiv = p_glClearBufferuiv;
+        p_glClearBufferuiv = (void*)glx_cbuiv_hook;
+    }
+    if (p_glClear && !glx_real_clear) {
+        *(void**)&glx_real_clear = p_glClear;
+        p_glClear = (void*)glx_clear_hook;
+    }
+    if (p_glTexStorage2D && !glx_real_ts2_mem) {
+        *(void**)&glx_real_ts2_mem = p_glTexStorage2D;
+        p_glTexStorage2D = (void*)glx_ts2_mem_hook;
+    }
+    if (p_glBufferData && !glx_real_bd_mem) {
+        *(void**)&glx_real_bd_mem = p_glBufferData;
+        p_glBufferData = (void*)glx_bd_mem_hook;
+    }
+    if (p_glTexStorage3D && !glx_real_ts3_mem) {
+        *(void**)&glx_real_ts3_mem = p_glTexStorage3D;
+        p_glTexStorage3D = (void*)glx_ts3_mem_hook;
+    }
+    if (p_glTexImage3D && !glx_real_ti3) {
+        *(void**)&glx_real_ti3 = p_glTexImage3D;
+        p_glTexImage3D = (void*)glx_ti3_hook;
+    }
+}
 
 static unsigned glx_renderbuffer_format(unsigned format) {
     /* Desktop GL accepts these base formats; GLES requires sized renderbuffer formats. */
@@ -310,6 +488,7 @@ GLC void glNamedRenderbufferStorageMultisample(unsigned rb, int samples, unsigne
 }
 
 static void glx_renderbuffer_storage(unsigned target, unsigned format, int width, int height) {
+    { const char* e = getenv("GLX_MEMLOG"); if (e && e[0] && e[0] != '0') fprintf(stderr, "[mem] rbo_storage tgt=0x%x %dx%d fmt=0x%x\n", target, width, height, format); }
     glx_real_renderbuffer_storage(target, glx_renderbuffer_format(format), width, height);
 }
 
@@ -423,7 +602,7 @@ static void* glx_display(void* xdpy) {
 
 /* GLX attributes -> EGL. fb=1: key-value list (FBConfig); fb=0: glXChooseVisual style (booleans without values) */
 static int glx_attribs(const int* a, int fb, int* o) {
-    int n = 0, rgb = 0, surf = 0;
+    int n = 0, rgb = 0, surf = 0, depth = 0;
 #define PUT(k, v) do { if (n < 56) { o[n++] = (k); o[n++] = (v); } } while (0)
     while (a && *a) {
         int k = *a++;
@@ -435,7 +614,7 @@ static int glx_attribs(const int* a, int fb, int* o) {
         case 9:  PUT(0x3023, v); rgb = 1; break;         /* GREEN */
         case 10: PUT(0x3022, v); rgb = 1; break;         /* BLUE */
         case 11: PUT(0x3021, v); break;                  /* ALPHA */
-        case 12: PUT(0x3025, v); break;                  /* DEPTH */
+        case 12: PUT(0x3025, v); depth = 1; break;       /* DEPTH */
         case 13: PUT(0x3026, v); break;                  /* STENCIL */
         case 100000: PUT(0x3032, v); break;              /* SAMPLE_BUFFERS */
         case 100001: PUT(0x3031, v); break;              /* SAMPLES */
@@ -448,6 +627,7 @@ static int glx_attribs(const int* a, int fb, int* o) {
     }
     if (!rgb) { PUT(0x3024, 8); PUT(0x3023, 8); PUT(0x3022, 8); }
     if (!surf) PUT(0x3033, 4);                           /* EGL_WINDOW_BIT */
+    if (fb && !depth) PUT(0x3025, 24);                   /* prefer a usable depth buffer when unconstrained */
     PUT(0x3040, 0x5);                                    /* RENDERABLE_TYPE: ES1 | ES2 */
     o[n] = 0x3038;
 #undef PUT
@@ -1127,6 +1307,25 @@ GLX_EXPORT int glXMakeContextCurrent(void* dpy, glx_xid draw, glx_xid read, void
         if (r) RT.bindFbo(0x8D40, r->app_fbo);
     }
     pthread_once(&glx_renderbuffer_once, glx_install_renderbuffer_formats);
+    glx_install_mem_hooks();
+    { const char* le = getenv("GLX_LIMITS");
+      if (le && le[0] && le[0] != '0' && G_mali) {
+        typedef void (*LG)(unsigned, int*);
+        LG lg = (LG)dlsym(G_mali, "glGetIntegerv");
+        struct { unsigned e; const char* n; } ls[] = {
+          {0x8F38,"MAX_IMAGE_UNITS"},{0x90CF,"MAX_COMBINED_IMAGE_UNIFORMS"},
+          {0x90CE,"MAX_FRAGMENT_IMAGE_UNIFORMS"},{0x90CA,"MAX_VERTEX_IMAGE_UNIFORMS"},
+          {0x91BD,"MAX_COMPUTE_IMAGE_UNIFORMS"},{0x8872,"MAX_TEXTURE_IMAGE_UNITS"},
+          {0x8B4C,"MAX_COMBINED_TEXTURE_IMAGE_UNITS"},{0x886E,"MAX_COMBINED_STAGE_UNIFORMS?"},
+          {0x90DA,"MAX_FRAGMENT_SSBO"},{0x90D6,"MAX_VERTEX_SSBO"},{0x90DD,"MAX_COMBINED_SSBO"},
+          {0x8B4D,"MAX_FRAGMENT_UNIFORM_COMPONENTS"},{0x8B86,"MAX_FRAGMENT_UNIFORM_COMPONENTS?"},
+          {0x8DFD,"MAX_FRAGMENT_UNIFORM_VECTORS"},{0x8B8C,"MAX_FRAGMENT_UNIFORM_VECTORS?"},
+          {0x0D33,"MAX_TEXTURE_SIZE"},{0x8073,"MAX_3D_TEXTURE_SIZE"},{0x88FF,"MAX_ARRAY_TEXTURE_LAYERS"},
+          {0x8D57,"MAX_COLOR_ATTACHMENTS"},{0x8CDF,"MAX_COLOR_ATTACHMENTS?"}
+        };
+        for (unsigned k = 0; k < sizeof ls/sizeof ls[0]; k++) { int v = -1; lg(ls[k].e, &v); fprintf(stderr, "[lim] %s(0x%x)=%d\n", ls[k].n, ls[k].e, v); }
+      }
+    }
     gl_crash_install();
     return 1;
 }

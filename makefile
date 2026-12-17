@@ -142,6 +142,8 @@ EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lwayland-client -lwayland-server -
 SPV_LIBS ?= -Wl,--start-group \
             -lspirv-cross-c -lspirv-cross-glsl -lspirv-cross-hlsl -lspirv-cross-msl \
             -lspirv-cross-cpp -lspirv-cross-reflect -lspirv-cross-core \
+            -lglslang -lglslang-default-resource-limits -lSPIRV \
+            -Wl,--whole-archive -lSPIRV-Tools-opt -lSPIRV-Tools -Wl,--no-whole-archive \
             -Wl,--end-group -Wl,--exclude-libs,ALL
 
 # ---- GL ----
@@ -150,6 +152,8 @@ GL_SRC        := $(GL_DIR)/Scripts/glx_shim.c
 GL_SHIM_OBJ   := $(BUILD)/gl/glx_shim.o
 GL_BRIDGE_SRC := $(GL_DIR)/Scripts/gl_dt_bridge.cpp
 GL_BRIDGE_OBJ := $(BUILD)/gl/gl_dt_bridge.o
+GL_GLSLANG_SRC := $(GL_DIR)/Scripts/gl_glslang.cpp
+GL_GLSLANG_OBJ := $(BUILD)/gl/gl_glslang.o
 GL_OUT        := $(BUILD)/libGL.so.1
 GL_DEPS       := $(wildcard $(GL_DIR)/Scripts/*) $(wildcard $(GL_DIR)/Include/*) \
                  $(GLES_DIR)/Scripts/libGLESv2_shim.c $(GLES_DEPS) src/bcdec/bcdec.h
@@ -157,7 +161,7 @@ GL_CFLAGS     := -I$(GL_DIR)/Include -I$(GL_DIR)/Scripts \
                  -I$(GLES_DIR)/Scripts -I$(GLES_DIR)/Include -IAPI/EGL/Include \
                  -IAPI/Vulkan/Include -Isrc/bcdec -I$(PREFIX)/include \
                  -Wno-unused-function -Wno-misleading-indentation -DGLX_SHIM_BUILD
-GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include \
+GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include -I$(PREFIX)/include \
                  -Wno-unused-function -Wno-unused-variable
 # SPV_LIBS comes before -lc++: the SPIRV-Cross archives need libc++ symbols
 GL_LIBS       := -lxcb -lxcb-dri3 -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++ 
@@ -365,7 +369,11 @@ $(GL_BRIDGE_OBJ): $(GL_BRIDGE_SRC) $(GL_DIR)/Include/gl_desktop_texture.h
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(GL_CXXFLAGS) -c $< -o $@
 
-$(GL_OUT): $(GL_SHIM_OBJ) $(GL_BRIDGE_OBJ) | $(EGL_OUT)
+$(GL_GLSLANG_OBJ): $(GL_GLSLANG_SRC)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(GL_CXXFLAGS) -c $< -o $@
+
+$(GL_OUT): $(GL_SHIM_OBJ) $(GL_BRIDGE_OBJ) $(GL_GLSLANG_OBJ) | $(EGL_OUT)
 	@mkdir -p $(BUILD)
 	$(CXX) $(LDFLAGS) -shared -Wl,-soname,libGL.so.1 $^ -o $@ $(GL_LIBS)
 	cp $(GL_OUT) $(BUILD)/libGL.so

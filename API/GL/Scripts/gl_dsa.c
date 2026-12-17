@@ -97,18 +97,32 @@ GLC void glCreateTextures(unsigned target, int n, unsigned* t) {
     DP(glBindTexture, M_bt)(tg, (unsigned)old);
 }
 
+/* Called when an app deletes a texture so a reused name gets fresh metadata. */
+static void dsa_texture_deleted(unsigned tex) {
+    if (tex && tex < DSA_MAXTEX) { dsa_tt[tex] = 0; dsa_ot[tex] = 0; }
+}
+
 /* ---------- Textures: storage ---------- */
 GLC void glTextureStorage1D(unsigned tex, int lv, unsigned f, int w) {
-    dsa_b b = dsa_in(tex, 0x0DE1); DP(glTexStorage2D, D_ts2)(0x0DE1, lv, f, w, 1); dsa_out(b);
+    dsa_b b = dsa_in(tex, 0x0DE1);
+    tv_set(tex, 0x0DE1, f, lv, w, 1, 1);
+    if (ml_on()) fprintf(stderr, "[mem] dsa_storage2d tex=%u tgt=0x%x lv=%d %dx%d ifmt=0x%x rss=%ld\n", tex, 0x0DE1, lv, w, 1, f, pf_rss_kb());
+    DP(glTexStorage2D, D_ts2)(0x0DE1, lv, gl_map_es_storage_format(f), w, 1); dsa_out(b);
 }
 GLC void glTextureStorage2D(unsigned tex, int lv, unsigned f, int w, int h) {
     dsa_b b = dsa_in(tex, 0x0DE1);
-    if (b.tgt == 0x8C1A) DP(glTexStorage3D, D_ts3)(0x8C1A, lv, f, w, 1, h);   /* emulated 1D array */
-    else                 DP(glTexStorage2D, D_ts2)(b.tgt, lv, f, w, h);
+    tv_set(tex, b.tgt, f, lv, w, h, 1);
+    if (ml_on()) fprintf(stderr, "[mem] dsa_storage2d tex=%u tgt=0x%x lv=%d %dx%d ifmt=0x%x rss=%ld\n", tex, b.tgt, lv, w, h, f, pf_rss_kb());
+    unsigned mf = gl_map_es_storage_format(f);
+    if (b.tgt == 0x8C1A) DP(glTexStorage3D, D_ts3)(0x8C1A, lv, mf, w, 1, h);   /* emulated 1D array */
+    else                 DP(glTexStorage2D, D_ts2)(b.tgt, lv, mf, w, h);
     dsa_out(b);
 }
 GLC void glTextureStorage3D(unsigned tex, int lv, unsigned f, int w, int h, int d) {
-    dsa_b b = dsa_in(tex, 0x806F); DP(glTexStorage3D, D_ts3)(b.tgt, lv, f, w, h, d); dsa_out(b);
+    dsa_b b = dsa_in(tex, 0x806F);
+    tv_set(tex, b.tgt, f, lv, w, h, d);
+    if (ml_on()) fprintf(stderr, "[mem] dsa_storage3d tex=%u tgt=0x%x lv=%d %dx%dx%d ifmt=0x%x rss=%ld\n", tex, b.tgt, lv, w, h, d, f, pf_rss_kb());
+    DP(glTexStorage3D, D_ts3)(b.tgt, lv, gl_map_es_storage_format(f), w, h, d); dsa_out(b);
 }
 GLC void glTextureStorage2DMultisample(unsigned tex, int s, unsigned f, int w, int h, unsigned char fx) {
     dsa_b b = dsa_in(tex, 0x9100); DP(glTexStorage2DMultisample, L_tsm2)(b.tgt, s, f, w, h, fx); dsa_out(b);
@@ -219,8 +233,15 @@ GLC void glBindTextureUnit(unsigned unit, unsigned tex) {
     int act = 0; DP(glGetIntegerv, F_geti)(0x84E0, &act);
     DP(glActiveTexture, M_at)(0x84C0 + unit);
     if (tex) {
-        unsigned t = (tex < DSA_MAXTEX && dsa_tt[tex]) ? dsa_tt[tex] : 0x0DE1;
+        unsigned t = tv_texture_target(tex);
+        int base = 0, maxl = -1; unsigned raw = tex, orig = 0;
+        if (tv_prep_sample(&tex, &base, &maxl)) {
+            static int n; { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0' && n++ < 40) fprintf(stderr, "[tvuse] bindTextureUnit view=%u -> orig=%u tgt=0x%x unit=%u\n", raw, tex, t, unit); }
+        }
+        dsa_note(raw, t);
+        orig = tex;
         DP(glBindTexture, M_bt)(t, tex);
+        tv_apply_levels(t, orig, base, maxl);
     } else {
         static const unsigned all[] = { 0x0DE1, 0x806F, 0x8C1A, 0x8513 };
         for (int i = 0; i < 4; i++) DP(glBindTexture, M_bt)(all[i], 0);
@@ -321,23 +342,36 @@ GLC void glCreateFramebuffers(int n, unsigned* ids) {
     DP(glBindFramebuffer, F_uiui)(0x8CA9, (unsigned)d); DP(glBindFramebuffer, F_uiui)(0x8CA8, (unsigned)r);
 }
 GLC void glNamedFramebufferRenderbuffer(unsigned fb, unsigned att, unsigned rbt, unsigned rb) {
+    mrt_fbo_attach_rbo_fb(fb, att, rb);
+    if (mrt_att_shadow(att)) return;
     dsa_f s = dsa_fin(fb); DP(glFramebufferRenderbuffer, D_fbr)(0x8D40, att, rbt, rb); dsa_fout(s);
 }
 GLC void glNamedFramebufferParameteri(unsigned fb, unsigned p, int v) {
     dsa_f s = dsa_fin(fb); DP(glFramebufferParameteri, D_fbp)(0x8D40, p, v); dsa_fout(s);
 }
 GLC void glNamedFramebufferTexture(unsigned fb, unsigned att, unsigned tex, int lv) {
+    if (tex) tv_sync_views_for(tv_orig(tex));
+    if (tex) { unsigned nt = tex; int nl = lv; if (tv_tr_fb2(&nt, NULL, &nl)) { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0') fprintf(stderr, "[tvfb] nfbt view=%u -> orig=%u lv=%d\n", tex, nt, nl); tex = nt; lv = nl; } }
+    mrt_fbo_attach_tex_fb(fb, att, 3, 0x0DE1, tex, lv, 0);
+    if (mrt_att_shadow(att)) return;
     dsa_f s = dsa_fin(fb);
     DP2(glFramebufferTexture, glFramebufferTextureEXT, D_fbt)(0x8D40, att, tex, lv);
     dsa_fout(s);
 }
 GLC void glNamedFramebufferTextureLayer(unsigned fb, unsigned att, unsigned tex, int lv, int layer) {
+    if (tex) tv_sync_views_for(tv_orig(tex));
+    if (tex) { unsigned nt = tex; int nl = lv, nla = layer; if (tv_tr_fbl(&nt, &nl, &nla)) { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0') fprintf(stderr, "[tvfb] nfbtl view=%u -> orig=%u lv=%d layer=%d\n", tex, nt, nl, nla); tex = nt; lv = nl; layer = nla; } }
+    mrt_fbo_attach_tex_fb(fb, att, 2, 0, tex, lv, layer);
+    if (mrt_att_shadow(att)) return;
     dsa_f s = dsa_fin(fb); DP(glFramebufferTextureLayer, J_fbtl)(0x8D40, att, tex, lv, layer); dsa_fout(s);
 }
 GLC void glNamedFramebufferDrawBuffers(unsigned fb, int n, const unsigned* bufs) {
-    unsigned t[16]; if (n > 16) n = 16;
+    unsigned t[16], f[16]; if (n < 0) n = 0; if (n > 16) n = 16;
     for (int i = 0; i < n; i++) t[i] = dsa_db(fb, bufs[i]);
-    dsa_f s = dsa_fin(fb); DP(glDrawBuffers, D_dbs)(n, t); dsa_fout(s);
+    mrt_fbo_set_drawbuffers(fb, n, t);
+    int mx = 4; DP(glGetIntegerv, F_geti)(0x8824, &mx); if (mx <= 0) mx = 4;
+    int rn = mrt_filter_draw_buffers(t, n, f, mx);
+    dsa_f s = dsa_fin(fb); DP(glDrawBuffers, D_dbs)(rn, f); dsa_fout(s);
 }
 GLC void glNamedFramebufferDrawBuffer(unsigned fb, unsigned buf) { glNamedFramebufferDrawBuffers(fb, 1, &buf); }
 GLC void glNamedFramebufferReadBuffer(unsigned fb, unsigned src) {
@@ -350,12 +384,15 @@ GLC void glInvalidateNamedFramebufferSubData(unsigned fb, int n, const unsigned*
     dsa_f s = dsa_fin(fb); DP(glInvalidateSubFramebuffer, D_invs)(0x8D40, n, a, x, y, w, h); dsa_fout(s);
 }
 GLC void glClearNamedFramebufferiv(unsigned fb, unsigned buf, int db, const int* v) {
+    if (mrt_clear_buffer_color(buf, db, fb, 1, v)) return;
     dsa_f s = dsa_fin(fb); DP(glClearBufferiv, D_cliv)(buf, db, v); dsa_fout(s);
 }
 GLC void glClearNamedFramebufferuiv(unsigned fb, unsigned buf, int db, const unsigned* v) {
+    if (mrt_clear_buffer_color(buf, db, fb, 2, v)) return;
     dsa_f s = dsa_fin(fb); DP(glClearBufferuiv, D_cluv)(buf, db, v); dsa_fout(s);
 }
 GLC void glClearNamedFramebufferfv(unsigned fb, unsigned buf, int db, const float* v) {
+    if (mrt_clear_buffer_color(buf, db, fb, 0, v)) return;
     dsa_f s = dsa_fin(fb); DP(glClearBufferfv, D_clfv)(buf, db, v); dsa_fout(s);
 }
 GLC void glClearNamedFramebufferfi(unsigned fb, unsigned buf, int db, float d, int st) {
@@ -376,6 +413,7 @@ GLC void glGetNamedFramebufferParameteriv(unsigned fb, unsigned p, int* v) {
     dsa_f s = dsa_fin(fb); DP(glGetFramebufferParameteriv, D_gfp)(0x8D40, p, v); dsa_fout(s);
 }
 GLC void glGetNamedFramebufferAttachmentParameteriv(unsigned fb, unsigned att, unsigned p, int* v) {
+    if (mrt_fbo_query_att(fb, att, p, v)) return;
     dsa_f s = dsa_fin(fb); glGetFramebufferAttachmentParameteriv(0x8D40, att, p, v); dsa_fout(s);
 }
 

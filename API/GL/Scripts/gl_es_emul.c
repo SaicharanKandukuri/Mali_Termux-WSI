@@ -18,6 +18,382 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+
+static inline double pf_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+}
+static inline int pf_on(void) {
+    static int cached = -1;
+    if (cached < 0) { const char* e = getenv("GLX_PROFILE"); cached = (e && e[0] && e[0] != '0'); }
+    return cached;
+}
+static inline long pf_rss_kb(void) {
+    FILE* f = fopen("/proc/self/statm", "r");
+    long sz = 0, res = 0;
+    if (f) { if (fscanf(f, "%ld %ld", &sz, &res) != 2) res = 0; fclose(f); }
+    return res * (sysconf(_SC_PAGESIZE) / 1024);
+}
+static __thread double pf_glslang_ms, pf_cross_ms, pf_post_ms, pf_prep_ms, pf_opt_ms;
+static inline int ml_on(void) {
+    static int c = -1;
+    if (c < 0) { const char* e = getenv("GLX_MEMLOG"); c = (e && e[0] && e[0] != '0'); }
+    return c;
+}
+static void ml_texture(const char* what, unsigned tgt, int lvl, int w, int h, unsigned ifmt) {
+    if (!ml_on()) return;
+    fprintf(stderr, "[mem] %s tgt=0x%x lvl=%d %dx%d ifmt=0x%x rss=%ld\n",
+            what, tgt, lvl, w, h, ifmt, pf_rss_kb());
+}
+/* Map desktop formats unsupported by Mali ES image/storage to ES-compatible ones.
+ * Kept in sync with gl_fix_image_format_tokens()'s GLSL token map. */
+static unsigned gl_map_es_image_format(unsigned f) {
+    switch (f) {
+    case 0x8059: return 0x881A; /* RGB10_A2 -> RGBA16F */
+    case 0x906F: return 0x8D76; /* RGB10_A2UI -> RGBA16UI */
+    case 0x805B: return 0x881A; /* RGBA16 -> RGBA16F */
+    case 0x8F9B: return 0x881A; /* RGBA16_SNORM -> RGBA16F */
+    case 0x822C: return 0x881A; /* RG16 -> RGBA16F */
+    case 0x8F99: return 0x8F97; /* RG16_SNORM -> RGBA8_SNORM */
+    case 0x822F: return 0x881A; /* RG16F -> RGBA16F */
+    case 0x8230: return 0x8814; /* RG32F -> RGBA32F */
+    case 0x823A: return 0x8D76; /* RG16UI -> RGBA16UI */
+    case 0x8239: return 0x8D88; /* RG16I -> RGBA16I */
+    case 0x822B: return 0x8058; /* RG8 -> RGBA8 */
+    case 0x8F95: return 0x8F97; /* RG8_SNORM -> RGBA8_SNORM */
+    case 0x8238: return 0x8D7C; /* RG8UI -> RGBA8UI */
+    case 0x8237: return 0x8D8E; /* RG8I -> RGBA8I */
+    case 0x822D: return 0x822E; /* R16F -> R32F */
+    case 0x822A: return 0x822E; /* R16 -> R32F */
+    case 0x8F98: return 0x822E; /* R16_SNORM -> R32F */
+    case 0x8234: return 0x8236; /* R16UI -> R32UI */
+    case 0x8233: return 0x8235; /* R16I -> R32I */
+    case 0x8229: return 0x822E; /* R8 -> R32F */
+    case 0x8F94: return 0x822E; /* R8_SNORM -> R32F */
+    case 0x8232: return 0x8236; /* R8UI -> R32UI */
+    case 0x8231: return 0x8235; /* R8I -> R32I */
+    case 0x8C3A: return 0x881A; /* R11F_G11F_B10F -> RGBA16F */
+    default: return f;
+    }
+}
+/* Storage mapping avoids touching UI/common formats (R8, RG8, RGBA8, sRGB). */
+static unsigned gl_map_es_storage_format(unsigned f) {
+    switch (f) {
+    case 0x8059: return 0x881A;
+    case 0x906F: return 0x8D76;
+    case 0x805B: return 0x881A;
+    case 0x8F9B: return 0x881A;
+    case 0x822C: return 0x881A;
+    case 0x8F99: return 0x8F97;
+    case 0x822F: return 0x881A;
+    case 0x8230: return 0x8814;
+    case 0x823A: return 0x8D76;
+    case 0x8239: return 0x8D88;
+    case 0x8238: return 0x8D7C;
+    case 0x8237: return 0x8D8E;
+    case 0x822D: return 0x822E;
+    case 0x822A: return 0x822E;
+    case 0x8F98: return 0x822E;
+    case 0x8234: return 0x8236;
+    case 0x8233: return 0x8235;
+    case 0x8232: return 0x8236;
+    case 0x8231: return 0x8235;
+    case 0x8C3A: return 0x881A;
+    /* leave 0x8229 R8, 0x822B RG8, 0x8F94 R8_SNORM, 0x8F95 RG8_SNORM, RGBA8, sRGB untouched */
+    default: return f;
+    }
+}
+/* Texture metadata for emulating desktop glTextureView (ES has no texture views). */
+typedef struct { unsigned tex, target, ifmt; int w, h, d, levels; } tv_info;
+static tv_info tv_tab[2048]; static int tv_n;
+static int tv_find(unsigned tex) { for (int i = 0; i < tv_n; i++) if (tv_tab[i].tex == tex) return i; return -1; }
+static void tv_set(unsigned tex, unsigned target, unsigned ifmt, int levels, int w, int h, int d) {
+    if (!tex) return;
+    int i = tv_find(tex);
+    if (i < 0) { if (tv_n >= 2048) return; i = tv_n++; tv_tab[i].tex = tex; }
+    tv_tab[i].target = target; tv_tab[i].ifmt = ifmt; tv_tab[i].levels = levels;
+    tv_tab[i].w = w; tv_tab[i].h = h; tv_tab[i].d = d;
+}
+static const tv_info* tv_get(unsigned tex) { int i = tv_find(tex); return i < 0 ? NULL : &tv_tab[i]; }
+
+/* Desktop glTextureView emulation: alias the view name onto the origin texture
+ * with subresource offset translation (ES has no texture views). */
+static unsigned tv_bind_pname(unsigned target);
+typedef struct {
+    unsigned view, orig, target, ifmt;
+    int minlevel, numlevels, minlayer, numlayers;
+    int w, h, d;
+    int has_storage, dirty;
+} tv_view;
+static tv_view tv_views[256];
+static int tv_nviews;
+static tv_view* tv_view_find(unsigned tex) {
+    for (int i = 0; i < tv_nviews; i++) if (tv_views[i].view == tex) return &tv_views[i];
+    return NULL;
+}
+static void tv_view_remove(unsigned tex) {
+    for (int i = 0; i < tv_nviews; i++)
+        if (tv_views[i].view == tex) { tv_views[i] = tv_views[--tv_nviews]; return; }
+    for (int i = tv_nviews - 1; i >= 0; i--)
+        if (tv_views[i].orig == tex) tv_views[i] = tv_views[--tv_nviews];
+}
+static unsigned tv_orig(unsigned tex) {
+    tv_view* v = tv_view_find(tex);
+    return v ? v->orig : tex;
+}
+static int tv_ensure_storage(tv_view* v) {
+    if (v->has_storage) return 1;
+    if (!G_mali) return 0;
+    typedef void (*N_gi)(unsigned, int*);
+    typedef void (*N_bt)(unsigned, unsigned);
+    typedef void (*N_ts2)(unsigned, int, unsigned, int, int);
+    typedef void (*N_ts3)(unsigned, int, unsigned, int, int, int);
+    typedef void (*N_tp)(unsigned, unsigned, int);
+    N_gi gi = (N_gi)dlsym(G_mali, "glGetIntegerv");
+    N_bt bt = (N_bt)dlsym(G_mali, "glBindTexture");
+    N_tp tp = (N_tp)dlsym(G_mali, "glTexParameteri");
+    if (!gi || !bt || !tp) return 0;
+    unsigned target = v->target;
+    int old = 0; unsigned bp = tv_bind_pname(target);
+    if (bp) gi(bp, &old);
+    bt(target, v->view);
+    unsigned f = gl_map_es_storage_format(v->ifmt);
+    if (target == 0x8C1A || target == 0x9009 || target == 0x806F) {
+        N_ts3 ts3 = (N_ts3)dlsym(G_mali, "glTexStorage3D");
+        if (!ts3) { bt(target, (unsigned)old); return 0; }
+        int d = target == 0x8C1A || target == 0x9009 ? (v->d > 0 ? v->d : v->numlayers) : v->d;
+        if (d < 1) d = 1;
+        ts3(target, v->numlevels, f, v->w, v->h, d);
+    } else {
+        N_ts2 ts2 = (N_ts2)dlsym(G_mali, "glTexStorage2D");
+        if (!ts2) { bt(target, (unsigned)old); return 0; }
+        ts2(target, v->numlevels, f, v->w, v->h);
+    }
+    tp(target, 0x2801, 0x2601);
+    tp(target, 0x2800, 0x2601);
+    tp(target, 0x813D, v->numlevels > 0 ? v->numlevels - 1 : 0);
+    tp(target, 0x813C, 0);
+    bt(target, (unsigned)old);
+    v->has_storage = 1;
+    return 1;
+}
+static void tv_copy_view_to_orig(tv_view* v) {
+    if (!v->dirty || !v->has_storage || !G_mali) return;
+    typedef void (*N_ci)(unsigned, unsigned, int, int, int, int, unsigned, unsigned, int, int, int, int, int, int, int);
+    static N_ci ci;
+    if (!ci) ci = (N_ci)dlsym(G_mali, "glCopyImageSubData");
+    const tv_info* oi = tv_get(v->orig);
+    if (!ci || !oi) { v->dirty = 0; return; }
+    int layers = (v->target == 0x8C1A || v->target == 0x9009 || v->target == 0x806F) ? (v->d > 0 ? v->d : 1) : 1;
+    const char* dbe = getenv("GLX_ERRCHK"); int dbg = dbe && dbe[0] && dbe[0] != '0';
+    if (dbg) { typedef unsigned (*GE)(void); GE ge = (GE)dlsym(G_mali, "glGetError"); if (ge) while (ge()) {} }
+    ci(v->view, v->target, 0, 0, 0, 0,
+       v->orig, oi->target, v->minlevel, 0, 0, v->minlayer,
+       v->w, v->h, layers);
+    if (dbg) {
+        typedef unsigned (*GE)(void); GE ge = (GE)dlsym(G_mali, "glGetError");
+        unsigned er = ge ? ge() : 0;
+        static int n; if (n++ < 40) fprintf(stderr, "[tvcopy] view=%u(orig=%u,tgt=0x%x,fmt=0x%x) %dx%d %d->orig lv%d lay%d layers=%d err=0x%x\n",
+            v->view, v->orig, v->target, v->ifmt, v->w, v->h, v->d, v->minlevel, v->minlayer, layers, er);
+    }
+    v->dirty = 0;
+}
+static void tv_sync_views_for(unsigned orig) {
+    if (!orig) return;
+    for (int i = 0; i < tv_nviews; i++)
+        if (tv_views[i].orig == orig && tv_views[i].dirty) tv_copy_view_to_orig(&tv_views[i]);
+}
+typedef struct { unsigned tag; int base, maxl; } tv_lvl_rec;
+static tv_lvl_rec tv_lvl_tab[1024];
+static void tv_apply_levels(unsigned tgt, unsigned orig, int base, int maxl) {
+    if (!orig || !G_mali || base < 0) return;
+    typedef void (*N_tp)(unsigned, unsigned, int);
+    static N_tp tp;
+    if (!tp) tp = (N_tp)dlsym(G_mali, "glTexParameteri");
+    if (!tp) return;
+    tv_lvl_rec* r = &tv_lvl_tab[orig & 1023u];
+    int force = (r->tag != orig);
+    if (force || r->base != base) { tp(tgt, 0x813C, base); r->base = base; }
+    if (maxl >= 0 && (force || r->maxl != maxl)) { tp(tgt, 0x813D, maxl); r->maxl = maxl; }
+    r->tag = orig;
+}
+/* Prepare a sampling bind: sync view writes, compute desired level range,
+ * and translate view -> origin texture. Returns 1 if *tex was a view. */
+static int tv_prep_sample(unsigned* tex, int* base, int* maxl) {
+    unsigned raw = *tex;
+    *base = 0; *maxl = -1;
+    if (!raw) return 0;
+    tv_view* v = tv_view_find(raw);
+    unsigned orig = v ? v->orig : raw;
+    tv_sync_views_for(orig);
+    const tv_info* oi = tv_get(orig);
+    if (v) {
+        *base = v->minlevel;
+        *maxl = v->minlevel + v->numlevels - 1;
+        *tex = orig;
+    } else if (oi && oi->levels > 0) {
+        *maxl = oi->levels - 1;
+    }
+    return v != NULL;
+}
+static unsigned tv_texture_target(unsigned tex) {
+    tv_view* v = tv_view_find(tex);
+    if (v) return v->target;
+    const tv_info* ti = tv_get(tex);
+    return ti ? ti->target : 0x0DE1;
+}
+static void tv_add_view(unsigned view, unsigned target, unsigned orig, unsigned ifmt,
+                        int minlevel, int numlevels, int minlayer, int numlayers) {
+    if (!view || view == orig) return;
+    tv_view_remove(view);
+    if (tv_nviews >= 256) return;
+    const tv_info* oi = tv_get(orig);
+    int ow = oi ? oi->w : 1, oh = oi ? oi->h : 1;
+    int lw = ow >> minlevel; if (lw < 1) lw = 1;
+    int lh = oh >> minlevel; if (lh < 1) lh = 1;
+    tv_view* v = &tv_views[tv_nviews++];
+    v->view = view; v->orig = orig; v->target = target; v->ifmt = ifmt;
+    v->minlevel = minlevel; v->numlevels = numlevels < 1 ? 1 : numlevels;
+    v->minlayer = minlayer; v->numlayers = numlayers < 1 ? 1 : numlayers;
+    v->w = lw; v->h = lh; v->d = (target == 0x8C1A || target == 0x9009) ? v->numlayers : 1;
+    v->has_storage = 0; v->dirty = 0;
+}
+/* Translate texture/image view subresource to origin. Returns 1 if view. */
+static int tv_tr_image(unsigned* tex, int* level, unsigned char* layered, int* layer) {
+    tv_view* v = tv_view_find(*tex);
+    if (!v) return 0;
+    *tex = v->orig;
+    if (level) *level += v->minlevel;
+    if (layer) *layer += v->minlayer;
+    if (layered && v->numlayers == 1) *layered = 0;
+    return 1;
+}
+static int tv_tr_fb2(unsigned* tex, unsigned* textarget, int* level) {
+    tv_view* v = tv_view_find(*tex);
+    if (!v) return 0;
+    *tex = v->orig;
+    if (level) *level += v->minlevel;
+    if (textarget && v->target != 0x8C1A && v->target != 0x9009) *textarget = v->target;
+    return 1;
+}
+static int tv_tr_fbl(unsigned* tex, int* level, int* layer) {
+    tv_view* v = tv_view_find(*tex);
+    if (!v) return 0;
+    *tex = v->orig;
+    if (level) *level += v->minlevel;
+    if (layer) *layer += v->minlayer;
+    return 1;
+}
+static int tv_is_view(unsigned tex) { return tv_view_find(tex) != NULL; }
+static unsigned tv_bind_pname(unsigned target) {
+    switch (target) {
+    case 0x0DE1: return 0x8069; case 0x806F: return 0x806A; case 0x8C1A: return 0x8C1D;
+    case 0x8513: return 0x8514; case 0x9009: return 0x900A; default: return 0;
+    }
+}
+/* Optional memory-saving cap for large 2D textures (default off; MALI_TEX_MAX=2048).
+ * Only handles full-level RGBA8/SRGB8 uploads (the image-texture path); all
+ * other paths fall through unchanged. Keeps a small per-texture table. */
+#define TS_MAX 1024
+typedef struct { unsigned tex; int ow, oh, sw, sh; } ts_rec;
+static ts_rec ts_tab[TS_MAX];
+static int ts_n;
+static int ts_limit_cached = -2;
+static int ts_get_limit(void) {
+    if (ts_limit_cached == -2) {
+        const char* e = getenv("MALI_TEX_MAX");
+        ts_limit_cached = (e && e[0]) ? atoi(e) : 0;
+        if (ts_limit_cached < 16) ts_limit_cached = 0;
+    }
+    return ts_limit_cached;
+}
+static int ts_is_8rgba(unsigned ifmt) {
+    return ifmt == 0x8058 || ifmt == 0x8C43 || ifmt == 0x805B || ifmt == 0x8C41;
+}
+static int ts_find(unsigned tex) {
+    for (int i = 0; i < ts_n; i++) if (ts_tab[i].tex == tex) return i;
+    return -1;
+}
+static void ts_remove(unsigned tex) {
+    int i = ts_find(tex);
+    if (i >= 0) { ts_tab[i] = ts_tab[--ts_n]; }
+}
+/* Called from glx_ts2 hook before native storage creation. Returns 1 if scaled. */
+static int ts_prepare(unsigned target, unsigned tex, unsigned ifmt, int* levels, int* w, int* h) {
+    int lim = ts_get_limit();
+    if (!lim || target != 0x0DE1 || !tex || !ts_is_8rgba(ifmt) || *w <= 0 || *h <= 0) {
+        if (tex) ts_remove(tex);
+        return 0;
+    }
+    int mx = *w > *h ? *w : *h;
+    if (mx <= lim) { ts_remove(tex); return 0; }
+    int f = 1;
+    while ((mx + f - 1) / f > lim) f <<= 1;
+    int nw = (*w + f - 1) / f, nh = (*h + f - 1) / f;
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    int maxlev = 1;
+    for (int m = nw > nh ? nw : nh; m > 1; m >>= 1) maxlev++;
+    if (*levels > maxlev) *levels = maxlev;
+    int i = ts_find(tex);
+    if (i < 0) {
+        if (ts_n >= TS_MAX) i = 0; else i = ts_n++;
+    }
+    ts_tab[i].tex = tex; ts_tab[i].ow = *w; ts_tab[i].oh = *h;
+    ts_tab[i].sw = nw; ts_tab[i].sh = nh;
+    if (ml_on()) fprintf(stderr, "[texscale] tex=%u %dx%d -> %dx%d ifmt=0x%x levels=%d\n", tex, *w, *h, nw, nh, ifmt, *levels);
+    *w = nw; *h = nh;
+    return 1;
+}
+static int gl_erchk_on(void) {
+    static int c = -1;
+    if (c < 0) { const char* e = getenv("GLX_ERRCHK"); c = (e && e[0] && e[0] != '0'); }
+    return c;
+}
+static unsigned gl_errclr(void) {
+    if (!gl_erchk_on()) return 0;
+    unsigned e, any = 0;
+    while ((e = RP(glGetError, unsigned (*)(void))()) != 0) any = e;
+    return any;
+}
+static void gl_erchk(const char* where) {
+    if (!gl_erchk_on()) return;
+    static int n;
+    unsigned er = RP(glGetError, unsigned (*)(void))();
+    if (er && n < 60) {
+        n++;
+        int fb = 0, st = 0;
+        RP(glGetIntegerv, void (*)(unsigned, int*))(0x8CA6, &fb);
+        typedef int (*F_cfs)(unsigned);
+        st = RP(glCheckFramebufferStatus, F_cfs)(0x8D40);
+        fprintf(stderr, "[errchk] %s: GL error 0x%x rss=%ld fbo=%d status=0x%x\n", where, er, pf_rss_kb(), fb, st);
+    }
+}
+static void ml_buffer(const char* what, unsigned tgt, long size, unsigned usage) {
+    if (!ml_on()) return;
+    fprintf(stderr, "[mem] %s tgt=0x%x size=%ld usage=0x%x rss=%ld\n",
+            what, tgt, size, usage, pf_rss_kb());
+}
+static __thread int pf_stage_kind = -1;
+
+/* MRT fallback prototypes (implementation in gl_mrt.c, included below) */
+typedef struct {
+    int kind;
+    unsigned mode;
+    int first, count, inst, bv;
+    unsigned type;
+    const void* ptr;
+} mrt_draw_call;
+static void mrt_shader_reset(unsigned sh);
+static int mrt_shader_prepare_source(unsigned sh, const char* src, char** out);
+static void mrt_link_program(unsigned prog);
+static void mrt_program_deleted(unsigned prog);
+static void dsa_note(unsigned tex, unsigned tgt);
+static int mrt_fbo_query_att(unsigned fb, unsigned att, unsigned pname, int* v);
+static void mrt_prepare_main(void);
 
 #define BCDEC_IMPLEMENTATION
 #include "bcdec.h"
@@ -30,8 +406,8 @@ static inline int gl_emul_debug_enabled(void) {
     const char* env_gl = getenv("GL_DEBUG");
     const char* env_mali = getenv("MALI_DEBUG");
     const char* env_egl = getenv("EGL_DEBUG");
-    return (env_gl && env_gl[0] != '0') || 
-           (env_mali && env_mali[0] != '0') || 
+    return (env_gl && env_gl[0] != '0') ||
+           (env_mali && env_mali[0] != '0') ||
            (env_egl && env_egl[0] != '0');
 }
 
@@ -54,7 +430,7 @@ static int gl_emu_max_core(void) { return gl_emu_valid[sizeof gl_emu_valid / siz
 static int gl_emu_ver(void) {
     static int envv = -2;
     if (envv == -2) { const char* e = getenv("GLX_GL"); envv = e ? atoi(e) : -1; }
-    
+
     int want;
     if (envv > 0) {
         want = envv;
@@ -66,9 +442,9 @@ static int gl_emu_ver(void) {
         else if (det == 2) want = 46;
         else want = 46;
     }
-    
+
     if (want == 121) return 121;
-    
+
     int best = gl_emu_valid[0];
     for (unsigned i = 0; i < sizeof gl_emu_valid / sizeof gl_emu_valid[0]; i++)
         if (gl_emu_valid[i] <= want) best = gl_emu_valid[i];
@@ -97,27 +473,27 @@ static int gl_emu_profile(int g) {
 }
 
 static const char* gl_glsl_for(int g) {
-    
-    switch (g) { 
+
+    switch (g) {
         case 11:  return "";
         case 12:  return "";
         case 121: return "";
         case 13:  return "";
         case 14:  return "";
         case 15:  return "";
-        case 20:  return "1.10"; 
-        case 21:  return "1.20"; 
+        case 20:  return "1.10";
+        case 21:  return "1.20";
         case 30:  return "1.30";
         case 32:  return "1.50";
-        case 33:  return "3.30"; 
-        case 40:  return "4.00"; 
+        case 33:  return "3.30";
+        case 40:  return "4.00";
         case 41:  return "4.10";
-        case 42:  return "4.20"; 
+        case 42:  return "4.20";
         case 43:  return "4.30";
         case 44:  return "4.40";
         case 45:  return "4.50";
         case 46:  return "4.60";
-        default:  return "1.50"; 
+        default:  return "1.50";
     }
 }
 
@@ -134,7 +510,7 @@ static const char* const emu_arb3[] = {
     "GL_ARB_texture_non_power_of_two", "GL_ARB_depth_texture", "GL_ARB_texture_cube_map_array",
     "GL_EXT_framebuffer_object",
     "GL_ARB_transform_feedback2", "GL_ARB_ES3_2_compatibility", "GL_ARB_copy_buffer",
-    "GL_ARB_texture_compression", "GL_EXT_texture_compression_s3tc", 
+    "GL_ARB_texture_compression", "GL_EXT_texture_compression_s3tc",
     "GL_ARB_sync", "GL_ARB_texture_float", "GL_ARB_half_float_pixel", "GL_EXT_texture_compression_dxt1",
     "GL_EXT_texture_compression_s3tc_srgb", "GL_EXT_texture_compression_rgtc", "GL_ARB_texture_compression_rgtc",
     "GL_ARB_texture_compression_bptc", "GL_ATI_meminfo", "GL_NVX_gpu_memory_info",
@@ -430,7 +806,7 @@ typedef void (*F_cpimg)(unsigned, unsigned, int, int, int, int,
                         unsigned, unsigned, int, int, int, int, int, int, int);
 
 static void* cs_gp(const char* n) {
-    void* r = G_mali ? dlsym(G_mali, n) : NULL;   
+    void* r = G_mali ? dlsym(G_mali, n) : NULL;
     return r ? r : eglGetProcAddress(n);
 }
 
@@ -469,7 +845,7 @@ static int cs_gpu(unsigned target, int level, int xo, int yo, int zo, int w, int
     }
     int pbo = 0;
     RP(glGetIntegerv, F_geti)(0x88EF, &pbo);
-    if (!data && !pbo) return 0;                         
+    if (!data && !pbo) return 0;
     size_t slice = (size_t)((w + 3) / 4) * (size_t)((h + 3) / 4) * (size_t)f.bs;
     if ((size_t)size != slice * (size_t)d) return 0;
     if (!cs_gpu_ready()) return 0;
@@ -479,7 +855,7 @@ static int cs_gpu(unsigned target, int level, int xo, int yo, int zo, int w, int
     if (!tex) return 0;
 
     const uint8_t* src = data; uint8_t* tmp = NULL;
-    if (pbo) {                                              
+    if (pbo) {
         const uint8_t* m = RP(glMapBufferRange, F_mapr)(0x88EC, (long)(uintptr_t)data, size, 0x0001);
         if (!m) return 0;
         tmp = malloc((size_t)size);
@@ -492,7 +868,7 @@ static int cs_gpu(unsigned target, int level, int xo, int yo, int zo, int w, int
     unsigned ifmt  = f.kind == 8 ? 0x881A : (f.srgb ? 0x8C43 : 0x8058);   /* RGBA16F / SRGB8_A8 / RGBA8 */
     unsigned gtype = f.kind == 8 ? 0x140B : 0x1401;
 
-    int sv[8] = { 0 }; cs_ps_begin(sv);                    
+    int sv[8] = { 0 }; cs_ps_begin(sv);
     if (!sub) {
         if (is3d) RP(glTexImage3D, F_ti3)(target, level, (int)ifmt, w, h, d, 0, 0x1908, gtype, NULL);
         else      RP(glTexImage2D, F_teximg)(target, level, (int)ifmt, w, h, 0, 0x1908, gtype, NULL);
@@ -609,7 +985,7 @@ static void ext_build(void) {
         pthread_mutex_unlock(&ext_mu);
         return;
     }
-    int n = 0; 
+    int n = 0;
     RP(glGetIntegerv, F_geti)(0x821D, &n);
     const char** t = malloc(((size_t)n + EMU_ALL + 1) * sizeof *t);
     if (!t) {
@@ -624,7 +1000,7 @@ static void ext_build(void) {
     for (int i = 0; i < EMU_N3; i++) {
         if (!ext_hidden(emu_arb3[i])) t[k++] = emu_arb3[i];
     }
-    ext_n = k; 
+    ext_n = k;
     ext_tab = t;
     pthread_mutex_unlock(&ext_mu);
 }
@@ -677,11 +1053,11 @@ GLC const unsigned char* glGetString(unsigned name) {
     const unsigned char* r = RP(glGetString, F_gstr)(name);
     int ver = emu_ver();
     int g = gl_emu_ver();
-    
+
     if (!r || ver < 1 || ver > 3) return r;
-    
+
     static char ext[4][16384];
-    
+
     switch (name) {
         case 0x1F02: { // GL_VERSION
             static char versions[128][3][256];
@@ -698,29 +1074,29 @@ GLC const unsigned char* glGetString(unsigned name) {
             }
             return r;
         }
-      
+
         case 0x8B8C: // GL_SHADING_LANGUAGE_VERSION
             return (const unsigned char*)gl_glsl_for(g);
-            
+
         case 0x1F03: // GL_EXTENSIONS
             if (!ext[ver][0]) {
                 size_t n = (size_t)snprintf(ext[ver], sizeof ext[ver], "%s", (const char*)r);
                 while (n && ext[ver][n - 1] == ' ') ext[ver][--n] = 0;
-                
-                if (ver == 1) 
+
+                if (ver == 1)
                     snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb1);
                 else if (ver == 2) {
                     n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, "%s", emu_arb2);
                     if (n < sizeof ext[ver] && strstr((const char*)r, "GL_OES_packed_depth_stencil"))
                         snprintf(ext[ver] + n, sizeof ext[ver] - n, " GL_EXT_packed_depth_stencil");
                 }
-                else 
+                else
                     for (int i = 0; i < EMU_N3 && n < sizeof ext[ver] - 48; i++)
                         n += (size_t)snprintf(ext[ver] + n, sizeof ext[ver] - n, " %s", emu_arb3[i]);
             }
             return (const unsigned char*)ext[ver];
-            
-        default: 
+
+        default:
             return r;
     }
 }
@@ -729,7 +1105,7 @@ GLC const unsigned char* glGetString(unsigned name) {
 GLC void glGetIntegerv(unsigned pname, int* v) {
     if (gl_trace_on()) printf("[trace] glGetIntegerv(0x%x)\n", pname);
     int ver = emu_ver();
-  
+
     if (ver >= 1 && pname >= 0x87FB && pname <= 0x87FD) { ati_meminfo(v); return; }
     if (ver >= 1 && pname >= 0x9047 && pname <= 0x904B) { *v = nvx_meminfo(pname); return; }
     if (pname == 0x88FC) { *v = 1; return; } /* GL_MAX_DUAL_SOURCE_DRAW_BUFFERS */
@@ -743,14 +1119,36 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
             fprintf(stderr, "[ssbo-lim] 0x%x real=%d (err=0x%x)\n", pname, r, e);
         }
         if (!e && r >= 0) {
-            /* vertex SSBO: emulated via textures (gl_ssbo.c) */
-            if (pname == 0x90D6 && r < 16) r = 16;
+            /* Vertex SSBOs are emulated via the 16 texture-backed slots in
+             * gl_ssbo.c. Keep guest-visible stage counts and binding counts
+             * consistent with that table, and cap the block size to the
+             * 128 MiB texture range the emulation can address. */
+            switch (pname) {
+            case 0x90D6: // GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS
+                r = 16;
+                break;
+            case 0x90D7: // GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS
+            case 0x90D8: // GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS
+            case 0x90D9: // GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS
+                r = 0;
+                break;
+            case 0x90DA: // GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS
+            case 0x90DB: // GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS
+            case 0x90DC: // GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS
+            case 0x90DD: // GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS
+                if (r > 16) r = 16;
+                break;
+            case 0x90DE: // GL_MAX_SHADER_STORAGE_BLOCK_SIZE
+                if (r > 134217728) r = 134217728;
+                break;
+            }
             *v = r;
             return;
         }
         /* Fallback doar dacă driverul nu recunoaște enum-ul (ex. Geometry/Tess) */
         switch (pname) {
         case 0x90D6: // GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS
+            *v = 16; return;
         case 0x90D7: // GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS
         case 0x90D8: // GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS
         case 0x90D9: // GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS
@@ -759,13 +1157,13 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
         case 0x90DB: // GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS
         case 0x90DC: // GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS
         case 0x90DD: // GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS
-            *v = 8; return;
+            *v = 16; return;
         case 0x90DE: // GL_MAX_SHADER_STORAGE_BLOCK_SIZE
             *v = 134217728; return;
         }
     }
 
-    
+
     int gg = gl_emu_ver();
     if (ver >= 1 && pname == 0x821B) { *v = gg == 121 ? 1 : gg / 10; return; }
     if (ver >= 1 && pname == 0x821C) { *v = gg == 121 ? 2 : gg % 10; return; }
@@ -808,9 +1206,9 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
 
         /* Compute shaders */
         case 0x91BE: v[0] = 65535; v[1] = 65535; v[2] = 65535; return;
-        case 0x91BF: v[0] = 1024;  v[1] = 1024;  v[2] = 64;    return;
-        case 0x90EB: *v = 1024;   return;
-        case 0x8262: *v = 12;     return;
+        case 0x91BF: v[0] = 512;   v[1] = 512;   v[2] = 512;   return; /* Mali MAX_COMPUTE_WORK_GROUP_SIZE */
+        case 0x90EB: *v = 512;    return; /* Mali max compute work-group invocations */
+        /* GL_MAX_COMPUTE_SHARED_MEMORY_SIZE is queried from the driver. */
 
         /* Shader Storage Buffer Objects (SSBO) */
         case 0x90D2: *v = 134217728; return;
@@ -837,6 +1235,30 @@ GLC void glGetIntegerv(unsigned pname, int* v) {
         return;
     }
     RP(glGetIntegerv, F_geti)(pname, v);
+    /* Mali devices can report non-power-of-two dimension limits, e.g.
+     * GL_MAX_TEXTURE_SIZE = 16383 instead of 16384. Blender's glyph/icon
+     * atlas sizes use power-of-two width masks, so a non-power-of-two limit
+     * corrupts text and icons. Round dimension limits down to a power of two. */
+    if (v) switch (pname) {
+    case 0x0D33: /* GL_MAX_TEXTURE_SIZE */
+    case 0x8073: /* GL_MAX_3D_TEXTURE_SIZE */
+    case 0x851C: /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */
+    case 0x84E8: /* GL_MAX_RENDERBUFFER_SIZE */
+    case 0x9315: /* GL_MAX_FRAMEBUFFER_WIDTH */
+    case 0x9316: /* GL_MAX_FRAMEBUFFER_HEIGHT */
+        if (*v > 1) *v = 1 << (31 - __builtin_clz((unsigned)*v));
+        break;
+    case 0x0D3A: /* GL_MAX_VIEWPORT_DIMS */
+        for (int i = 0; i < 2; i++)
+            if (v[i] > 1) v[i] = 1 << (31 - __builtin_clz((unsigned)v[i]));
+        break;
+    case 0x9318: { /* GL_MAX_FRAMEBUFFER_SAMPLES */
+        int max_samples = 0;
+        RP(glGetIntegerv, F_geti)(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
+        if (max_samples > 0 && *v > max_samples) *v = max_samples;
+        break;
+    }
+    }
     if (gl_emul_debug_enabled()) {
         unsigned e = RP(glGetError, unsigned (*)(void))();
         if (e) fprintf(stderr, "[gl-err] glGetIntegerv(0x%x) -> 0x%x\n", pname, e);
@@ -1115,7 +1537,7 @@ static int gl_has_vec4_out(const char* b, size_t n) {
     }
     return 0;
 }
-  
+
 static void dl_shader(unsigned, const char*);
 static void dl_attach(unsigned, unsigned);
 static void dl_install(void);
@@ -1161,6 +1583,755 @@ static size_t leg_apply(char* b, size_t n, char* o) {
     }
     if (ft) on += (size_t)sprintf(o + on, "vec4 ftransform(){return xl_ModelViewProjectionMatrix*xl_Vertex;}\n");
     return on;
+}
+
+/* Mali rejects passing elements loaded from readonly SSBO blocks to function
+ * calls ("Function call discards 'readonly' access qualifier"). Strip the
+ * access qualifier on buffer blocks (not images); writable buffers behave
+ * identically for these read-only accesses. */
+static size_t gl_strip_buffer_qual(char* b, size_t n) {
+    static const char* const quals[] = { "readonly", "writeonly" };
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        size_t wl = j - i;
+        int hit = 0;
+        for (unsigned q = 0; q < 2; q++)
+            if (wl == strlen(quals[q]) && !memcmp(b + i, quals[q], wl)) hit = 1;
+        if (hit) {
+            size_t k = j;
+            int is_buf = 0;
+            for (;;) {
+                while (k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r')) k++;
+                if (k >= n || !((b[k] >= 'a' && b[k] <= 'z') || (b[k] >= 'A' && b[k] <= 'Z') || b[k] == '_')) break;
+                size_t e = k;
+                while (e < n && gl_idch(b[e])) e++;
+                size_t el = e - k;
+                if (el == 6 && !memcmp(b + k, "buffer", 6) && (e == n || b[e] != '(')) { is_buf = 1; break; }
+                static const char* const q2[] = { "coherent","volatile","restrict","readonly","writeonly","layout","std430","std140" };
+                int okq = 0;
+                for (unsigned z = 0; z < sizeof q2 / sizeof q2[0]; z++)
+                    if (el == strlen(q2[z]) && !memcmp(b + k, q2[z], el)) okq = 1;
+                if (!okq) break;
+                k = e;
+                while (k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r')) k++;
+                if (k < n && b[k] == '(') {
+                    int d = 0; size_t m = k;
+                    for (; m < n; m++) {
+                        if (b[m] == '(') d++;
+                        else if (b[m] == ')' && --d == 0) { m++; break; }
+                    }
+                    if (d == 0) k = m;
+                }
+            }
+            if (is_buf) {
+                for (size_t z = i; z < j; z++) b[z] = ' ';
+            }
+        }
+        i = j;
+    }
+    return n;
+}
+
+/* Vertex shaders on Mali cannot have SSBOs. After xs_rewrite() converts the
+ * scalar-array blocks it supports, drop any remaining buffer block declarations
+ * (struct/aggregate blocks from shared headers are not used by vertex stages). */
+static size_t gl_strip_ssbo_vertex(char* b, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i; while (j < n && gl_idch(b[j])) j++;
+        if (j - i == 6 && !memcmp(b + i, "buffer", 6) &&
+            (i == 0 || !gl_idch(b[i - 1])) && (j == n || !gl_idch(b[j]))) {
+            /* find block end: {...}; */
+            size_t k = j;
+            while (k < n && b[k] != '{') { if (b[k] == ';') break; k++; }
+            if (k < n && b[k] == '{') {
+                int d = 0; size_t e = k;
+                for (; e < n; e++) {
+                    if (b[e] == '{') d++;
+                    else if (b[e] == '}' && --d == 0) { e++; break; }
+                }
+                while (e < n && b[e] != ';') e++;
+                if (e < n) e++;
+                /* extend back to start of declaration (layout/qualifiers) */
+                size_t st = i;
+                while (st > 0 && b[st - 1] != ';' && b[st - 1] != '}' && b[st - 1] != '{' &&
+                       b[st - 1] != '\n') st--;
+                if (st > 0 && b[st - 1] == '\n') {
+                    /* include previous layout lines if any start with layout */
+                    size_t ls = st;
+                    while (ls > 0) {
+                        size_t pe = ls - 1;
+                        size_t ps = pe;
+                        while (ps > 0 && b[ps - 1] != '\n') ps--;
+                        size_t q = ps;
+                        while (q < pe && (b[q] == ' ' || b[q] == '\t')) q++;
+                        if (q + 6 <= pe && !memcmp(b + q, "layout", 6) &&
+                            !memchr(b + ps, ';', pe - ps) &&
+                            !memchr(b + ps, '{', pe - ps) &&
+                            !memchr(b + ps, '}', pe - ps)) {
+                            st = ps;
+                            ls = ps;
+                        } else break;
+                    }
+                }
+                for (size_t z = st; z < e; z++) if (b[z] != '\n') b[z] = ' ';
+                i = e; continue;
+            }
+        }
+        i = j;
+    }
+    return n;
+}
+
+/* Virtualize compute work-groups whose logical size exceeds a safe physical
+ * work-group limit.  Some Mali devices report 512 but reject larger shaders
+ * in the compiler (some cap at 384 per dimension).  One physical
+ * work-group of P <= 256 threads loops K chunks (P*K = logical size);
+ * built-ins are rewritten to virtual ids. Top-level barrier() statements are
+ * split into phases across all chunks so barrier ordering between virtual
+ * invocations is preserved. */
+typedef struct { char* p; size_t n, cap; } gv_buf;
+static void gv_put(gv_buf* b, const char* s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        b->cap = (b->n + n + 1) * 2 + 64;
+        b->p = realloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+static void gv_str(gv_buf* b, const char* s) { gv_put(b, s, strlen(s)); }
+static int gv_idch(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    (c >= '0' && c <= '9') || c == '_'; }
+
+static char* gv_rewrite_builtins(const char* b, size_t n, size_t* on,
+                                 unsigned wx, unsigned wy, unsigned wz) {
+    char wgs[80];
+    snprintf(wgs, sizeof wgs, "uvec3(%uu, %uu, %uu)", wx, wy, wz);
+    gv_buf o = {0};
+    for (size_t i = 0; i < n; ) {
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '/') {
+            size_t j = i; while (j < n && b[j] != '\n') j++;
+            gv_put(&o, b + i, j - i); i = j; continue;
+        }
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') {
+            size_t j = i + 2; while (j + 1 < n && !(b[j] == '*' && b[j + 1] == '/')) j++;
+            if (j + 1 < n) j += 2; else j = n;
+            gv_put(&o, b + i, j - i); i = j; continue;
+        }
+        if (b[i] == '"' || b[i] == '\'') {
+            char q = b[i]; size_t j = i + 1;
+            while (j < n && b[j] != q) { if (b[j] == '\\' && j + 1 < n) j += 2; else j++; }
+            if (j < n) j++;
+            gv_put(&o, b + i, j - i); i = j; continue;
+        }
+        if ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || b[i] == '_') {
+            size_t j = i; while (j < n && gv_idch(b[j])) j++;
+            size_t l = j - i;
+            const char* rep = NULL;
+            if (l == 20 && !memcmp(b + i, "gl_LocalInvocationID", 20)) rep = "xs_v_local";
+            else if (l == 23 && !memcmp(b + i, "gl_LocalInvocationIndex", 23)) rep = "xs_v_linear";
+            else if (l == 21 && !memcmp(b + i, "gl_GlobalInvocationID", 21)) rep = "xs_v_global";
+            else if (l == 16 && !memcmp(b + i, "gl_WorkGroupSize", 16)) rep = wgs;
+            if (rep) { gv_str(&o, rep); i = j; continue; }
+            gv_put(&o, b + i, l); i = j; continue;
+        }
+        gv_put(&o, b + i, 1); i++;
+    }
+    if (!o.p) { o.p = malloc(1); o.p[0] = 0; }
+    *on = o.n;
+    return o.p;
+}
+
+typedef struct { size_t a, z; } gv_span;
+static int gv_parse_local_size(const char* b, size_t n, unsigned vals[3],
+                               gv_span* spans, int maxspans, int* conflict, int* bad) {
+    int ns = 0; *conflict = 0; *bad = 0;
+    vals[0] = vals[1] = vals[2] = 0;
+    for (size_t i = 0; i + 6 <= n; ) {
+        if (memcmp(b + i, "layout", 6) || (i && gv_idch(b[i - 1])) || gv_idch(b[i + 6])) { i++; continue; }
+        size_t j = i + 6;
+        while (j < n && s1d_ws(b[j])) j++;
+        if (j >= n || b[j] != '(') { i = j; continue; }
+        int d = 0; size_t op = j, cl = j;
+        for (; cl < n; cl++) {
+            if (b[cl] == '(') d++;
+            else if (b[cl] == ')' && --d == 0) { cl++; break; }
+        }
+        if (d != 0) break;
+        const char* inside = b + op + 1;
+        size_t inlen = cl - op - 2;
+        int has_ls = 0;
+        for (size_t k = 0; k < inlen; ) {
+            if (!gv_idch(inside[k])) { k++; continue; }
+            size_t e = k; while (e < inlen && gv_idch(inside[e])) e++;
+            const char* w = inside + k; size_t wl = e - k;
+            int axis = -1;
+            if (wl == 12 && !memcmp(w, "local_size_x", 12)) axis = 0;
+            else if (wl == 12 && !memcmp(w, "local_size_y", 12)) axis = 1;
+            else if (wl == 12 && !memcmp(w, "local_size_z", 12)) axis = 2;
+            if (axis < 0) { k = e; continue; }
+            has_ls = 1;
+            size_t q = e;
+            while (q < inlen && (inside[q] == ' ' || inside[q] == '\t')) q++;
+            if (q >= inlen || inside[q] != '=') { *bad = 1; break; }
+            q++;
+            while (q < inlen && (inside[q] == ' ' || inside[q] == '\t' ||
+                   inside[q] == '\n' || inside[q] == '\r')) q++;
+            int neg = 0;
+            if (q < inlen && inside[q] == '-') { neg = 1; q++; }
+            size_t d0 = q;
+            unsigned val = 0;
+            while (q < inlen && inside[q] >= '0' && inside[q] <= '9') {
+                if (val < 100000) val = val * 10u + (unsigned)(inside[q] - '0');
+                q++;
+            }
+            if (q == d0 || neg || val == 0) { *bad = 1; break; }
+            size_t q2 = q;
+            while (q2 < inlen && (inside[q2] == ' ' || inside[q2] == '\t')) q2++;
+            if (q2 < inlen && inside[q2] != ',') { *bad = 1; break; }
+            if (vals[axis] && vals[axis] != val) *conflict = 1;
+            vals[axis] = val;
+            k = q;
+        }
+        if (has_ls) {
+            size_t stmt_end = cl;
+            while (stmt_end < n && b[stmt_end] != ';') stmt_end++;
+            if (stmt_end < n) stmt_end++;
+            if (ns < maxspans) { spans[ns].a = i; spans[ns].z = stmt_end; }
+            ns++;
+            i = stmt_end; continue;
+        }
+        i = cl;
+    }
+    return ns;
+}
+
+static int gv_has_word(const char* b, size_t n, const char* w) {
+    size_t wl = strlen(w);
+    for (size_t i = 0; i + wl <= n; i++)
+        if (!memcmp(b + i, w, wl) && (i == 0 || !gv_idch(b[i - 1])) &&
+            (i + wl == n || !gv_idch(b[i + wl]))) return 1;
+    return 0;
+}
+
+static int gv_has_define(const char* b, size_t n, const char* w) {
+    size_t wl = strlen(w);
+    for (size_t i = 0; i < n; ) {
+        size_t le = i;
+        while (le < n && b[le] != '\n') le++;
+        size_t q = i;
+        while (q < le && (b[q] == ' ' || b[q] == '\t')) q++;
+        int found = 0;
+        if (q < le && b[q] == '#') {
+            q++;
+            while (q < le && (b[q] == ' ' || b[q] == '\t')) q++;
+            if (q + 6 <= le && !memcmp(b + q, "define", 6) &&
+                (q + 6 == le || !gv_idch(b[q + 6]))) {
+                q += 6;
+                while (q < le && (b[q] == ' ' || b[q] == '\t')) q++;
+                if (q + wl <= le && !memcmp(b + q, w, wl) &&
+                    (q + wl == le || !gv_idch(b[q + wl]))) found = 1;
+            }
+        }
+        if (found) return 1;
+        i = le < n ? le + 1 : le;
+    }
+    return 0;
+}
+
+typedef struct {
+    char type[48], name[48];
+    size_t st, semi, init_a, init_z;
+    int has_init;
+} gv_decl;
+
+typedef struct {
+    char type[48], name[48], gname[24];
+    int seg;
+} gv_hoist;
+
+static size_t gv_skip_cs(const char* s, size_t n, size_t i) {
+    for (;;) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i = i + 1 < n ? i + 2 : n;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+static int gv_qword(const char* w, size_t l) {
+    static const char* const qs[] = { "const","constexpr","static","inline","highp","mediump",
+        "lowp","coherent","restrict","readonly","writeonly","volatile","flat","smooth",
+        "noperspective","in","out","inout","uniform","shared" };
+    for (unsigned k = 0; k < sizeof qs / sizeof qs[0]; k++)
+        if (strlen(qs[k]) == l && !memcmp(qs[k], w, l)) return 1;
+    return 0;
+}
+
+static int gv_badtype(const char* w, size_t l) {
+    static const char* const bs[] = { "struct","interface","return","if","else","for","while",
+        "switch","case","do","break","continue","discard","layout" };
+    for (unsigned k = 0; k < sizeof bs / sizeof bs[0]; k++)
+        if (strlen(bs[k]) == l && !memcmp(bs[k], w, l)) return 1;
+    return 0;
+}
+
+static int gv_try_decl(const char* s, size_t n, size_t pos, gv_decl* d) {
+    memset(d, 0, sizeof *d);
+    size_t i = pos;
+    int got_type = 0;
+    for (;;) {
+        i = gv_skip_cs(s, n, i);
+        if (i >= n || !((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_'))
+            return 0;
+        size_t a = i;
+        while (i < n && gv_idch(s[i])) i++;
+        size_t l = i - a;
+        if (gv_qword(s + a, l)) continue;
+        if (gv_badtype(s + a, l) || l >= sizeof d->type) return 0;
+        memcpy(d->type, s + a, l); d->type[l] = 0;
+        got_type = 1; break;
+    }
+    if (!got_type) return 0;
+    i = gv_skip_cs(s, n, i);
+    if (i >= n || !((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_'))
+        return 0;
+    size_t na = i;
+    while (i < n && gv_idch(s[i])) i++;
+    size_t nl = i - na;
+    if (!nl || nl >= sizeof d->name) return 0;
+    memcpy(d->name, s + na, nl); d->name[nl] = 0;
+    i = gv_skip_cs(s, n, i);
+    if (i >= n) return 0;
+    if (s[i] == '[' || s[i] == '(') return 0;      /* arrays/ctors: not a simple decl */
+    if (s[i] != '=' && s[i] != ';') return 0;
+    d->st = pos;
+    if (s[i] == ';') { d->semi = i; d->has_init = 0; return 1; }
+    d->has_init = 1;
+    d->init_a = gv_skip_cs(s, n, i + 1);
+    int par = 0, br = 0, bd = 0;
+    size_t k = i + 1;
+    while (k < n) {
+        if (k + 1 < n && s[k] == '/' && s[k + 1] == '/') { while (k < n && s[k] != '\n') k++; continue; }
+        if (k + 1 < n && s[k] == '/' && s[k + 1] == '*') {
+            k += 2; while (k + 1 < n && !(s[k] == '*' && s[k + 1] == '/')) k++; if (k + 1 < n) k += 2; continue;
+        }
+        char c = s[k];
+        if (c == '(') par++; else if (c == ')' && par) par--;
+        else if (c == '[') br++; else if (c == ']' && br) br--;
+        else if (c == '{') bd++; else if (c == '}' && bd) bd--;
+        else if (c == ',' && !par && !br && !bd) return 0;   /* multiple declarators: skip */
+        else if (c == ';' && !par && !br && !bd) break;
+        k++;
+    }
+    if (k >= n || s[k] != ';') return 0;
+    d->semi = k;
+    size_t iz = k;
+    while (iz > d->init_a && (s[iz - 1] == ' ' || s[iz - 1] == '\t' || s[iz - 1] == '\r' || s[iz - 1] == '\n')) iz--;
+    d->init_z = iz;
+    return 1;
+}
+
+static void gv_find_decls(const char* s, size_t n, gv_decl* out, int max, int* nout) {
+    size_t i = 0; int bd = 0, par = 0, br = 0, stmt = 1;
+    while (i < n && *nout < max) {
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++; i = i + 1 < n ? i + 2 : n; continue;
+        }
+        if (s[i] == '#') { while (i < n && s[i] != '\n') i++; continue; }
+        char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+        if (stmt && bd == 0 && par == 0 && br == 0 &&
+            ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) {
+            gv_decl d;
+            if (gv_try_decl(s, n, i, &d)) {
+                if (*nout < max) out[(*nout)++] = d;
+                i = d.semi + 1; stmt = 1; continue;
+            }
+            stmt = 0;
+        }
+        if (c == '{') bd++;
+        else if (c == '}') { if (bd) bd--; if (bd == 0 && par == 0 && br == 0) stmt = 1; }
+        else if (c == '(') { par++; stmt = 0; }
+        else if (c == ')') { if (par) par--; }
+        else if (c == '[') { br++; stmt = 0; }
+        else if (c == ']') { if (br) br--; }
+        else if (c == ';' && bd == 0 && par == 0 && br == 0) stmt = 1;
+        else stmt = 0;
+        i++;
+    }
+}
+
+static int gv_seg_has_ident(const char* s, size_t n, const char* nm) {
+    size_t nl = strlen(nm);
+    for (size_t i = 0; i < n; ) {
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++; i = i + 1 < n ? i + 2 : n; continue;
+        }
+        if (i + 1 < n && s[i] == '"') {
+            char q = s[i++]; while (i < n && s[i] != q) { if (s[i] == '\\' && i + 1 < n) i++; i++; } if (i < n) i++; continue;
+        }
+        if (i + nl <= n && !memcmp(s + i, nm, nl) &&
+            (i == 0 || !gv_idch(s[i - 1])) && (i + nl == n || !gv_idch(s[i + nl]))) {
+            if (i == 0 || s[i - 1] != '.') return 1;
+        }
+        i++;
+    }
+    (void)n;
+    return 0;
+}
+
+static void gv_repl_ident(const char* s, size_t n, const char* nm, const char* rep, gv_buf* o) {
+    size_t nl = strlen(nm), rl = strlen(rep);
+    for (size_t i = 0; i < n; ) {
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+            size_t j = i; while (j < n && s[j] != '\n') j++;
+            gv_put(o, s + i, j - i); i = j; continue;
+        }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            size_t j = i + 2; while (j + 1 < n && !(s[j] == '*' && s[j + 1] == '/')) j++;
+            j = j + 1 < n ? j + 2 : n;
+            gv_put(o, s + i, j - i); i = j; continue;
+        }
+        if (s[i] == '"') {
+            size_t j = i + 1; while (j < n && s[j] != '"') { if (s[j] == '\\' && j + 1 < n) j++; j++; }
+            if (j < n) j++;
+            gv_put(o, s + i, j - i); i = j; continue;
+        }
+        if (i + nl <= n && !memcmp(s + i, nm, nl) &&
+            (i == 0 || (!gv_idch(s[i - 1]) && s[i - 1] != '.')) &&
+            (i + nl == n || !gv_idch(s[i + nl]))) {
+            gv_put(o, rep, rl); i += nl; continue;
+        }
+        gv_put(o, s + i, 1); i++;
+    }
+}
+
+static char* gv_virtualize_compute(const char* b, size_t n, size_t* out_n) {
+    unsigned orig[3]; gv_span spans[16]; int conflict = 0, bad = 0;
+    int ns = gv_parse_local_size(b, n, orig, spans, 16, &conflict, &bad);
+    if (conflict || bad) { *out_n = n; return NULL; }
+    if (!ns) {
+        /* No local size in this shader object.  If it uses runtime compute
+         * builtins, give it a temporary default layout (1,1,1) so it compiles
+         * standalone; link-time merging with another compute shader supplies
+         * the actual program-wide layout.  gl_WorkGroupSize must still fail to
+         * compile without a fixed layout, as required by the GLSL spec. */
+        int graphics_stage =
+            gv_has_define(b, n, "GPU_VERTEX_SHADER") ||
+            gv_has_define(b, n, "GPU_FRAGMENT_SHADER") ||
+            gv_has_define(b, n, "GPU_GEOMETRY_SHADER") ||
+            gv_has_define(b, n, "GPU_TESSELLATION_CONTROL_SHADER") ||
+            gv_has_define(b, n, "GPU_TESSELLATION_EVALUATION_SHADER");
+        int compute_stage = gv_has_define(b, n, "GPU_COMPUTE_SHADER");
+        int uses_builtin =
+            gv_has_word(b, n, "gl_GlobalInvocationID") ||
+            gv_has_word(b, n, "gl_LocalInvocationID") ||
+            gv_has_word(b, n, "gl_LocalInvocationIndex") ||
+            gv_has_word(b, n, "gl_WorkGroupID") ||
+            gv_has_word(b, n, "gl_NumWorkGroups");
+        if (!uses_builtin || gv_has_word(b, n, "gl_WorkGroupSize") ||
+            (graphics_stage && !compute_stage)) {
+            *out_n = n;
+            return NULL;
+        }
+        gv_buf fr = {0};
+        gv_str(&fr, "layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n");
+        gv_put(&fr, b, n);
+        *out_n = fr.n;
+        return fr.p;
+    }
+    unsigned wx = orig[0] ? orig[0] : 1u;
+    unsigned wy = orig[1] ? orig[1] : 1u;
+    unsigned wz = orig[2] ? orig[2] : 1u;
+    unsigned long long N = (unsigned long long)wx * wy * wz;
+    if (ns == 1 && N <= 256ULL && wx <= 256 && wy <= 256 && wz <= 256) {
+        *out_n = n; return NULL;
+    }
+    int virt = (N > 256ULL || wx > 256 || wy > 256 || wz > 256);
+    unsigned P = 0, K = 1;
+    if (virt) {
+        for (unsigned d = 256; d >= 1; d--)
+            if (N % d == 0) { P = d; break; }
+        if (!P) { *out_n = n; return NULL; }
+        K = (unsigned)(N / P);
+    }
+    unsigned out_px = virt ? P : wx;
+    unsigned out_py = virt ? 1u : wy;
+    unsigned out_pz = virt ? 1u : wz;
+
+    gv_buf blanked = {0};
+    size_t last = 0;
+    for (int si = 0; si < ns && si < 16; si++) {
+        gv_span sp = spans[si];
+        gv_put(&blanked, b + last, sp.a - last);
+        for (size_t z = sp.a; z < sp.z; z++) {
+            char c = b[z] == '\n' ? '\n' : ' ';
+            gv_put(&blanked, &c, 1);
+        }
+        last = sp.z;
+    }
+    gv_put(&blanked, b + last, n - last);
+
+    size_t b2n = 0;
+    char* b2 = NULL;
+    if (virt) b2 = gv_rewrite_builtins(blanked.p, blanked.n, &b2n, wx, wy, wz);
+    else { b2 = blanked.p; b2n = blanked.n; blanked.p = NULL; }
+    free(blanked.p);
+
+    gv_buf res = {0};
+    char hdr[256];
+    if (virt) gv_str(&res, "uint xs_v_linear; uvec3 xs_v_local; uvec3 xs_v_global;\n");
+    snprintf(hdr, sizeof hdr,
+             "layout(local_size_x = %u, local_size_y = %u, local_size_z = %u) in;\n",
+             out_px, out_py, out_pz);
+    gv_str(&res, hdr);
+
+    if (!virt) {
+        gv_put(&res, b2, b2n);
+        free(b2);
+        *out_n = res.n;
+        return res.p;
+    }
+
+    /* locate main definition */
+    size_t main_tok = (size_t)-1, body_a = 0, body_z = 0;
+    for (size_t i = 0; i + 4 <= b2n; ) {
+        if (b2[i] == '/' && i + 1 < b2n && b2[i + 1] == '/') { while (i < b2n && b2[i] != '\n') i++; continue; }
+        if (b2[i] == '/' && i + 1 < b2n && b2[i + 1] == '*') { i += 2; while (i + 1 < b2n && !(b2[i] == '*' && b2[i + 1] == '/')) i++; i += 2; continue; }
+        if ((b2[i] >= 'a' && b2[i] <= 'z') || (b2[i] >= 'A' && b2[i] <= 'Z') || b2[i] == '_') {
+            size_t j = i; while (j < b2n && gv_idch(b2[j])) j++;
+            if (j - i == 4 && !memcmp(b2 + i, "main", 4)) {
+                size_t q = j; while (q < b2n && s1d_ws(b2[q])) q++;
+                if (q < b2n && b2[q] == '(') {
+                    int d = 0; size_t op = q, cl = q;
+                    for (; cl < b2n; cl++) { if (b2[cl] == '(') d++; else if (b2[cl] == ')' && --d == 0) { cl++; break; } }
+                    size_t br = cl; while (br < b2n && s1d_ws(b2[br])) br++;
+                    if (d == 0 && br < b2n && b2[br] == '{') {
+                        int bd = 0; size_t en = br;
+                        for (; en < b2n; en++) {
+                            if (b2[en] == '/' && en + 1 < b2n && b2[en + 1] == '/') { while (en < b2n && b2[en] != '\n') en++; continue; }
+                            if (b2[en] == '/' && en + 1 < b2n && b2[en + 1] == '*') { en += 2; while (en + 1 < b2n && !(b2[en] == '*' && b2[en + 1] == '/')) en++; if (en + 1 < b2n) en++; continue; }
+                            if (b2[en] == '{') bd++;
+                            else if (b2[en] == '}' && --bd == 0) break;
+                        }
+                        if (bd == 0 && en < b2n) {
+                            main_tok = i; body_a = br + 1; body_z = en; break;
+                        }
+                    }
+                }
+            }
+            i = j; continue;
+        }
+        i++;
+    }
+    if (main_tok == (size_t)-1) {
+        /* no main: just emit rewritten source with layout/globals */
+        gv_put(&res, b2, b2n);
+        free(b2);
+        *out_n = res.n;
+        return res.p;
+    }
+    /* start of declaration before main (return type/qualifiers) */
+    size_t decl_start = main_tok;
+    while (decl_start > 0 && s1d_ws(b2[decl_start - 1])) decl_start--;
+    {
+        size_t we = decl_start;
+        while (decl_start > 0 && gv_idch(b2[decl_start - 1])) decl_start--;
+        if (decl_start == we) decl_start = main_tok;
+    }
+    while (decl_start > 0 && (b2[decl_start - 1] == ' ' || b2[decl_start - 1] == '\t')) decl_start--;
+    gv_put(&res, b2, decl_start);
+
+    /* split main body at top-level barrier(); statements */
+    gv_span* bs = NULL; int nb = 0, bcap = 0;
+    int bd = 0;
+    for (size_t i = body_a; i < body_z; ) {
+        if (b2[i] == '/' && i + 1 < b2n && b2[i + 1] == '/') { while (i < body_z && b2[i] != '\n') i++; continue; }
+        if (b2[i] == '/' && i + 1 < b2n && b2[i + 1] == '*') { i += 2; while (i + 1 < body_z && !(b2[i] == '*' && b2[i + 1] == '/')) i++; i += 2; continue; }
+        if (b2[i] == '{') { bd++; i++; continue; }
+        if (b2[i] == '}') { if (bd) bd--; i++; continue; }
+        if ((b2[i] >= 'a' && b2[i] <= 'z') || b2[i] == '_') {
+            size_t j = i; while (j < body_z && gv_idch(b2[j])) j++;
+            if (bd == 0 && j - i == 7 && !memcmp(b2 + i, "barrier", 7)) {
+                size_t q = j; while (q < body_z && s1d_ws(b2[q])) q++;
+                if (q < body_z && b2[q] == '(') {
+                    q++; while (q < body_z && s1d_ws(b2[q])) q++;
+                    if (q < body_z && b2[q] == ')') {
+                        q++; while (q < body_z && s1d_ws(b2[q])) q++;
+                        if (q < body_z && b2[q] == ';') {
+                            q++;
+                            if (nb == bcap) {
+                                int nc = bcap ? bcap * 2 : 16;
+                                gv_span* nbs = realloc(bs, (size_t)nc * sizeof *nbs);
+                                if (!nbs) { free(bs); free(res.p); free(b2); *out_n = 0; return NULL; }
+                                bs = nbs; bcap = nc;
+                            }
+                            bs[nb].a = i; bs[nb].z = q;
+                            nb++;
+                            i = q; continue;
+                        }
+                    }
+                }
+            }
+            i = j; continue;
+        }
+        i++;
+    }
+    int nseg = nb + 1;
+    size_t* seg_a = calloc((size_t)nseg, sizeof *seg_a);
+    size_t* seg_z = calloc((size_t)nseg, sizeof *seg_z);
+    char** seg_txt = calloc((size_t)nseg, sizeof *seg_txt);
+    size_t* seg_len = calloc((size_t)nseg, sizeof *seg_len);
+    if (!seg_a || !seg_z || !seg_txt || !seg_len) {
+        free(seg_a); free(seg_z); free(seg_txt); free(seg_len);
+        free(bs); free(res.p); free(b2); *out_n = 0; return NULL;
+    }
+    for (int seg = 0; seg < nseg; seg++) {
+        seg_a[seg] = (seg == 0) ? body_a : bs[seg - 1].z;
+        seg_z[seg] = (seg == nb) ? body_z : bs[seg].a;
+        seg_len[seg] = seg_z[seg] - seg_a[seg];
+    }
+    enum { GV_MAXD = 48 };
+    gv_decl* decls = calloc((size_t)nseg * GV_MAXD, sizeof(gv_decl));
+    int* ndecl = calloc((size_t)nseg, sizeof(int));
+    gv_hoist ho[96]; int nho = 0;
+    if (decls && ndecl) {
+        for (int seg = 0; seg < nseg; seg++) {
+            ndecl[seg] = 0;
+            gv_find_decls(b2 + seg_a[seg], seg_len[seg], decls + (size_t)seg * GV_MAXD, GV_MAXD, &ndecl[seg]);
+        }
+        for (int seg = 0; seg < nseg; seg++) {
+            gv_decl* ds = decls + (size_t)seg * GV_MAXD;
+            for (int di = 0; di < ndecl[seg]; di++) {
+                int used_later = 0;
+                for (int t = seg + 1; t < nseg && !used_later; t++)
+                    if (gv_seg_has_ident(b2 + seg_a[t], seg_len[t], ds[di].name)) used_later = 1;
+                if (!used_later || nho >= 96) continue;
+                gv_hoist* h = &ho[nho];
+                memcpy(h->type, ds[di].type, sizeof h->type);
+                memcpy(h->name, ds[di].name, sizeof h->name);
+                snprintf(h->gname, sizeof h->gname, "xs_gv_%d", nho);
+                h->seg = seg;
+                nho++;
+            }
+        }
+        /* transform each segment: rewrite hoisted declarations and references */
+        for (int seg = 0; seg < nseg; seg++) {
+            gv_buf cur = {0};
+            gv_put(&cur, b2 + seg_a[seg], seg_len[seg]);
+            /* declaration edits, descending position */
+            int hidx[96], nh = 0;
+            for (int h = 0; h < nho; h++) if (ho[h].seg == seg) hidx[nh++] = h;
+            for (int a = 0; a < nh; a++)
+                for (int b2i = a + 1; b2i < nh; b2i++) {
+                    if (hidx[b2i] > hidx[a]) { int t = hidx[a]; hidx[a] = hidx[b2i]; hidx[b2i] = t; }
+                }
+            /* find matching decl for each hoisted name in this segment */
+            for (int a = 0; a < nh; a++) {
+                int h = hidx[a];
+                gv_decl* ds = decls + (size_t)seg * GV_MAXD;
+                int found = -1;
+                for (int di = 0; di < ndecl[seg]; di++)
+                    if (!strcmp(ds[di].name, ho[h].name)) { found = di; break; }
+                if (found < 0) continue;
+                gv_decl* d = &ds[found];
+                if (d->st >= cur.n || d->semi >= cur.n) continue;
+                gv_buf rep = {0};
+                char gbuf[80];
+                snprintf(gbuf, sizeof gbuf, "%s[xs_c]", ho[h].gname);
+                if (d->has_init) {
+                    gv_put(&rep, gbuf, strlen(gbuf));
+                    gv_put(&rep, " = ", 3);
+                    if (d->init_z > d->init_a)
+                        gv_put(&rep, b2 + seg_a[seg] + d->init_a, d->init_z - d->init_a);
+                    else
+                        gv_put(&rep, "0", 1);
+                    gv_put(&rep, ";", 1);
+                } else {
+                    gv_put(&rep, ";", 1);
+                }
+                size_t oldn = d->semi + 1 - d->st;
+                if (rep.n > oldn) {
+                    gv_buf nxt = {0};
+                    gv_put(&nxt, cur.p, d->st);
+                    gv_put(&nxt, rep.p ? rep.p : "", rep.n);
+                    gv_put(&nxt, cur.p + d->semi + 1, cur.n - (d->semi + 1));
+                    free(cur.p); cur = nxt;
+                } else {
+                    memcpy(cur.p + d->st, rep.p ? rep.p : "", rep.n);
+                    if (rep.n < oldn) {
+                        memmove(cur.p + d->st + rep.n, cur.p + d->semi + 1, cur.n - (d->semi + 1));
+                        cur.n -= oldn - rep.n;
+                    }
+                    cur.p[cur.n] = 0;
+                }
+                free(rep.p);
+            }
+            /* token replacements for hoisted names declared in seg<=this */
+            for (int h = 0; h < nho; h++) {
+                if (ho[h].seg > seg) continue;
+                char gbuf[80];
+                snprintf(gbuf, sizeof gbuf, "%s[xs_c]", ho[h].gname);
+                gv_buf nxt = {0};
+                gv_repl_ident(cur.p ? cur.p : "", cur.n, ho[h].name, gbuf, &nxt);
+                free(cur.p); cur = nxt;
+            }
+            seg_txt[seg] = cur.p ? cur.p : strdup("");
+            seg_len[seg] = cur.n;
+        }
+    }
+    gv_buf wrap = {0};
+    char buf[512], pre[256];
+    snprintf(pre, sizeof pre,
+        "void main() {\n"
+        "  uint xs_p = gl_LocalInvocationID.x;\n");
+    snprintf(buf, sizeof buf,
+        "  for (uint xs_c = 0u; xs_c < %uu; xs_c++) {\n"
+        "    xs_v_linear = xs_c * %uu + xs_p;\n"
+        "    xs_v_local = uvec3(xs_v_linear %% %uu,\n"
+        "                       (xs_v_linear / %uu) %% %uu,\n"
+        "                       xs_v_linear / (%uu * %uu));\n"
+        "    xs_v_global = gl_WorkGroupID * uvec3(%uu, %uu, %uu) + xs_v_local;\n",
+        K, P, wx, wx, wy, wx, wy, wx, wy, wz);
+    for (int h = 0; h < nho; h++) {
+        char gd[160];
+        snprintf(gd, sizeof gd, "%s %s[%uu];\n", ho[h].type, ho[h].gname, K);
+        gv_str(&res, gd);
+    }
+    gv_str(&wrap, pre);
+    for (int seg = 0; seg < nseg; seg++) {
+        gv_str(&wrap, buf);
+        gv_str(&wrap, "    {\n");
+        if (seg_txt[seg]) gv_put(&wrap, seg_txt[seg], seg_len[seg]);
+        else gv_put(&wrap, b2 + seg_a[seg], seg_len[seg]);
+        gv_str(&wrap, "\n    }\n  }\n");
+        if (seg < nseg - 1) gv_str(&wrap, "  barrier();\n");
+    }
+    gv_str(&wrap, "}\n");
+    gv_put(&res, wrap.p ? wrap.p : "", wrap.n);
+    free(wrap.p);
+    for (int seg = 0; seg < nseg; seg++) free(seg_txt[seg]);
+    free(seg_txt); free(seg_len); free(seg_a); free(seg_z); free(bs);
+    free(decls); free(ndecl);
+    gv_put(&res, b2 + body_z + 1, b2n - (body_z + 1));
+    free(b2);
+    *out_n = res.n;
+    return res.p;
 }
 
 static void gl_strip_depth_layout(char* b, size_t n) {
@@ -1235,6 +2406,1078 @@ static size_t gl_strip_offset_layout(char* b, size_t n) {
     return n;
 }
 
+/* GLSL ES 3.20 only allows a small subset of image format layout qualifiers.
+ * Desktop GLSL (including the Blender shader corpus) uses formats such as
+ * r16f, rgb10_a2, rg16, etc. Rewrite those tokens to the closest supported ES
+ * format. */
+static int gl_is_image_type_tok(const char* s, size_t l);
+static int gl_line_has_image_format(const char* l, size_t n) {
+    static const char* const fmts[] = {
+        "rgba32f","rgba16f","rg32f","rg16f","r32f","r16f","r11f_g11f_b10f","rgba8","rgba8_snorm",
+        "rg8","rg8_snorm","r8","r8_snorm","rgba32i","rgba16i","rg32i","rg16i","r32i","r16i","r8i",
+        "rgba32ui","rgba16ui","rg32ui","rg16ui","r32ui","r16ui","r8ui","rgba8i","rgba8ui",
+        "rg8i","rg8ui","r8ui","rg8_snorm","rgba16","rgba16_snorm","rgb10_a2","rgb10_a2ui"
+    };
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(l[i])) { i++; continue; }
+        size_t j = i; while (j < n && gl_idch(l[j])) j++;
+        size_t wl = j - i;
+        for (unsigned k = 0; k < sizeof fmts / sizeof fmts[0]; k++) {
+            if (wl == strlen(fmts[k]) && !memcmp(l + i, fmts[k], wl)) return 1;
+        }
+        i = j;
+    }
+    return 0;
+}
+
+/* Desktop GLSL permits image declarations without a format layout qualifier
+ * (the format is then taken from glBindImageTexture). GLSL ES/Mali requires
+ * an explicit format; add rgba8 as the default for formatless images. */
+static char* gl_add_default_image_formats(const char* b, size_t n, size_t* out_n) {
+    gv_buf o = {0};
+    size_t last = 0;
+    for (size_t ls = 0; ls < n; ) {
+        size_t le = ls; while (le < n && b[le] != '\n') le++;
+        /* find a 'uniform' word and an image type on this line */
+        int has_uniform = 0, has_image = 0;
+        size_t uword = 0;
+        for (size_t i = ls; i < le; ) {
+            if (b[i] == '/' && i + 1 < le && b[i + 1] == '/') break;
+            if (!gl_idch(b[i])) { i++; continue; }
+            size_t j = i; while (j < le && gl_idch(b[j])) j++;
+            size_t wl = j - i;
+            if (wl == 7 && !memcmp(b + i, "uniform", 7)) { has_uniform = 1; uword = i; }
+            if (gl_is_image_type_tok(b + i, wl)) has_image = 1;
+            i = j;
+        }
+        if (has_uniform && has_image && !gl_line_has_image_format(b + ls, le - ls)) {
+            /* insert into existing layout(...) if present before the type */
+            const char* lay = NULL;
+            for (size_t i = ls; i + 6 < le; i++) {
+                if (!memcmp(b + i, "layout", 6) && (i == ls || !gl_idch(b[i - 1])) && !gl_idch(b[i + 6]))
+                    { lay = b + i; break; }
+            }
+            gv_put(&o, b + last, ls - last);
+            last = ls;
+            if (lay) {
+                size_t op = (size_t)(lay - b) + 6;
+                while (op < n && s1d_ws(b[op])) op++;
+                if (op < n && b[op] == '(') {
+                    gv_put(&o, b + ls, op - ls + 1);  /* include '(' */
+                    gv_str(&o, "rgba8, ");
+                    gv_put(&o, b + op + 1, le - op - 1);
+                    last = le;
+                }
+            } else {
+                size_t ins = ls;
+                while (ins < le && (b[ins] == ' ' || b[ins] == '\t')) ins++;
+                gv_put(&o, b + ls, ins - ls);
+                gv_str(&o, "layout(rgba8) ");
+                gv_put(&o, b + ins, le - ins);
+                last = le;
+            }
+        }
+        ls = le + (le < n ? 1 : 0);
+    }
+    if (o.n == 0 || o.p == NULL) { free(o.p); *out_n = n; return NULL; }
+    size_t tail = n - last;
+    gv_put(&o, b + last, tail);
+    *out_n = o.n;
+    return o.p;
+}
+
+static char* gl_fix_image_format_tokens(const char* b, size_t n, size_t* out_n) {
+    static const struct { const char* from; const char* to; } map[] = {
+        { "rgb10_a2",    "rgba16f" },
+        { "rgb10_a2ui",  "rgba16ui" },
+        { "rgba16",      "rgba16f" },
+        { "rgba16_snorm","rgba16f" },
+        { "rg16",        "rgba16f" },
+        { "rg16_snorm",  "rgba8_snorm" },
+        { "rg16f",       "rgba16f" },
+        { "rg32f",       "rgba32f" },
+        { "rg16ui",      "rgba16ui" },
+        { "rg16i",       "rgba16i" },
+        { "rg8",         "rgba8" },
+        { "rg8_snorm",   "rgba8_snorm" },
+        { "rg8ui",       "rgba8ui" },
+        { "rg8i",        "rgba8i" },
+        { "r16f",        "r32f" },
+        { "r16",         "r32f" },
+        { "r16_snorm",   "r32f" },
+        { "r16ui",       "r32ui" },
+        { "r16i",        "r32i" },
+        { "r8",          "r32f" },
+        { "r8_snorm",    "r32f" },
+        { "r8ui",        "r32ui" },
+        { "r8i",         "r32i" },
+        { "r11f_g11f_b10f", "rgba16f" },
+    };
+    gv_buf o = {0};
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(b[i])) { gv_put(&o, b + i, 1); i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        size_t len = j - i;
+        int matched = 0;
+        for (unsigned k = 0; k < sizeof map / sizeof map[0]; k++) {
+            const char* from = map[k].from;
+            if (strlen(from) != len || memcmp(b + i, from, len)) continue;
+            const char* to = map[k].to;
+            gv_str(&o, to);
+            matched = 1;
+            break;
+        }
+        if (!matched) gv_put(&o, b + i, len);
+        i = j;
+    }
+    if (!o.p && n) return NULL;
+    *out_n = o.n;
+    return o.p ? o.p : strdup("");
+}
+
+/* ---- GLSL ES image memory qualifiers ----
+ * GLSL ES requires readonly/writeonly on image declarations for all formats
+ * except r32f/r32i/r32ui. Desktop GLSL allows unqualified read/write images.
+ * For an unqualified image used for both loads and stores, split it into two
+ * variables sharing the same binding (readonly for loads, writeonly for stores)
+ * and redirect imageStore/imageAtomic calls to the writeonly alias. */
+static int gl_has_word_range(const char* b, size_t a, size_t z, const char* w) {
+    size_t wl = strlen(w);
+    if (wl == 0 || z < a) return 0;
+    for (size_t i = a; i + wl <= z; i++)
+        if (!memcmp(b + i, w, wl) && (i == a || !gl_idch(b[i - 1])) &&
+            (i + wl == z || !gl_idch(b[i + wl]))) return 1;
+    return 0;
+}
+
+static int gl_is_image_type_tok(const char* s, size_t l) {
+    static const char* const base[] = {
+        "image1D","image2D","image3D","imageCube","image2DRect","image1DArray",
+        "image2DArray","imageBuffer","imageCubeArray","image2DMS","image2DMSArray"
+    };
+    for (unsigned k = 0; k < sizeof base / sizeof base[0]; k++) {
+        size_t bl = strlen(base[k]);
+        if (l >= bl && !memcmp(s, base[k], bl)) return 1;
+        if (l == bl + 1 && (s[0] == 'i' || s[0] == 'u') && !memcmp(s + 1, base[k], bl)) return 1;
+    }
+    return 0;
+}
+
+static int gl_image_call_access(const char* b, size_t n, size_t p) {
+    size_t z = p;
+    while (z > 0 && s1d_ws(b[z - 1])) z--;
+    if (z == 0 || b[z - 1] != '(') return 0;
+    size_t fe = z - 1;
+    while (fe > 0 && s1d_ws(b[fe - 1])) fe--;
+    size_t fs = fe;
+    while (fs > 0 && gl_idch(b[fs - 1])) fs--;
+    size_t fl = fe - fs;
+    if (fl >= 10 && !memcmp(b + fs, "imageStore", 10)) return 1;
+    if (fl >= 11 && !memcmp(b + fs, "imageAtomic", 11)) return 1;
+    if (fl >= 9 && !memcmp(b + fs, "imageLoad", 9)) return 2;
+    return 0;
+}
+
+typedef struct {
+    size_t start, end, tpos, npos;
+    char name[48], alias[64];
+    int action; /* 1 = insert qualifier, 2 = split read+write */
+    char qual[12];
+} gl_img_fix;
+
+static char* gl_fix_image_memory(const char* b, size_t n, size_t* out_n) {
+    gl_img_fix d[128];
+    int nd = 0;
+    for (size_t i = 0; i < n && nd < 128; ) {
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        size_t tl = j - i;
+        if (!gl_is_image_type_tok(b + i, tl)) { i = j; continue; }
+        size_t st = i;
+        while (st > 0 && b[st - 1] != ';' && b[st - 1] != '{' && b[st - 1] != '}' &&
+               b[st - 1] != '\n') st--;
+        size_t en = j;
+        while (en < n && b[en] != ';' && b[en] != '{' && b[en] != '}') en++;
+        if (en >= n || b[en] != ';') { i = j; continue; }
+        en++;
+        if (!gl_has_word_range(b, st, i, "layout") &&
+            !gl_has_word_range(b, st, i, "uniform")) { i = j; continue; }
+        if (gl_has_word_range(b, st, i, "readonly") ||
+            gl_has_word_range(b, st, i, "writeonly")) { i = en; continue; }
+        size_t k = j;
+        while (k < en && s1d_ws(b[k])) k++;
+        size_t ns = k;
+        while (k < en && gl_idch(b[k])) k++;
+        size_t nl = k - ns;
+        if (nl == 0 || nl >= 48) { i = en; continue; }
+        /* r32* image formats are allowed to be unqualified read/write. */
+        if (gl_has_word_range(b, st, i, "r32f") ||
+            gl_has_word_range(b, st, i, "r32i") ||
+            gl_has_word_range(b, st, i, "r32ui")) { i = en; continue; }
+        int rd = 0, wr = 0;
+        for (size_t p = 0; p < n; ) {
+            if (!gl_idch(b[p])) { p++; continue; }
+            size_t q = p;
+            while (q < n && gl_idch(b[q])) q++;
+            if (q - p == nl && !memcmp(b + p, b + ns, nl) && !(p >= st && p < en)) {
+                int a = gl_image_call_access(b, n, p);
+                if (a == 1) wr = 1;
+                else if (a == 2) rd = 1;
+            }
+            p = q;
+        }
+        if (!rd && !wr) rd = 1;
+        gl_img_fix* f = &d[nd++];
+        memset(f, 0, sizeof *f);
+        f->start = st; f->end = en; f->tpos = i; f->npos = ns;
+        memcpy(f->name, b + ns, nl); f->name[nl] = 0;
+        if (rd && wr) {
+            f->action = 2;
+            snprintf(f->alias, sizeof f->alias, "%s_xs_w", f->name);
+        } else {
+            f->action = 1;
+            strcpy(f->qual, wr ? "writeonly" : "readonly");
+        }
+        i = en;
+    }
+    size_t cap2 = n * 2 + 8192;
+    char* tmp = malloc(cap2);
+    if (!tmp) { *out_n = n; return NULL; }
+    size_t tn = 0, pos = 0;
+    for (int x = 0; x < nd; x++) {
+        gl_img_fix* f = &d[x];
+        if (f->start < pos) continue;
+        size_t cpy = f->start - pos;
+        if (tn + cpy + 32 >= cap2) break;
+        memcpy(tmp + tn, b + pos, cpy); tn += cpy;
+        pos = f->start;
+        size_t seglen = f->end - f->start;
+        size_t tp = f->tpos - f->start, np = f->npos - f->start;
+        if (f->action == 1) {
+            size_t ql = strlen(f->qual);
+            if (tn + seglen + ql + 4 >= cap2) break;
+            memcpy(tmp + tn, b + f->start, tp); tn += tp;
+            memcpy(tmp + tn, f->qual, ql); tn += ql;
+            tmp[tn++] = ' ';
+            memcpy(tmp + tn, b + f->start + tp, seglen - tp); tn += seglen - tp;
+        } else {
+            size_t al = strlen(f->alias);
+            if (tn + seglen * 2 + al + 32 >= cap2) break;
+            memcpy(tmp + tn, b + f->start, tp); tn += tp;
+            memcpy(tmp + tn, "readonly ", 9); tn += 9;
+            memcpy(tmp + tn, b + f->start + tp, seglen - tp); tn += seglen - tp;
+            tmp[tn++] = '\n';
+            memcpy(tmp + tn, b + f->start, tp); tn += tp;
+            memcpy(tmp + tn, "writeonly ", 10); tn += 10;
+            size_t mid = np - tp;
+            memcpy(tmp + tn, b + f->start + tp, mid); tn += mid;
+            memcpy(tmp + tn, f->alias, al); tn += al;
+            size_t tail = seglen - np - strlen(f->name);
+            memcpy(tmp + tn, b + f->start + np + strlen(f->name), tail); tn += tail;
+        }
+        pos = f->end;
+    }
+    if (nd == 0 || pos < n) {
+        size_t rest = n - pos;
+        if (tn + rest + 8 >= cap2) {
+            cap2 = tn + rest + 64;
+            tmp = realloc(tmp, cap2);
+        }
+        memcpy(tmp + tn, b + pos, rest); tn += rest;
+    }
+    tmp[tn] = 0;
+    /* Redirect imageStore/imageAtomic calls for split declarations. */
+    int any_split = 0;
+    for (int x = 0; x < nd; x++) if (d[x].action == 2) any_split = 1;
+    if (any_split) {
+        size_t cap3 = tn * 2 + 8192;
+        char* out = malloc(cap3);
+        if (out) {
+            size_t o = 0;
+            for (size_t p = 0; p < tn; ) {
+                if (!gl_idch(tmp[p])) { out[o++] = tmp[p++]; continue; }
+                size_t q = p;
+                while (q < tn && gl_idch(tmp[q])) q++;
+                size_t tl = q - p;
+                const char* repl = NULL;
+                if (gl_image_call_access(tmp, tn, p) == 1) {
+                    for (int x = 0; x < nd; x++) {
+                        if (d[x].action == 2 && strlen(d[x].name) == tl &&
+                            !memcmp(tmp + p, d[x].name, tl)) {
+                            repl = d[x].alias; break;
+                        }
+                    }
+                }
+                if (repl) {
+                    size_t rl = strlen(repl);
+                    if (o + rl + 32 >= cap3) break;
+                    memcpy(out + o, repl, rl); o += rl;
+                } else {
+                    memcpy(out + o, tmp + p, tl); o += tl;
+                }
+                p = q;
+            }
+            out[o] = 0;
+            free(tmp);
+            *out_n = o;
+            return out;
+        }
+    }
+    *out_n = tn;
+    return tmp;
+}
+
+/* Desktop GL allows image units to be assigned at draw time through
+ * glUniform1i(location, unit).  GLES does not: image uniform values are
+ * fixed by layout(binding = ...) at link time.  Give every translated
+ * image uniform declaration a unique physical binding; the runtime layer
+ * mirrors the logical image unit bindings onto those physical units. */
+static int gl_count_image_slots(const char* b, size_t n) {
+    int total = 0;
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        size_t tl = j - i;
+        if (!gl_is_image_type_tok(b + i, tl)) { i = j; continue; }
+        size_t ls = i;
+        while (ls > 0 && b[ls - 1] != '\n') ls--;
+        size_t lq = ls;
+        while (lq < i && (b[lq] == ' ' || b[lq] == '\t')) lq++;
+        if (lq < i && b[lq] == '#') { i = j; continue; }
+        size_t st = i;
+        while (st > 0 && b[st - 1] != ';' && b[st - 1] != '{' && b[st - 1] != '}') st--;
+        size_t en = j;
+        while (en < n && b[en] != ';' && b[en] != '{' && b[en] != '}') en++;
+        if (en >= n || b[en] != ';') { i = j; continue; }
+        if (!gl_has_word_range(b, st, i, "uniform")) { i = en + 1; continue; }
+        size_t k = j;
+        while (k < en && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r')) k++;
+        size_t ns = k;
+        while (k < en && gl_idch(b[k])) k++;
+        if (k == ns) { i = en + 1; continue; }
+        size_t q = k;
+        while (q < en && (b[q] == ' ' || b[q] == '\t' || b[q] == '\n' || b[q] == '\r')) q++;
+        int arr = 1;
+        if (q < en && b[q] == '[') {
+            q++;
+            while (q < en && (b[q] == ' ' || b[q] == '\t')) q++;
+            int v = 0, any = 0;
+            while (q < en && b[q] >= '0' && b[q] <= '9') { v = v * 10 + (b[q] - '0'); q++; any = 1; }
+            if (any && v > 0) arr = v;
+        }
+        if (arr > 32) arr = 32;
+        total += arr;
+        i = en + 1;
+    }
+    return total;
+}
+static char* gl_assign_image_bindings(const char* b, size_t n, size_t* out_n) {
+    typedef struct { size_t pos, end; char rep[48]; int len; } img_edit;
+    img_edit ed[256];
+    int ne = 0, nb = 0;
+    int nslots = gl_count_image_slots(b, n);
+    const char* nrm = getenv("GLX_IMG_NOREMAP");
+    /* Leave physical image unit 20 free for the MRT fallback image-store
+     * output (see gl_mrt.c).  App image uniforms occupy [20-nslots, 19]. */
+    int ibase = (nslots > 0 && nslots <= 8 && !(nrm && nrm[0] && nrm[0] != '0')) ? 20 - nslots : 0;
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        size_t tl = j - i;
+        if (!gl_is_image_type_tok(b + i, tl)) { i = j; continue; }
+        size_t ls = i;
+        while (ls > 0 && b[ls - 1] != '\n') ls--;
+        size_t lq = ls;
+        while (lq < i && (b[lq] == ' ' || b[lq] == '\t')) lq++;
+        if (lq < i && b[lq] == '#') { i = j; continue; }
+        size_t st = i;
+        while (st > 0 && b[st - 1] != ';' && b[st - 1] != '{' && b[st - 1] != '}') st--;
+        size_t en = j;
+        while (en < n && b[en] != ';' && b[en] != '{' && b[en] != '}') en++;
+        if (en >= n || b[en] != ';') { i = j; continue; }
+        if (!gl_has_word_range(b, st, i, "uniform")) { i = en + 1; continue; }
+        size_t k = j;
+        while (k < en && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r')) k++;
+        size_t ns = k;
+        while (k < en && gl_idch(b[k])) k++;
+        if (k == ns) { i = en + 1; continue; }
+        size_t q = k;
+        while (q < en && (b[q] == ' ' || b[q] == '\t' || b[q] == '\n' || b[q] == '\r')) q++;
+        int arr = 1;
+        if (q < en && b[q] == '[') {
+            q++;
+            while (q < en && (b[q] == ' ' || b[q] == '\t')) q++;
+            int v = 0, any = 0;
+            while (q < en && b[q] >= '0' && b[q] <= '9') { v = v * 10 + (b[q] - '0'); q++; any = 1; }
+            if (any && v > 0) arr = v;
+        }
+        if (arr > 32) arr = 32;
+        int bind = ibase + nb;
+        nb += arr;
+        size_t lop = 0, lcp = 0;
+        int has_layout = 0;
+        for (size_t p = st; p + 6 <= i; p++) {
+            if (!memcmp(b + p, "layout", 6) &&
+                (p == st || !gl_idch(b[p - 1])) &&
+                (p + 6 >= n || !gl_idch(b[p + 6]))) {
+                size_t z = p + 6;
+                while (z < i && (b[z] == ' ' || b[z] == '\t' || b[z] == '\n' || b[z] == '\r')) z++;
+                if (z < i && b[z] == '(') {
+                    size_t e = z + 1;
+                    int depth = 1;
+                    while (e < en && depth > 0) {
+                        if (b[e] == '(') depth++;
+                        else if (b[e] == ')') depth--;
+                        if (depth > 0) e++;
+                    }
+                    if (depth == 0) { lop = z; lcp = e; has_layout = 1; break; }
+                }
+            }
+        }
+        if (ne >= 256) { i = en + 1; continue; }
+        img_edit* edt = &ed[ne];
+        if (has_layout) {
+            int found = 0;
+            for (size_t p = lop + 1; p + 7 <= lcp; p++) {
+                if (!memcmp(b + p, "binding", 7) &&
+                    (p == lop + 1 || !gl_idch(b[p - 1])) &&
+                    (p + 7 >= n || !gl_idch(b[p + 7]))) {
+                    size_t z = p + 7;
+                    while (z < lcp && (b[z] == ' ' || b[z] == '\t' || b[z] == '\n' || b[z] == '\r')) z++;
+                    if (z < lcp && b[z] == '=') {
+                        z++;
+                        while (z < lcp && (b[z] == ' ' || b[z] == '\t' || b[z] == '\n' || b[z] == '\r')) z++;
+                        size_t vs = z;
+                        while (z < lcp && b[z] >= '0' && b[z] <= '9') z++;
+                        if (z > vs) {
+                            edt->pos = vs; edt->end = z;
+                            edt->len = snprintf(edt->rep, sizeof edt->rep, "%d", bind);
+                            ne++;
+                            found = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                int nonempty = 0;
+                for (size_t p = lop + 1; p < lcp; p++)
+                    if (!(b[p] == ' ' || b[p] == '\t' || b[p] == '\n' || b[p] == '\r')) { nonempty = 1; break; }
+                edt->pos = lcp; edt->end = lcp;
+                if (nonempty) edt->len = snprintf(edt->rep, sizeof edt->rep, ", binding = %d", bind);
+                else          edt->len = snprintf(edt->rep, sizeof edt->rep, "binding = %d", bind);
+                ne++;
+            }
+        } else {
+            size_t ins = st;
+            while (ins < i && (b[ins] == ' ' || b[ins] == '\t' || b[ins] == '\n' || b[ins] == '\r')) ins++;
+            edt->pos = ins; edt->end = ins;
+            edt->len = snprintf(edt->rep, sizeof edt->rep, "layout(binding = %d) ", bind);
+            ne++;
+        }
+        i = en + 1;
+    }
+    if (!ne) { *out_n = n; return NULL; }
+    size_t cap = n * 2 + 8192;
+    char* out = malloc(cap);
+    if (!out) { *out_n = n; return NULL; }
+    size_t on = 0, pos = 0;
+    for (int e = 0; e < ne; e++) {
+        if (ed[e].pos < pos || ed[e].pos > n || ed[e].end > n) continue;
+        if (on + (ed[e].pos - pos) + (size_t)ed[e].len + 128 >= cap) break;
+        memcpy(out + on, b + pos, ed[e].pos - pos);
+        on += ed[e].pos - pos;
+        memcpy(out + on, ed[e].rep, (size_t)ed[e].len);
+        on += (size_t)ed[e].len;
+        pos = ed[e].end;
+    }
+    if (on + (n - pos) + 16 >= cap) {
+        if (on + (n - pos) + 16 >= cap) cap = on + (n - pos) + 64;
+    }
+    memcpy(out + on, b + pos, n - pos);
+    on += n - pos;
+    out[on] = 0;
+    *out_n = on;
+    return out;
+}
+
+static int gl_count_image_uniforms(const char* b, size_t n) {
+    int count = 0;
+    for (size_t i = 0; i < n; ) {
+        /* skip comments */
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; i += 2; continue;
+        }
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i; while (j < n && gl_idch(b[j])) j++;
+        if (j - i == 7 && !memcmp(b + i, "uniform", 7)) {
+            /* scan this statement up to ';' */
+            size_t k = j;
+            int is_img = 0;
+            while (k < n && b[k] != ';' && b[k] != '{' && b[k] != '}') {
+                if (!gl_idch(b[k])) { k++; continue; }
+                size_t e = k; while (e < n && gl_idch(b[e])) e++;
+                if (gl_is_image_type_tok(b + k, e - k)) is_img = 1;
+                k = e;
+            }
+            if (is_img) count++;
+            i = k;
+            continue;
+        }
+        i = j;
+    }
+    return count;
+}
+
+/* Fix mixed int/float arithmetic inside object-like float #define bodies.
+ * Example: #define UTIL_TEX_UV_SCALE ((UTIL_TEX_SIZE - 1.0f) / UTIL_TEX_SIZE)
+ * where UTIL_TEX_SIZE is an integer macro. Wrap integer macros in float(). */
+/* Readonly image aliases can be lowered to sampler uniforms when the driver's
+ * image-unit budget is exceeded.  A sampler binding is a texture unit; the
+ * runtime mirrors the logical image-unit binding onto the reserved texture
+ * unit chosen here.  All declarations are recorded so the runtime knows both
+ * the original logical unit and (after lowering) the sampler unit/target. */
+typedef struct {
+    char name[64], base[64];
+    int def_unit;
+    int converted;
+    int sampler_unit;
+    unsigned sampler_target, sampler_type;
+} gl_img_decl;
+static gl_img_decl* gl_img_decls;
+static int gl_img_ndecls, gl_img_decl_cap;
+
+static void gl_img_base_name(const char* name, char* out, size_t cap) {
+    size_t n = strlen(name);
+    for (size_t i = 0; i < n; i++) if (name[i] == '[') { n = i; break; }
+    if (n >= 5 && !memcmp(name + n - 5, "_xs_w", 5)) n -= 5;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, name, n); out[n] = 0;
+}
+
+static gl_img_decl* gl_img_decl_lookup(const char* name) {
+    for (int i = gl_img_ndecls - 1; i >= 0; i--)
+        if (!strcmp(gl_img_decls[i].name, name)) return &gl_img_decls[i];
+    return NULL;
+}
+
+static gl_img_decl* gl_img_decl_get(const char* name) {
+    gl_img_decl* r = gl_img_decl_lookup(name);
+    if (r) return r;
+    if (gl_img_ndecls >= gl_img_decl_cap) {
+        int nc = gl_img_decl_cap ? gl_img_decl_cap * 2 : 64;
+        gl_img_decl* np = realloc(gl_img_decls, (size_t)nc * sizeof *np);
+        if (!np) return NULL;
+        gl_img_decls = np; gl_img_decl_cap = nc;
+    }
+    r = &gl_img_decls[gl_img_ndecls++];
+    memset(r, 0, sizeof *r);
+    snprintf(r->name, sizeof r->name, "%s", name);
+    gl_img_base_name(name, r->base, sizeof r->base);
+    r->sampler_unit = -1;
+    return r;
+}
+
+static size_t gl_tok_end(const char* b, size_t n, size_t i) {
+    if (i >= n || !gl_idch(b[i])) return i;
+    while (i < n && gl_idch(b[i])) i++;
+    return i;
+}
+
+static int gl_max_image_uniforms_for(const char* src) {
+    int lim = 0, v = 0, sv = 0;
+    unsigned pname = 0;
+    if (strstr(src, "GPU_COMPUTE_SHADER")) pname = 0x91BD;          /* MAX_COMPUTE_IMAGE_UNIFORMS */
+    else if (strstr(src, "GPU_VERTEX_SHADER")) pname = 0x90CA;      /* MAX_VERTEX_IMAGE_UNIFORMS */
+    else if (strstr(src, "GPU_FRAGMENT_SHADER")) pname = 0x90CE;    /* MAX_FRAGMENT_IMAGE_UNIFORMS */
+    else if (strstr(src, "GPU_GEOMETRY_SHADER")) pname = 0x90CD;    /* MAX_GEOMETRY_IMAGE_UNIFORMS */
+    else if (strstr(src, "GPU_TESS_CONTROL_SHADER")) pname = 0x90CB;
+    else if (strstr(src, "GPU_TESS_EVALUATION_SHADER")) pname = 0x90CC;
+    RP(glGetIntegerv, F_geti)(0x90CF, &v);                          /* MAX_COMBINED_IMAGE_UNIFORMS */
+    if (v > 0) lim = v;
+    if (pname) {
+        RP(glGetIntegerv, F_geti)(pname, &sv);
+        if (sv > 0 && (!lim || sv < lim)) lim = sv;
+    }
+    if (lim <= 0) lim = 8;
+    return lim;
+}
+
+/* Record all image uniform declarations (including split readonly/writeonly
+ * aliases) and their declared logical binding unit. */
+static void gl_record_image_decls(const char* b, size_t n) {
+    size_t st = 0;
+    for (size_t i = 0; i <= n; ) {
+        if (i < n) {
+            if (b[i] == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+            if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') {
+                i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++;
+                i = i + 1 < n ? i + 2 : n; continue;
+            }
+            if (b[i] == '"') {
+                char q = b[i++]; while (i < n && b[i] != q) { if (b[i] == '\\' && i + 1 < n) i++; i++; }
+                if (i < n) i++; continue;
+            }
+            if (b[i] == ';') {
+                size_t sem = i;
+                int has_uniform = 0, bind = -1;
+                char imgtype[32] = "", name[64] = "";
+                for (size_t p = st; p < sem; ) {
+                    if (b[p] == '/' && p + 1 < sem && b[p + 1] == '/') { while (p < sem && b[p] != '\n') p++; continue; }
+                    if (b[p] == '/' && p + 1 < sem && b[p + 1] == '*') {
+                        p += 2; while (p + 1 < sem && !(b[p] == '*' && b[p + 1] == '/')) p++; p = p + 1 < sem ? p + 2 : sem; continue;
+                    }
+                    if (!gl_idch(b[p])) { p++; continue; }
+                    size_t q = gl_tok_end(b, sem, p);
+                    size_t wl = q - p;
+                    if (wl == 7 && !memcmp(b + p, "uniform", 7)) has_uniform = 1;
+                    else if (wl == 7 && !memcmp(b + p, "binding", 7)) {
+                        size_t z = q; while (z < sem && s1d_ws(b[z])) z++;
+                        if (z < sem && b[z] == '=') {
+                            z++; while (z < sem && s1d_ws(b[z])) z++;
+                            int v = 0, any = 0;
+                            while (z < sem && b[z] >= '0' && b[z] <= '9') { v = v * 10 + (b[z] - '0'); z++; any = 1; }
+                            if (any) bind = v;
+                        }
+                    } else if (!imgtype[0] && gl_is_image_type_tok(b + p, wl) &&
+                               (p == st || !gl_idch(b[p - 1]))) {
+                        if (wl < sizeof imgtype) { memcpy(imgtype, b + p, wl); imgtype[wl] = 0; }
+                        size_t z = q; while (z < sem && (s1d_ws(b[z]))) z++;
+                        if (z < sem && gl_idch(b[z])) {
+                            size_t ne = gl_tok_end(b, sem, z);
+                            if (ne - z < sizeof name) { memcpy(name, b + z, ne - z); name[ne - z] = 0; }
+                        }
+                    }
+                    p = q;
+                }
+                if (has_uniform && imgtype[0] && name[0]) {
+                    gl_img_decl* r = gl_img_decl_get(name);
+                    if (r) {
+                        r->def_unit = bind >= 0 ? bind : 0;
+                        r->converted = 0;
+                        r->sampler_unit = -1;
+                    }
+                }
+                st = sem + 1;
+            }
+        }
+        i++;
+    }
+}
+
+static unsigned gl_img_sampler_enum(const char* imgtype, char* stype, size_t scap) {
+    int uns = !strncmp(imgtype, "uimage", 6);
+    int sgn = !strncmp(imgtype, "iimage", 6);
+    const char* rest = imgtype + (uns || sgn ? 6 : 5);   /* after image / iimage / uimage */
+    snprintf(stype, scap, "%s%s", uns ? "usampler" : sgn ? "isampler" : "sampler", rest);
+    if (strstr(rest, "2DArray"))
+        return uns ? 0x8DD7u : sgn ? 0x8DCFu : 0x8DC1u;
+    if (strstr(rest, "3D"))
+        return uns ? 0x8DD3u : sgn ? 0x8DCBu : 0x8B5Fu;
+    if (strstr(rest, "Cube"))
+        return uns ? 0x8DD4u : sgn ? 0x8DCCu : 0x8B60u;
+    return uns ? 0x8DD2u : sgn ? 0x8DCAu : 0x8B5Eu;
+}
+
+static int gl_img_token_in(const char* b, size_t n, const char* name) {
+    size_t nl = strlen(name);
+    for (size_t i = 0; i + nl <= n; ) {
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; i = i + 1 < n ? i + 2 : n; continue;
+        }
+        if (i + nl <= n && !memcmp(b + i, name, nl) &&
+            (i == 0 || !gl_idch(b[i - 1])) && (i + nl == n || !gl_idch(b[i + nl]))) return 1;
+        i++;
+    }
+    return 0;
+}
+
+static int gl_img_only_loads_sizes(const char* b, size_t n, const char* name,
+                                   size_t decl_a, size_t decl_z) {
+    size_t nl = strlen(name);
+    for (size_t i = 0; i < n; ) {
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; i = i + 1 < n ? i + 2 : n; continue;
+        }
+        if (b[i] == '"') {
+            char q = b[i++]; while (i < n && b[i] != q) { if (b[i] == '\\' && i + 1 < n) i++; i++; }
+            if (i < n) i++; continue;
+        }
+        if (i + nl <= n && !memcmp(b + i, name, nl) &&
+            (i == 0 || !gl_idch(b[i - 1])) && (i + nl == n || !gl_idch(b[i + nl]))) {
+            if (i >= decl_a && i + nl <= decl_z) { i += nl; continue; }
+            size_t k = i;
+            while (k > 0 && s1d_ws(b[k - 1])) k--;
+            if (k == 0 || b[k - 1] != '(') return 0;
+            size_t fe = k - 1;
+            while (fe > 0 && s1d_ws(b[fe - 1])) fe--;
+            size_t fs = fe;
+            while (fs > 0 && gl_idch(b[fs - 1])) fs--;
+            size_t fl = fe - fs;
+            int ok = (fl == 9 && !memcmp(b + fs, "imageLoad", 9)) ||
+                     (fl == 13 && !memcmp(b + fs, "imageLoadFast", 13)) ||
+                     (fl == 9 && !memcmp(b + fs, "imageSize", 9));
+            if (!ok) return 0;
+            i += nl;
+            continue;
+        }
+        i++;
+    }
+    return 1;
+}
+
+static int gl_img_tex_unit_used(const char* b, size_t n, int unit) {
+    for (size_t ls = 0; ls < n; ) {
+        size_t le = ls; while (le < n && b[le] != '\n') le++;
+        int has_txt = 0; size_t bind = (size_t)-1;
+        for (size_t p = ls; p < le; ) {
+            if (!gl_idch(b[p])) { p++; continue; }
+            size_t q = gl_tok_end(b, le, p);
+            size_t wl = q - p;
+            if ((wl >= 7 && (!memcmp(b + p, "sampler", 7) || !memcmp(b + p, "isampler", 8) ||
+                             !memcmp(b + p, "usampler", 8)))) has_txt = 1;
+            if (wl == 7 && !memcmp(b + p, "binding", 7)) {
+                size_t z = q; while (z < le && s1d_ws(b[z])) z++;
+                if (z < le && b[z] == '=') {
+                    z++; while (z < le && s1d_ws(b[z])) z++;
+                    int v = 0, any = 0;
+                    while (z < le && b[z] >= '0' && b[z] <= '9') { v = v * 10 + (b[z] - '0'); z++; any = 1; }
+                    if (any) bind = (size_t)v;
+                }
+            }
+            p = q;
+        }
+        if (has_txt && bind == (size_t)unit) return 1;
+        ls = le < n ? le + 1 : le;
+    }
+    return 0;
+}
+
+/* Convert one eligible readonly image2D/2DArray/3D uniform to a sampler at a
+ * free texture unit.  Returns a new translated source or NULL. */
+static char* gl_convert_image_to_sampler(const char* b, size_t n, size_t* out_n) {
+    size_t best_ls = 0, best_le = 0;
+    char best_name[64] = "", best_imgtype[32] = "";
+    int best_bind = 0, best_fallback = 0, have = 0;
+    for (size_t ls = 0; ls < n; ) {
+        size_t le = ls; while (le < n && b[le] != '\n') le++;
+        size_t sem = ls; while (sem < le && b[sem] != ';') sem++;
+        if (sem < le) {
+            int has_uniform = 0, bind = -1, unsupported = 0;
+            char imgtype[32] = "", name[64] = "";
+            for (size_t p = ls; p <= sem; ) {
+                if (p < sem && b[p] == '/' && p + 1 < sem && b[p + 1] == '/') break;
+                if (b[p] == '/' && p + 1 < sem && b[p + 1] == '*') {
+                    p += 2; while (p + 1 < sem && !(b[p] == '*' && b[p + 1] == '/')) p++; p = p + 1 < sem ? p + 2 : sem; continue;
+                }
+                if (p >= sem || !gl_idch(b[p])) { if (p < sem) p++; else break; continue; }
+                size_t q = gl_tok_end(b, sem, p);
+                size_t wl = q - p;
+                if (wl == 7 && !memcmp(b + p, "uniform", 7)) has_uniform = 1;
+                else if (wl == 7 && !memcmp(b + p, "binding", 7)) {
+                    size_t z = q; while (z < sem && s1d_ws(b[z])) z++;
+                    if (z < sem && b[z] == '=') {
+                        z++; while (z < sem && s1d_ws(b[z])) z++;
+                        int v = 0, any = 0;
+                        while (z < sem && b[z] >= '0' && b[z] <= '9') { v = v * 10 + (b[z] - '0'); z++; any = 1; }
+                        if (any) bind = v;
+                    }
+                } else if (!imgtype[0] && gl_is_image_type_tok(b + p, wl)) {
+                    if (wl < sizeof imgtype) { memcpy(imgtype, b + p, wl); imgtype[wl] = 0; }
+                    if (memmem(b + p, wl, "MS", 2) || memmem(b + p, wl, "Buffer", 6) ||
+                        memmem(b + p, wl, "Rect", 4) || memmem(b + p, wl, "1D", 2))
+                        unsupported = 1;
+                    size_t z = q; while (z < sem && s1d_ws(b[z])) z++;
+                    if (z < sem && gl_idch(b[z])) {
+                        size_t ne = gl_tok_end(b, sem, z);
+                        if (ne - z < sizeof name) { memcpy(name, b + z, ne - z); name[ne - z] = 0; }
+                        z = ne; while (z < sem && s1d_ws(b[z])) z++;
+                        if (z < sem && b[z] == '[') unsupported = 1;
+                    }
+                }
+                p = q;
+            }
+            if (has_uniform && imgtype[0] && name[0] && !unsupported) {
+                int readonly = 0;
+                for (size_t p = ls; p + 8 <= sem; p++)
+                    if (!memcmp(b + p, "readonly", 8) && (p == ls || !gl_idch(b[p - 1])) &&
+                        (p + 8 == sem || !gl_idch(b[p + 8]))) { readonly = 1; break; }
+                if (readonly && gl_img_only_loads_sizes(b, n, name, ls, sem + 1)) {
+                    char alias[96]; snprintf(alias, sizeof alias, "%s_xs_w", name);
+                    int fallback = gl_img_token_in(b, n, alias);
+                    if (!have || (best_fallback && !fallback)) {
+                        best_ls = ls; best_le = sem + 1;
+                        best_bind = bind >= 0 ? bind : 0;
+                        snprintf(best_name, sizeof best_name, "%s", name);
+                        snprintf(best_imgtype, sizeof best_imgtype, "%s", imgtype);
+                        best_fallback = fallback; have = 1;
+                        if (!fallback) break;
+                    }
+                }
+            }
+        }
+        ls = le < n ? le + 1 : le;
+    }
+    if (!have) return NULL;
+    int mx = 0;
+    RP(glGetIntegerv, F_geti)(0x8872, &mx);            /* MAX_TEXTURE_IMAGE_UNITS */
+    if (mx <= 0) mx = 16;
+    if (mx > 64) mx = 64;
+    int unit = -1;
+    for (int u = mx - 1; u >= 0; u--) {
+        if (u >= 32 && u <= 47) continue;               /* reserved for vertex SSBO emulation (gl_ssbo.c) */
+        if (!gl_img_tex_unit_used(b, n, u)) { unit = u; break; }
+    }
+    if (unit < 0) return NULL;
+    char stype[32];
+    unsigned stype_enum = gl_img_sampler_enum(best_imgtype, stype, sizeof stype);
+    unsigned target = 0x0DE1;
+    if (strstr(best_imgtype, "2DArray")) target = 0x8C1A;
+    else if (strstr(best_imgtype, "3D")) target = 0x806F;
+    else if (strstr(best_imgtype, "Cube")) target = 0x8513;
+    /* Preserve indentation before the declaration. */
+    size_t ins = best_ls;
+    while (ins < best_le && (b[ins] == ' ' || b[ins] == '\t')) ins++;
+    char decl[256];
+    int dl = snprintf(decl, sizeof decl, "layout(binding = %d) uniform highp %s %s;", unit, stype, best_name);
+    if (dl <= 0) return NULL;
+    size_t cap = n + 1024;
+    char* tmp = malloc(cap);
+    if (!tmp) return NULL;
+    size_t tn = 0;
+    memcpy(tmp + tn, b, ins); tn += ins;
+    memcpy(tmp + tn, decl, (size_t)dl); tn += (size_t)dl;
+    memcpy(tmp + tn, b + best_le, n - best_le); tn += n - best_le;
+    tmp[tn] = 0;
+    gl_img_decl* rec = gl_img_decl_get(best_name);
+    if (rec) {
+        rec->def_unit = best_bind;
+        rec->converted = 1;
+        rec->sampler_unit = unit;
+        rec->sampler_target = target;
+        rec->sampler_type = stype_enum;
+    }
+    char* out = malloc(tn * 2 + 1024);
+    if (!out) { free(tmp); return NULL; }
+    size_t o = 0;
+    int changed = 0;
+    for (size_t p = 0; p < tn; ) {
+        if (tmp[p] == '/' && p + 1 < tn && tmp[p + 1] == '/') {
+            size_t q = p; while (q < tn && tmp[q] != '\n') q++;
+            memcpy(out + o, tmp + p, q - p); o += q - p; p = q; continue;
+        }
+        if (tmp[p] == '/' && p + 1 < tn && tmp[p + 1] == '*') {
+            size_t q = p + 2; while (q + 1 < tn && !(tmp[q] == '*' && tmp[q + 1] == '/')) q++;
+            q = q + 1 < tn ? q + 2 : tn;
+            memcpy(out + o, tmp + p, q - p); o += q - p; p = q; continue;
+        }
+        if (tmp[p] == '"') {
+            size_t q = p + 1; while (q < tn && tmp[q] != '"') { if (tmp[q] == '\\' && q + 1 < tn) q++; q++; }
+            if (q < tn) q++;
+            memcpy(out + o, tmp + p, q - p); o += q - p; p = q; continue;
+        }
+        if (gl_idch(tmp[p])) {
+            size_t q = p; while (q < tn && gl_idch(tmp[q])) q++;
+            size_t tl = q - p;
+            int is_load = (tl == 13 && !memcmp(tmp + p, "imageLoadFast", 13)) ||
+                          (tl == 9 && !memcmp(tmp + p, "imageLoad", 9));
+            int is_size = (tl == 9 && !memcmp(tmp + p, "imageSize", 9));
+            if (is_load || is_size) {
+                size_t op = q; while (op < tn && s1d_ws(tmp[op])) op++;
+                if (op < tn && tmp[op] == '(') {
+                    int depth = 0; size_t cl = op;
+                    for (; cl < tn; cl++) {
+                        if (tmp[cl] == '(') depth++;
+                        else if (tmp[cl] == ')' && --depth == 0) break;
+                    }
+                    if (cl < tn) {
+                        size_t a = op + 1; while (a < cl && s1d_ws(tmp[a])) a++;
+                        size_t an = a; while (an < cl && gl_idch(tmp[an])) an++;
+                        char first[64]; size_t fl = an - a;
+                        if (fl < sizeof first) {
+                            memcpy(first, tmp + a, fl); first[fl] = 0;
+                            if (!strcmp(first, best_name)) {
+                                const char* repl = is_load ? "texelFetch" : "textureSize";
+                                size_t rl = strlen(repl);
+                                memcpy(out + o, repl, rl); o += rl;
+                                memcpy(out + o, tmp + op, cl - op); o += cl - op;
+                                memcpy(out + o, ", 0)", 4); o += 4;
+                                changed = 1;
+                                p = cl + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            memcpy(out + o, tmp + p, tl); o += tl; p = q; continue;
+        }
+        out[o++] = tmp[p++];
+    }
+    free(tmp);
+    if (!changed) { free(out); return NULL; }
+    out[o] = 0;
+    *out_n = o;
+    return out;
+}
+
+static int gl_macro_head(const char* b, size_t n, size_t pos, size_t line_end,
+                         size_t* name_a, size_t* name_z, size_t* body) {
+    size_t i = pos;
+    while (i < line_end && s1d_ws(b[i])) i++;
+    if (i >= line_end || b[i] != '#') return 0;
+    i++;
+    while (i < line_end && s1d_ws(b[i])) i++;
+    if (i + 6 > line_end || memcmp(b + i, "define", 6)) return 0;
+    i += 6;
+    if (i < line_end && !s1d_ws(b[i])) return 0;
+    while (i < line_end && s1d_ws(b[i])) i++;
+    if (i >= line_end || !gl_idch(b[i])) return 0;
+    size_t a = i;
+    while (i < line_end && gl_idch(b[i])) i++;
+    if (i < line_end && b[i] == '(') return 0;      /* function-like macro */
+    if (name_a) *name_a = a;
+    if (name_z) *name_z = i;
+    while (i < line_end && (b[i] == ' ' || b[i] == '\t')) i++;
+    if (body) *body = i;
+    return 1;
+}
+
+static char* gl_fix_float_macros(const char* b, size_t n, size_t* out_n) {
+    char imac[256][48];
+    int nim = 0;
+    for (size_t ls = 0; ls < n; ) {
+        size_t le = ls;
+        while (le < n && b[le] != '\n') le++;
+        size_t na = 0, nz = 0, body = 0;
+        if (gl_macro_head(b, n, ls, le, &na, &nz, &body) && nz - na < 48) {
+            size_t i = body;
+            if (i < le && b[i] == '-') i++;
+            if (i < le && b[i] == '0' && i + 1 < le && (b[i+1] == 'x' || b[i+1] == 'X')) {
+                i += 2;
+                while (i < le && ((b[i] >= '0' && b[i] <= '9') || (b[i] >= 'a' && b[i] <= 'f') || (b[i] >= 'A' && b[i] <= 'F'))) i++;
+            } else while (i < le && b[i] >= '0' && b[i] <= '9') i++;
+            while (i < le && (b[i] == 'u' || b[i] == 'U' || b[i] == 'l' || b[i] == 'L')) i++;
+            while (i < le && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r')) i++;
+            if (i > body && (i == le || (b[i] == '/' && i + 1 < le && (b[i+1] == '/' || b[i+1] == '*')))) {
+                if (nim < 256) {
+                    size_t nl = nz - na;
+                    memcpy(imac[nim], b + na, nl);
+                    imac[nim++][nl] = 0;
+                }
+            }
+        }
+        ls = le < n ? le + 1 : le;
+    }
+    size_t cap = n * 2 + 8192;
+    char* out = malloc(cap);
+    if (!out) { *out_n = n; return NULL; }
+    size_t on = 0;
+    for (size_t ls = 0; ls < n; ) {
+        size_t le = ls;
+        while (le < n && b[le] != '\n') le++;
+        size_t na = 0, nz = 0, body = 0;
+        int is_head = gl_macro_head(b, n, ls, le, &na, &nz, &body);
+        int has_float = 0;
+        if (is_head) {
+            for (size_t k = body; k < le; k++) {
+                if (b[k] == '/' && k + 1 < le && (b[k+1] == '/' || b[k+1] == '*')) {
+                    while (k < le && b[k] != '\n') k++;
+                    break;
+                }
+                if (b[k] == '.' && ((k > body && b[k-1] >= '0' && b[k-1] <= '9') ||
+                                    (k + 1 < le && b[k+1] >= '0' && b[k+1] <= '9'))) { has_float = 1; break; }
+            }
+        }
+        if (is_head && has_float && nim) {
+            if (on + (body - ls) + 64 >= cap) { cap = (on + (body - ls) + 64) * 2; out = realloc(out, cap); }
+            memcpy(out + on, b + ls, body - ls); on += body - ls;
+            size_t i = body;
+            while (i < le) {
+                if (gl_idch(b[i])) {
+                    size_t j = i;
+                    while (j < le && gl_idch(b[j])) j++;
+                    size_t tl = j - i;
+                    const char* hit = NULL;
+                    for (int m = 0; m < nim; m++)
+                        if (strlen(imac[m]) == tl && !memcmp(b + i, imac[m], tl)) { hit = imac[m]; break; }
+                    if (hit) {
+                        if (on + 7 + tl + (le - j) >= cap) { cap = (on + 7 + tl + (le - j)) * 2 + 64; out = realloc(out, cap); }
+                        memcpy(out + on, "float(", 6); on += 6;
+                        memcpy(out + on, hit, tl); on += tl;
+                        out[on++] = ')';
+                    } else {
+                        if (on + tl + (le - j) + 8 >= cap) { cap = (on + tl + (le - j) + 8) * 2; out = realloc(out, cap); }
+                        memcpy(out + on, b + i, tl); on += tl;
+                    }
+                    i = j;
+                } else {
+                    if (on + (le - i) + 8 >= cap) { cap = (on + (le - i) + 8) * 2; out = realloc(out, cap); }
+                    out[on++] = b[i++];
+                }
+            }
+            if (le < n) { if (on + 2 >= cap) { cap *= 2; out = realloc(out, cap); } out[on++] = '\n'; }
+            ls = le < n ? le + 1 : le;
+        } else {
+            size_t len = le - ls + (le < n ? 1 : 0);
+            if (on + len + 8 >= cap) { cap = (on + len + 8) * 2; out = realloc(out, cap); }
+            memcpy(out + on, b + ls, len); on += len;
+            ls = le < n ? le + 1 : le;
+        }
+    }
+    out[on] = 0;
+    *out_n = on;
+    return out;
+}
+
+/* Strip image uniform declarations from vertex shaders: Mali reports
+ * GL_MAX_VERTEX_IMAGE_UNIFORMS = 0. EEVEE common headers declare images for
+ * all stages even when the vertex stage never accesses them. */
+static int gl_is_vertex_source(const char* s) {
+    for (const char* p = s; p && *p; ) {
+        const char* q = p;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!strncmp(q, "#define", 7)) {
+            q += 7;
+            while (*q == ' ' || *q == '\t') q++;
+            if (!strncmp(q, "GPU_VERTEX_SHADER", 17) && !gl_idch(q[17])) return 1;
+        }
+        const char* e = strchr(p, '\n');
+        p = e ? e + 1 : NULL;
+    }
+    return 0;
+}
+
+static size_t gl_strip_image_decls(char* b, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        size_t tl = j - i;
+        if (!gl_is_image_type_tok(b + i, tl)) { i = j; continue; }
+        size_t st = i;
+        while (st > 0 && b[st - 1] != ';' && b[st - 1] != '{' && b[st - 1] != '}' &&
+               b[st - 1] != '\n') st--;
+        size_t en = j;
+        while (en < n && b[en] != ';' && b[en] != '{' && b[en] != '}') en++;
+        if (en >= n || b[en] != ';') { i = j; continue; }
+        en++;
+        if (!gl_has_word_range(b, st, i, "layout") &&
+            !gl_has_word_range(b, st, i, "uniform")) { i = j; continue; }
+        for (size_t k = st; k < en; k++)
+            if (b[k] != '\n' && b[k] != '\r') b[k] = ' ';
+        i = en;
+    }
+    return n;
+}
+
 static char* gl_expand_paste(const char* src);
 static char* ts_wrap(char* s);
 
@@ -1271,7 +3514,329 @@ static char* glsl_es3_fix(const char* src) {
     *o = 0;
     return out;
 }
-  
+
+static char* gl_fix_array_initializers(const char* b, size_t n, size_t* out_n);
+
+/* Desktop GLSL allows implicitly sized local/global arrays whose size is
+ * inferred from the indices written by the shader.  GLSL ES requires every
+ * array declaration to have an explicit size, so infer the largest used
+ * constant index and fill in the bound.  Shader storage block members are
+ * left alone because xs_rewrite() handles runtime-sized SSBO arrays. */
+static int ua_is_word_before(const char* b, size_t n, size_t pos, const char* w) {
+    size_t wl = strlen(w);
+    if (pos >= wl && !memcmp(b + pos - wl, w, wl) &&
+        (pos == wl || !gl_idch(b[pos - wl - 1]))) return 1;
+    (void)n;
+    return 0;
+}
+
+static int ua_in_buffer_block(const char* b, size_t pos) {
+    size_t p = pos;
+    int depth = 0;
+    while (p > 0) {
+        p--;
+        if (b[p] == '}') depth++;
+        else if (b[p] == '{') {
+            if (depth == 0) {
+                /* header of this brace: search back to previous ; { } for "buffer" */
+                size_t st = p;
+                while (st > 0 && b[st-1] != ';' && b[st-1] != '{' && b[st-1] != '}') st--;
+                for (size_t k = st; k + 6 <= p; k++) {
+                    if (!memcmp(b + k, "buffer", 6) &&
+                        (k == st || !gl_idch(b[k-1])) &&
+                        (k + 6 >= p || !gl_idch(b[k+6]))) return 1;
+                }
+                return 0;
+            }
+            depth--;
+        }
+    }
+    return 0;
+}
+
+static int ua_max_index(const char* b, size_t n, const char* name) {
+    size_t nl = strlen(name);
+    int mx = -1;
+    for (size_t i = 0; i < n; ) {
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '*') { i += 2; while (i + 1 < n && !(b[i]=='*' && b[i+1]=='/')) i++; i = i + 1 < n ? i + 2 : n; continue; }
+        if (b[i] == '"' || b[i] == '\'') { char q = b[i++]; while (i < n && b[i] != q) { if (b[i]=='\\' && i+1 < n) i++; i++; } if (i < n) i++; continue; }
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        if (j - i == nl && !memcmp(b + i, name, nl)) {
+            size_t q = j;
+            while (q < n && (b[q] == ' ' || b[q] == '\t' || b[q] == '\n' || b[q] == '\r')) q++;
+            if (q < n && b[q] == '[') {
+                q++;
+                while (q < n && (b[q] == ' ' || b[q] == '\t')) q++;
+                if (q < n && b[q] >= '0' && b[q] <= '9') {
+                    long v = 0;
+                    while (q < n && b[q] >= '0' && b[q] <= '9') { if (v < 1000000) v = v * 10 + (b[q] - '0'); q++; }
+                    while (q < n && (b[q] == ' ' || b[q] == '\t')) q++;
+                    if (q < n && b[q] == ']' && v > mx) mx = (int)v;
+                }
+            }
+        }
+        i = j;
+    }
+    return mx;
+}
+
+static char* gl_fix_unsized_arrays(const char* b, size_t n, size_t* out_n) {
+    typedef struct { size_t pos, end; char rep[24]; int len; } ua_edit;
+    typedef struct { char name[64]; int size; } ua_name;
+    ua_edit ed[128];
+    ua_name names[32];
+    int ne = 0, nnames = 0, paren = 0;
+    for (size_t i = 0; i < n; ) {
+        if (i == 0 || b[i-1] == '\n') {
+            size_t q = i;
+            while (q < n && (b[q] == ' ' || b[q] == '\t')) q++;
+            if (q < n && b[q] == '#') { while (i < n && b[i] != '\n') i++; continue; }
+        }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '*') { i += 2; while (i + 1 < n && !(b[i]=='*' && b[i+1]=='/')) i++; i = i + 1 < n ? i + 2 : n; continue; }
+        if (b[i] == '"' || b[i] == '\'') { char q = b[i++]; while (i < n && b[i] != q) { if (b[i]=='\\' && i+1 < n) i++; i++; } if (i < n) i++; continue; }
+        if (b[i] == '(') { paren++; i++; continue; }
+        if (b[i] == ')') { if (paren) paren--; i++; continue; }
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        if (paren == 0) {
+            size_t q = j;
+            while (q < n && (b[q] == ' ' || b[q] == '\t')) q++;
+            if (q < n && b[q] == '[') {
+                size_t r = q + 1;
+                while (r < n && (b[r] == ' ' || b[r] == '\t')) r++;
+                if (r < n && b[r] == ']' && !ua_in_buffer_block(b, i)) {
+                    size_t nx = r + 1;
+                    while (nx < n && (b[nx] == ' ' || b[nx] == '\t' || b[nx] == '\n')) nx++;
+                    if (nx < n && b[nx] == '(') { i = j; continue; } /* array constructor, not unsized array */
+                    char name[64];
+                    size_t nl = j - i;
+                    if (nl < sizeof name) {
+                        memcpy(name, b + i, nl); name[nl] = 0;
+                        int mx = ua_max_index(b, n, name);
+                        int size = mx >= 0 ? mx + 1 : 1;
+                        if (ne < 128) {
+                            ua_edit* e = &ed[ne++];
+                            e->pos = q; e->end = r + 1;
+                            e->len = snprintf(e->rep, sizeof e->rep, "[%d]", size);
+                        }
+                        if (nnames < 32) {
+                            memcpy(names[nnames].name, name, nl + 1);
+                            names[nnames].size = size;
+                            nnames++;
+                        }
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    if (!ne) { *out_n = n; return NULL; }
+    /* Array .length() on a now-fixed unsized array is a known constant. */
+    for (int ni = 0; ni < nnames; ni++) {
+        size_t nl = strlen(names[ni].name);
+        for (size_t i = 0; i + nl < n; ) {
+            if (i == 0 || b[i-1] == '\n') {
+                size_t q = i;
+                while (q < n && (b[q] == ' ' || b[q] == '\t')) q++;
+                if (q < n && b[q] == '#') { while (i < n && b[i] != '\n') i++; continue; }
+            }
+            if (b[i] == '/' && i + 1 < n && b[i+1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+            if (b[i] == '/' && i + 1 < n && b[i+1] == '*') { i += 2; while (i + 1 < n && !(b[i]=='*' && b[i+1]=='/')) i++; i = i + 1 < n ? i + 2 : n; continue; }
+            if (!gl_idch(b[i])) { i++; continue; }
+            size_t j = i;
+            while (j < n && gl_idch(b[j])) j++;
+            if (j - i == nl && !memcmp(b + i, names[ni].name, nl) &&
+                (i == 0 || !gl_idch(b[i-1]))) {
+                size_t q = j;
+                while (q < n && (b[q]==' '||b[q]=='\t')) q++;
+                if (q < n && b[q] == '.') {
+                    q++;
+                    while (q < n && (b[q]==' '||b[q]=='\t')) q++;
+                    if (q + 6 <= n && !memcmp(b + q, "length", 6) &&
+                        (q + 6 == n || !gl_idch(b[q+6]))) {
+                        size_t r = q + 6;
+                        while (r < n && (b[r]==' '||b[r]=='\t')) r++;
+                        if (r < n && b[r] == '(') {
+                            r++;
+                            while (r < n && (b[r]==' '||b[r]=='\t')) r++;
+                            if (r < n && b[r] == ')') {
+                                r++;
+                                if (ne < 128) {
+                                    ua_edit* e = &ed[ne++];
+                                    e->pos = i; e->end = r;
+                                    e->len = snprintf(e->rep, sizeof e->rep, "%d", names[ni].size);
+                                }
+                                i = r;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+    for (int a = 1; a < ne; a++) {
+        ua_edit t = ed[a];
+        int c = a - 1;
+        while (c >= 0 && ed[c].pos > t.pos) { ed[c + 1] = ed[c]; c--; }
+        ed[c + 1] = t;
+    }
+    size_t cap = n + (size_t)ne * 16 + 64;
+    char* out = malloc(cap);
+    if (!out) { *out_n = n; return NULL; }
+    size_t on = 0, pos = 0;
+    for (int k = 0; k < ne; k++) {
+        if (ed[k].pos < pos || ed[k].end > n) continue;
+        memcpy(out + on, b + pos, ed[k].pos - pos); on += ed[k].pos - pos;
+        memcpy(out + on, ed[k].rep, (size_t)ed[k].len); on += (size_t)ed[k].len;
+        pos = ed[k].end;
+    }
+    memcpy(out + on, b + pos, n - pos); on += n - pos;
+    out[on] = 0;
+    *out_n = on;
+    return out;
+}
+
+/* GL_ARB_shader_atomic_counter_ops adds extra operations on atomic counters;
+ * GLES only has atomicCounterIncrement/Decrement.  Rewrite atomic counter
+ * declarations into an SSBO block and lower all counter operations to SSBO
+ * atomics when a shader uses the ARB operations. */
+static int ac_has_word(const char* b, size_t n, const char* w) {
+    size_t wl = strlen(w);
+    for (size_t i = 0; i + wl <= n; i++)
+        if (!memcmp(b + i, w, wl) && (i == 0 || !gl_idch(b[i-1])) &&
+            (i + wl == n || !gl_idch(b[i+wl]))) return 1;
+    return 0;
+}
+
+static char* gl_rewrite_atomic_counters(const char* b, size_t n, size_t* out_n) {
+    static const char* const arb_ops[] = {
+        "atomicCounterAddARB", "atomicCounterSubtractARB", "atomicCounterMinARB",
+        "atomicCounterMaxARB", "atomicCounterAndARB", "atomicCounterOrARB",
+        "atomicCounterXorARB", "atomicCounterExchangeARB", "atomicCounterCompSwapARB"
+    };
+    int has_arb = 0;
+    for (unsigned i = 0; i < sizeof arb_ops / sizeof arb_ops[0]; i++)
+        if (ac_has_word(b, n, arb_ops[i])) { has_arb = 1; break; }
+    if (!has_arb) { *out_n = n; return NULL; }
+
+    typedef struct { int bind; char field[96]; size_t st, en; int first; } ac_decl;
+    ac_decl d[64];
+    int nd = 0;
+    for (size_t i = 0; i < n; ) {
+        if (i == 0 || b[i-1] == '\n') {
+            size_t q0 = i;
+            while (q0 < n && (b[q0] == ' ' || b[q0] == '\t')) q0++;
+            if (q0 < n && b[q0] == '#') { while (i < n && b[i] != '\n') i++; continue; }
+        }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '*') { i += 2; while (i + 1 < n && !(b[i]=='*' && b[i+1]=='/')) i++; i = i + 1 < n ? i + 2 : n; continue; }
+        if (!gl_idch(b[i])) { i++; continue; }
+        size_t j = i;
+        while (j < n && gl_idch(b[j])) j++;
+        if (j - i != 11 || memcmp(b + i, "atomic_uint", 11)) { i = j; continue; }
+        if (i > 0 && gl_idch(b[i-1])) { i = j; continue; }
+        size_t st = i;
+        while (st > 0 && b[st-1] != ';' && b[st-1] != '{' && b[st-1] != '}') st--;
+        size_t en = j;
+        while (en < n && b[en] != ';' && b[en] != '{' && b[en] != '}') en++;
+        if (en >= n || b[en] != ';') { i = j; continue; }
+        en++;
+        if (!gl_has_word_range(b, st, i, "uniform")) { i = en; continue; }
+        int bind = 0;
+        for (size_t p = st; p + 6 < i; p++) {
+            if (!memcmp(b + p, "binding", 7) && (p == st || !gl_idch(b[p-1])) && !gl_idch(b[p+7])) {
+                size_t z = p + 7;
+                while (z < i && (b[z] == ' ' || b[z] == '\t')) z++;
+                if (z < i && b[z] == '=') {
+                    z++;
+                    while (z < i && (b[z] == ' ' || b[z] == '\t' || b[z] == '\n')) z++;
+                    int v = 0;
+                    while (z < i && b[z] >= '0' && b[z] <= '9') { v = v * 10 + (b[z] - '0'); z++; }
+                    bind = v;
+                }
+                break;
+            }
+        }
+        size_t q = j;
+        while (q < en && (b[q] == ' ' || b[q] == '\t' || b[q] == '\n')) q++;
+        size_t ns = q;
+        while (q < en && gl_idch(b[q])) q++;
+        size_t nl = q - ns;
+        if (!nl || nl >= 48) { i = en; continue; }
+        char nm[48]; memcpy(nm, b + ns, nl); nm[nl] = 0;
+        int arrsz = 0;
+        size_t z = q;
+        while (z < en && (b[z] == ' ' || b[z] == '\t')) z++;
+        if (z < en && b[z] == '[') {
+            z++;
+            while (z < en && (b[z] == ' ' || b[z] == '\t')) z++;
+            int v = 0;
+            while (z < en && b[z] >= '0' && b[z] <= '9') { v = v * 10 + (b[z] - '0'); z++; }
+            if (v > 0) arrsz = v;
+        }
+        if (nd < 64) {
+            ac_decl* e = &d[nd++];
+            e->bind = bind; e->st = st; e->en = en; e->first = 0;
+            if (arrsz > 0) snprintf(e->field, sizeof e->field, "    uint %s[%d];\n", nm, arrsz);
+            else           snprintf(e->field, sizeof e->field, "    uint %s;\n", nm);
+        }
+        i = en;
+    }
+    if (!nd) { *out_n = n; return NULL; }
+    for (int i = 0; i < nd; i++) {
+        d[i].first = 1;
+        for (int k = 0; k < i; k++)
+            if (d[k].bind == d[i].bind) { d[i].first = 0; break; }
+    }
+    const char* macros =
+        "#define atomicCounterIncrement(a) atomicAdd((a), 1u)\n"
+        "#define atomicCounterDecrement(a) (atomicAdd((a), 0xFFFFFFFFu) - 1u)\n"
+        "#define atomicCounterAddARB(a,b) atomicAdd((a), (b))\n"
+        "#define atomicCounterSubtractARB(a,b) atomicAdd((a), (0u - (b)))\n"
+        "#define atomicCounterMinARB(a,b) atomicMin((a), (b))\n"
+        "#define atomicCounterMaxARB(a,b) atomicMax((a), (b))\n"
+        "#define atomicCounterAndARB(a,b) atomicAnd((a), (b))\n"
+        "#define atomicCounterOrARB(a,b) atomicOr((a), (b))\n"
+        "#define atomicCounterXorARB(a,b) atomicXor((a), (b))\n"
+        "#define atomicCounterExchangeARB(a,b) atomicExchange((a), (b))\n"
+        "#define atomicCounterCompSwapARB(a,b,c) atomicCompSwap((a), (b), (c))\n";
+    size_t cap = n * 2 + (size_t)nd * 512 + 4096;
+    char* out = malloc(cap);
+    if (!out) { *out_n = n; return NULL; }
+    size_t on = 0;
+    memcpy(out + on, macros, strlen(macros)); on += strlen(macros);
+    size_t pos = 0;
+    for (int i = 0; i < nd; i++) {
+        if (d[i].st < pos) continue;
+        memcpy(out + on, b + pos, d[i].st - pos); on += d[i].st - pos;
+        if (d[i].first) {
+            int phys = 54 + (d[i].bind & 15);
+            on += (size_t)snprintf(out + on, cap - on,
+                "layout(std430, binding = %d) buffer xl_ac_%d {\n", phys, d[i].bind & 15);
+            for (int k = i; k < nd; k++) {
+                if (d[k].bind != d[i].bind) continue;
+                size_t fl = strlen(d[k].field);
+                memcpy(out + on, d[k].field, fl); on += fl;
+            }
+            on += (size_t)snprintf(out + on, cap - on, "};\n");
+        }
+        pos = d[i].en;
+    }
+    memcpy(out + on, b + pos, n - pos); on += n - pos;
+    out[on] = 0;
+    *out_n = on;
+    return out;
+}
+
+static char* glsl_try_spirv_path(const char* src);
+
 static char* glsl_to_es(const char* src) {
     static int said; if (!said && gl_emul_debug_enabled()) { said = 1; fprintf(stderr, "[glsl] build: dsb-vertex-fix\n"); }
     const char* v = strstr(src, "#version");
@@ -1286,6 +3851,10 @@ static char* glsl_to_es(const char* src) {
         start = eol + 1;
     }
     int legacy = ver < 130;
+    if (!legacy) {
+        char* spvout = glsl_try_spirv_path(src);
+        if (spvout) return spvout;
+    }
     int has1d = 0, has2r = 0, has1a = 0, cd = 0;
     int leg1d = 0;
     char dn0[48] = {0}, dn1[48] = {0};
@@ -1293,10 +3862,11 @@ static char* glsl_to_es(const char* src) {
     int cc = 0;
     int has_bi = 0, has_bv = 0, has_di = 0;
     int has_fc = 0;
+    int has_vpi = 0;
     size_t blen = strlen(start);
     char* hdr  = malloc(blen + 64);
-    char* body = malloc(blen + 1);
-    char* out  = malloc(blen * 2 + 8192);
+    char* body = malloc(blen * 4 + 4096);
+    char* out  = malloc(blen * 4 + 16384);
     if (!hdr || !body || !out) { free(hdr); free(body); free(out); return NULL; }
 
     size_t hn = 0, bn = 0;
@@ -1326,7 +3896,7 @@ static char* glsl_to_es(const char* src) {
         } else { memcpy(body + bn, p, L); bn += L; }
         p += L;
     }
-    body[bn] = 0;          /* null-terminate before any strlen/string operations on body */
+    body[bn] = 0;
     if (legacy) {
         gl_blank_word(body, bn, "centroid");
         if (gl_word(body, bn, "sampler1D")) {
@@ -1337,6 +3907,7 @@ static char* glsl_to_es(const char* src) {
     }
     else {
         gl_blank_word(body, bn, "noperspective");
+        gl_blank_word(body, bn, "smooth");
         gl_rep_word(body, bn, "texture2D",     "texture  ");
         gl_rep_word(body, bn, "texture3D",     "texture  ");
         gl_rep_word(body, bn, "textureCube",   "texture    ");
@@ -1345,11 +3916,72 @@ static char* glsl_to_es(const char* src) {
         { char* w = ts_wrap(body); if (w != body) { free(body); body = w; bn = strlen(w); } }
         gl_strip_depth_layout(body, bn);
         bn = gl_strip_offset_layout(body, bn);
+        {
+            size_t vn = 0;
+            char* vb = gv_virtualize_compute(body, bn, &vn);
+            if (vb) { free(body); body = vb; bn = vn; }
+        }
+        {
+            size_t ifn = 0;
+            char* ifb = gl_fix_image_format_tokens(body, bn, &ifn);
+            if (ifb) { free(body); body = ifb; bn = ifn; }
+        }
+        {
+            size_t dfn = 0;
+            char* df = gl_add_default_image_formats(body, bn, &dfn);
+            if (df) { free(body); body = df; bn = dfn; }
+        }
+        {
+            size_t fmn = 0;
+            char* fm = gl_fix_image_memory(body, bn, &fmn);
+            if (fm) { free(body); body = fm; bn = fmn; }
+            {
+                gl_record_image_decls(body, bn);
+                int maximg = gl_max_image_uniforms_for(start);
+                for (int pass = 0; pass < 32; pass++) {
+                    int icnt = gl_count_image_uniforms(body, bn);
+                    if (icnt <= maximg) break;
+                    size_t cvn = 0;
+                    char* cv = gl_convert_image_to_sampler(body, bn, &cvn);
+                    if (!cv) break;
+                    if (gl_emul_debug_enabled())
+                        fprintf(stderr, "[img-limit] images=%d -> lowered readonly image to sampler\n", icnt);
+                    free(body);
+                    body = cv;
+                    bn = cvn;
+                    gl_record_image_decls(body, bn);
+                }
+            }
+            size_t mmn = 0;
+            char* mm = gl_fix_float_macros(body, bn, &mmn);
+            if (mm) { free(body); body = mm; bn = mmn; }
+            if (gl_is_vertex_source(start)) {
+                bn = gl_strip_image_decls(body, bn);
+            } else {
+                size_t ibn = 0;
+                char* ib = gl_assign_image_bindings(body, bn, &ibn);
+                if (ib) { free(body); body = ib; bn = ibn; }
+            }
+            {
+                size_t ain = 0;
+                char* ai = gl_fix_array_initializers(body, bn, &ain);
+                if (ai) { free(body); body = ai; bn = ain; }
+            }
+            {
+                size_t uan = 0;
+                char* ua = gl_fix_unsized_arrays(body, bn, &uan);
+                if (ua) { free(body); body = ua; bn = uan; }
+            }
+            {
+                size_t acn = 0;
+                char* ac = gl_rewrite_atomic_counters(body, bn, &acn);
+                if (ac) { free(body); body = ac; bn = acn; }
+            }
+        }
         if (gl_word(body, bn, "gl_Position")) {
             body[bn] = 0;
             char* pe = gl_expand_paste(body);
             if (pe) { free(body); body = pe; bn = strlen(pe); }
-
             char* r = xs_rewrite(body);
             if (r) {
                 free(body); body = r; bn = strlen(r);
@@ -1361,6 +3993,7 @@ static char* glsl_to_es(const char* src) {
                 }
             }
         }
+        if (gl_is_vertex_source(start)) bn = gl_strip_ssbo_vertex(body, bn);
         has1d = s1d_apply(body, bn);
 
         /* filter TEXTURE_RECT activation */
@@ -1382,6 +4015,8 @@ static char* glsl_to_es(const char* src) {
             dsb_ok = 0;
         dsb = dsb_ok ? dsb_find(body, bn, dn0, dn1) : 0;
         gl_warn_unsupported(body, bn);
+        has_vpi = gl_word(body, bn, "gl_ViewportIndex");
+        if (has_vpi) gl_rep_word(body, bn, "gl_ViewportIndex", "xs_ViewportIndex");
         /* ARB_shader_draw_parameters -> uniforms */
         has_bi = gl_word(body, bn, "gl_BaseInstanceARB");
         has_bv = gl_word(body, bn, "gl_BaseVertexARB");
@@ -1439,6 +4074,7 @@ static char* glsl_to_es(const char* src) {
         if (has_bv) on += (size_t)sprintf(out + on, "uniform int xl_BaseVertex;\n");
         if (has_di) on += (size_t)sprintf(out + on, "const int xl_DrawID = 0;\n");
         if (has_fc) on += (size_t)sprintf(out + on, "layout(location = 0) out vec4 xl_FragColor;\n");
+        if (has_vpi) on += (size_t)sprintf(out + on, "int xs_ViewportIndex = 0;\n");
         if (dsb) on += (size_t)sprintf(out + on, "#define out inout\n");
         on += (size_t)sprintf(out + on, "#line 2\n");
     }
@@ -1507,10 +4143,198 @@ static char* glsl_to_es(const char* src) {
 
 
 #include "gl_litfix.c"
+
+/* Desktop GLSL 4.20+ array initializer lists (including nested brace
+ * initializers for vectors and unsized array types written as T[]) are not
+ * accepted by GLSL ES.  Lower them to explicitly sized arrays and array
+ * constructors.  Runs after gl_litfix helpers are available. */
+static void ac2_trim(const char** p, size_t* n) {
+    const char* s = *p;
+    size_t l = *n;
+    while (l && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) { s++; l--; }
+    while (l && (s[l-1] == ' ' || s[l-1] == '\t' || s[l-1] == '\n' || s[l-1] == '\r')) l--;
+    *p = s; *n = l;
+}
+
+static int ac2_split(const char* s, size_t n, char out[][256], int max) {
+    int cnt = 0;
+    size_t start = 0;
+    int depth = 0;
+    for (size_t i = 0; i <= n; i++) {
+        char c = i < n ? s[i] : ',';
+        if (c == '(' || c == '[' || c == '{') depth++;
+        else if (c == ')' || c == ']' || c == '}') { if (depth) depth--; }
+        if (c == ',' && depth == 0) {
+            const char* q = s + start; size_t ql = i - start;
+            ac2_trim(&q, &ql);
+            if (ql && cnt < max && ql < 256) {
+                memcpy(out[cnt], q, ql); out[cnt][ql] = 0; cnt++;
+            }
+            start = i + 1;
+        }
+    }
+    return cnt;
+}
+
+static void ac2_add(gl_sb* o, const char* s, size_t n) { sb_put(o, s, n); }
+
+static int ac2_emit_array(gl_sb* o, const char* type, size_t tl,
+                          const char* body, size_t bl) {
+    char items[64][256];
+    int cnt = ac2_split(body, bl, items, 64);
+    ac2_add(o, type, tl);
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof hdr, "[%d](", cnt);
+    ac2_add(o, hdr, (size_t)hl);
+    for (int i = 0; i < cnt; i++) {
+        if (i) ac2_add(o, ", ", 2);
+        const char* it = items[i];
+        size_t il = strlen(it);
+        if (il >= 2 && it[0] == '{' && it[il-1] == '}') {
+            char comps[16][256];
+            int nc = ac2_split(it + 1, il - 2, comps, 16);
+            ac2_add(o, type, tl);
+            ac2_add(o, "(", 1);
+            for (int k = 0; k < nc; k++) {
+                if (k) ac2_add(o, ", ", 2);
+                ac2_add(o, comps[k], strlen(comps[k]));
+            }
+            ac2_add(o, ")", 1);
+        } else {
+            ac2_add(o, it, il);
+        }
+    }
+    ac2_add(o, ")", 1);
+    return cnt;
+}
+
+static char* gl_fix_array_initializers(const char* b, size_t n, size_t* out_n) {
+    typedef struct { size_t pos, end; char* rep; size_t rl; } ac2_edit;
+    ac2_edit ed[64];
+    int ne = 0;
+    for (size_t i = 0; i < n; ) {
+        if (i == 0 || b[i-1] == '\n') {
+            size_t q0 = i;
+            while (q0 < n && (b[q0] == ' ' || b[q0] == '\t')) q0++;
+            if (q0 < n && b[q0] == '#') { while (i < n && b[i] != '\n') i++; continue; }
+        }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (b[i] == '/' && i + 1 < n && b[i+1] == '*') { i += 2; while (i + 1 < n && !(b[i]=='*' && b[i+1]=='/')) i++; i = i + 1 < n ? i + 2 : n; continue; }
+        if (b[i] != '[') { i++; continue; }
+        size_t q = i + 1;
+        while (q < n && (b[q] == ' ' || b[q] == '\t')) q++;
+        if (q >= n || b[q] != ']') { i++; continue; }
+        size_t after = q + 1;
+        size_t vq = after;
+        while (vq < n && (b[vq] == ' ' || b[vq] == '\t')) vq++;
+        if (vq >= n || !lf_alpha(b[vq])) { i = after; continue; }
+        size_t ve = vq;
+        while (ve < n && lf_idch(b[ve])) ve++;
+        size_t te = i;
+        while (te > 0 && (b[te-1] == ' ' || b[te-1] == '\t')) te--;
+        size_t ts = te;
+        while (ts > 0 && lf_idch(b[ts-1])) ts--;
+        if (ts == te) { i = after; continue; }
+        size_t st = ts;
+        while (st > 0 && b[st-1] != ';' && b[st-1] != '{' && b[st-1] != '}') st--;
+        size_t en = ve;
+        int depth = 0;
+        while (en < n) {
+            char c = b[en];
+            if (c == '(' || c == '[' || c == '{') depth++;
+            else if (c == ')' || c == ']' || c == '}') { if (depth) depth--; }
+            else if (c == ';' && depth == 0) { en++; break; }
+            en++;
+        }
+        if (en > n || b[en-1] != ';') { i = ve; continue; }
+        size_t eq = ve;
+        while (eq + 1 < en && (b[eq] == ' ' || b[eq] == '\t')) eq++;
+        if (eq >= en || b[eq] != '=') { i = ve; continue; }
+        size_t ins = eq + 1;
+        while (ins < en && (b[ins] == ' ' || b[ins] == '\t' || b[ins] == '\n' || b[ins] == '\r')) ins++;
+        size_t init_end = en - 1;
+        while (init_end > ins && (b[init_end-1] == ' ' || b[init_end-1] == '\t' || b[init_end-1] == '\n' || b[init_end-1] == '\r')) init_end--;
+        if (ins >= init_end) { i = ve; continue; }
+        const char* init = b + ins;
+        size_t init_len = init_end - ins;
+        int brace = (init_len >= 2 && init[0] == '{' && init[init_len-1] == '}');
+        int ctor = 0;
+        size_t ctor_open = 0;
+        if (!brace) {
+            size_t tl = te - ts;
+            if (init_len >= tl + 2 && !memcmp(init, b + ts, tl)) {
+                size_t z = tl;
+                while (z < init_len && (init[z] == ' ' || init[z] == '\t')) z++;
+                if (z < init_len && init[z] == '[') {
+                    size_t z2 = z + 1;
+                    while (z2 < init_len && (init[z2] == ' ' || init[z2] == '\t')) z2++;
+                    if (z2 < init_len && init[z2] == ']') {
+                        z2++;
+                        while (z2 < init_len && (init[z2] == ' ' || init[z2] == '\t')) z2++;
+                        if (z2 < init_len && init[z2] == '(') { ctor = 1; ctor_open = z2; }
+                    }
+                }
+            }
+        }
+        if (!brace && !ctor) { i = ve; continue; }
+        const char* type = b + ts;
+        size_t tl = te - ts;
+        gl_sb initb = { 0 };
+        int n_el = 0;
+        if (brace) {
+            n_el = ac2_emit_array(&initb, type, tl, init + 1, init_len - 2);
+        } else {
+            int d = 0;
+            size_t close = init_len;
+            for (size_t z = ctor_open; z < init_len; z++) {
+                if (init[z] == '(') d++;
+                else if (init[z] == ')' && --d == 0) { close = z; break; }
+            }
+            if (close >= init_len) { i = ve; continue; }
+            n_el = ac2_emit_array(&initb, type, tl, init + ctor_open + 1, close - ctor_open - 1);
+        }
+        gl_sb nw = { 0 };
+        ac2_add(&nw, b + st, ts - st);
+        ac2_add(&nw, type, tl);
+        ac2_add(&nw, " ", 1);
+        ac2_add(&nw, b + vq, ve - vq);
+        char sz[32];
+        int sl = snprintf(sz, sizeof sz, "[%d]", n_el);
+        ac2_add(&nw, sz, (size_t)sl);
+        ac2_add(&nw, b + ve, ins - ve);
+        ac2_add(&nw, initb.p ? initb.p : "", initb.n);
+        ac2_add(&nw, ";", 1);
+        free(initb.p);
+        if (ne < 64) {
+            ed[ne].pos = st; ed[ne].end = en;
+            ed[ne].rep = nw.p; ed[ne].rl = nw.n;
+            ne++;
+        } else free(nw.p);
+        i = en;
+    }
+    if (!ne) { *out_n = n; return NULL; }
+    size_t cap = n + 4096;
+    for (int k = 0; k < ne; k++) cap += ed[k].rl + 16;
+    char* out = malloc(cap);
+    if (!out) { for (int k = 0; k < ne; k++) free(ed[k].rep); *out_n = n; return NULL; }
+    size_t on = 0, pos = 0;
+    for (int k = 0; k < ne; k++) {
+        if (ed[k].pos < pos || ed[k].end > n) continue;
+        memcpy(out + on, b + pos, ed[k].pos - pos); on += ed[k].pos - pos;
+        memcpy(out + on, ed[k].rep, ed[k].rl); on += ed[k].rl;
+        pos = ed[k].end;
+    }
+    memcpy(out + on, b + pos, n - pos); on += n - pos;
+    out[on] = 0;
+    for (int k = 0; k < ne; k++) free(ed[k].rep);
+    *out_n = on;
+    return out;
+}
+
 #include "gl_ssbo.c"
 #include "gl_spirv.c"
 
-  
+
 static void cd_note(unsigned sh, int n);
 
 /* ===== Uniform initializers (desktop GLSL 4.30) -> glUniform at first use ===== */
@@ -1524,7 +4348,7 @@ typedef void (*UD_f4)(int, float, float, float, float);
 typedef void (*UD_u1)(int, unsigned);
 typedef void (*UD_gas)(unsigned, int, int*, unsigned*);
 typedef void (*UD_i1)(int, int);
-  
+
 static size_t ud_id(const char* b, size_t i, size_t n, char* o, size_t max) {
     size_t k = i;
     while (k < n && gl_idch(b[k])) k++;
@@ -1685,6 +4509,22 @@ static char* gl_es_fix_macros(char* t) {
     return t;
 }
 
+/* The Mali compiler collapses backslash-newline continuations without keeping
+ * their line numbers, so diagnostics point earlier than the offending line.
+ * Splice them in the translated source so driver line numbers match our text. */
+static char* gl_es_splice_continuations(char* t) {
+    if (!t) return t;
+    char* d = t;
+    const char* s = t;
+    while (*s) {
+        if (s[0] == '\\' && s[1] == '\n') { s += 2; continue; }
+        if (s[0] == '\\' && s[1] == '\r' && s[2] == '\n') { s += 3; continue; }
+        *d++ = *s++;
+    }
+    *d = 0;
+    return t;
+}
+
 static void ud_apply(unsigned prog) {
     if (!ud_n || prog >= sizeof ud_done || ud_done[prog]) return;
     ud_done[prog] = 1;
@@ -1694,8 +4534,9 @@ static void ud_apply(unsigned prog) {
         for (int k = 0; k < ud_n; k++)
             if (ud_tab[k].sh == sh[i]) ud_apply_one(prog, &ud_tab[k]);
 }
-  
+
 GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* len) {
+    mrt_shader_reset(sh);
     size_t tot = 1;
     for (int i = 0; i < n; i++) tot += (len && len[i] >= 0) ? (size_t)len[i] : strlen(str[i]);
     char* j = malloc(tot);
@@ -1716,21 +4557,32 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
 
     gl_last_cd = 0;
     gl_last_dsb = 0;
-
-    char* t = (emu_ver() >= 2) ? glsl_to_es(j) : NULL;
+    double pf_t0 = pf_on() ? pf_now_ms() : 0.0;
+    pf_glslang_ms = pf_cross_ms = pf_post_ms = pf_prep_ms = pf_opt_ms = 0.0;
+    pf_stage_kind = -1;
+    const char* nt = getenv("GLX_NO_TRANSLATE");
+    char* t = (emu_ver() >= 2 && !(nt && nt[0] && nt[0] != '0')) ? glsl_to_es(j) : NULL;
+    double pf_t1 = pf_on() ? pf_now_ms() : 0.0;
     if (t) {
         char* px = gl_expand_paste(t);
         if (px) { free(t); t = px; }
         t = gl_es_rename_normalize(t);
         t = gl_es_wrap_mod(t);
         t = gl_es_fix_macros(t);
+        t = gl_es_splice_continuations(t);
     }
+    double pf_t2 = pf_on() ? pf_now_ms() : 0.0;
     if (t) {
         for (int idx = 0; idx < ud_n; ) {
             if (ud_tab[idx].sh == sh) ud_tab[idx] = ud_tab[--ud_n];
             else idx++;
         }
         ud_strip(sh, t);
+        char* mrt_out = NULL;
+        if (mrt_shader_prepare_source(sh, t, &mrt_out)) {
+            free(t);
+            t = mrt_out;
+        }
     }
 
     cd_note(sh, t ? gl_last_cd : 0);
@@ -1759,15 +4611,597 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
     dl_shader(sh, j);
     if (getenv("GLX_SHADER_DUMP")) fprintf(stderr, "[glsl] %s\n%s\n", t ? "translated" : "unchanged", s);
     RP(glShaderSource, F_shsrc)(sh, 1, &s, NULL);
+    double pf_t3 = pf_on() ? pf_now_ms() : 0.0;
+    if (pf_on()) {
+        fprintf(stderr, "[prof] S sh=%u st=%d in=%zu out=%zu tot=%.2f trans=%.2f prep=%.2f glslang=%.2f opt=%.2f cross=%.2f post=%.2f fix=%.2f drive=%.2f rss=%ld\n",
+                sh, pf_stage_kind, k, t ? strlen(t) : 0, pf_t3 - pf_t0, pf_t1 - pf_t0,
+                pf_prep_ms, pf_glslang_ms, pf_opt_ms, pf_cross_ms, pf_post_ms, pf_t2 - pf_t1, pf_t3 - pf_t2, pf_rss_kb());
+    }
+    sh_life_source_reset(sh);
     if (t) { sh_store(sh, j); sh_tr_store(sh, t); }
     else   { sh_store(sh, NULL); sh_tr_store(sh, NULL); free(j); }
 }
 
 static void ad_install(void);
 
+/* ---- Desktop image unit bindings emulated over GLES ---- */
+typedef struct {
+    int loc, size;
+    int phys[32];
+    int logical[32];
+    int kind;                 /* 0 = image uniform, 1 = lowered readonly sampler */
+    unsigned target;          /* texture target for lowered sampler */
+    char base[64];
+} img_uni;
+typedef struct { img_uni* u; int n, cap; } img_prog;
+static img_prog* img_progs;
+static unsigned img_prog_cap;
+
+typedef struct {
+    unsigned tex, access, format;
+    int level, layered, layer, valid;
+    unsigned tgt, tifmt; int tw, th;
+} img_bind_state;
+static img_bind_state img_shadow[64];
+static img_bind_state img_mirrored[64];
+
+static int img_is_image_type(unsigned t) { return t >= 0x904C && t <= 0x906C; }
+
+static img_prog* img_prog_at(unsigned id, int create) {
+    if (id == 0 || id >= (1u << 20)) return NULL;
+    if (id >= img_prog_cap) {
+        if (!create) return NULL;
+        unsigned nc = img_prog_cap ? img_prog_cap : 64;
+        while (nc <= id) nc *= 2;
+        img_prog* np = realloc(img_progs, (size_t)nc * sizeof *img_progs);
+        if (!np) return NULL;
+        memset(np + img_prog_cap, 0, (size_t)(nc - img_prog_cap) * sizeof *np);
+        img_progs = np;
+        img_prog_cap = nc;
+    }
+    return &img_progs[id];
+}
+
+static void img_program_deleted(unsigned id) {
+    img_prog* P = img_prog_at(id, 0);
+    if (!P) return;
+    free(P->u);
+    P->u = NULL; P->n = P->cap = 0;
+}
+
+static void img_base_from_name(const char* name, char* out, size_t cap) {
+    size_t n = strlen(name);
+    for (size_t i = 0; i < n; i++) if (name[i] == '[') { n = i; break; }
+    if (n >= 5 && !memcmp(name + n - 5, "_xs_w", 5)) n -= 5;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, name, n);
+    out[n] = 0;
+}
+
+static void img_program_linked(unsigned prog) {
+    img_prog* P = img_prog_at(prog, 1);
+    if (!P) return;
+    free(P->u);
+    P->u = NULL; P->n = 0; P->cap = 0;
+    int ok = 0;
+    RP(glGetProgramiv, void (*)(unsigned, unsigned, int*))(prog, 0x8B82, &ok);
+    if (!ok) return;
+    { const char* ble = getenv("GLX_SAMP_LOG");
+      if (ble && ble[0] && ble[0] != '0') {
+        int nb = 0; RP(glGetProgramiv, void (*)(unsigned, unsigned, int*))(prog, 0x8A36, &nb);
+        typedef void (*P_gabn)(unsigned, unsigned, int, int*, char*);
+        typedef void (*P_ggubi)(unsigned, unsigned, unsigned, int*);
+        P_gabn gabn = (P_gabn)dlsym(G_mali, "glGetActiveUniformBlockName");
+        P_ggubi ggubi = (P_ggubi)dlsym(G_mali, "glGetActiveUniformBlockiv");
+        for (int bi = 0; bi < nb && gabn && ggubi; bi++) {
+          char nm[128] = {0}; int ln = 0, bd = -1;
+          gabn(prog, (unsigned)bi, 120, &ln, nm);
+          ggubi(prog, (unsigned)bi, 0x8A3F, &bd);
+          fprintf(stderr, "[blocklog] prog=%d block=%d name=%s binding=%d\n", prog, bi, nm, bd);
+        }
+      }
+    }
+    int nact = 0;
+    RP(glGetProgramiv, void (*)(unsigned, unsigned, int*))(prog, 0x8B86, &nact);
+    if (nact <= 0) return;
+    for (int i = 0; i < nact; i++) {
+        char name[128] = {0};
+        int len = 0, size = 0;
+        unsigned type = 0;
+        RP(glGetActiveUniform, void (*)(unsigned, unsigned, int, int*, int*, unsigned*, char*))(
+            prog, (unsigned)i, (int)sizeof name, &len, &size, &type, name);
+        if (!name[0] || size <= 0) continue;
+        int is_img = img_is_image_type(type);
+        if (is_img && !strcmp(name, "xs_mrt_img")) continue;
+        gl_img_decl* rec = NULL;
+        if (is_img) {
+            rec = gl_img_decl_lookup(name);
+        } else {
+            /* Multiple shaders can declare the same image name; pick the
+             * lowered record matching this active sampler's GL type. */
+            for (int k = gl_img_ndecls - 1; k >= 0; k--)
+                if (!strcmp(gl_img_decls[k].name, name) && gl_img_decls[k].converted &&
+                    gl_img_decls[k].sampler_type == type) { rec = &gl_img_decls[k]; break; }
+        }
+        int is_lowered = !is_img && rec && rec->converted && rec->sampler_type == type;
+        if (!is_img && !is_lowered) {
+            const char* sle = getenv("GLX_SAMP_LOG");
+            if (sle && sle[0] && sle[0] != '0' && type >= 0x8B5A && type <= 0x8DD8) {
+                int l2 = RP(glGetUniformLocation, CC_gul)(prog, name);
+                int uv = -1;
+                if (l2 >= 0) RP(glGetUniformiv, void (*)(unsigned, int, int*))(prog, l2, &uv);
+                fprintf(stderr, "[samplog] prog=%d name=%s type=0x%x loc=%d val=%d\n", prog, name, type, l2, uv);
+            }
+            continue;
+        }
+        int loc = RP(glGetUniformLocation, CC_gul)(prog, name);
+        if (loc < 0) continue;
+        if (P->n >= P->cap) {
+            int nc = P->cap ? P->cap * 2 : 8;
+            img_uni* nu = realloc(P->u, (size_t)nc * sizeof *nu);
+            if (!nu) break;
+            P->u = nu; P->cap = nc;
+        }
+        img_uni* e = &P->u[P->n];
+        memset(e, 0, sizeof *e);
+        e->loc = loc;
+        e->size = size > 32 ? 32 : size;
+        img_base_from_name(name, e->base, sizeof e->base);
+        if (is_lowered) {
+            e->kind = 1;
+            e->target = rec->sampler_target;
+            e->size = 1;
+            e->phys[0] = rec->sampler_unit >= 0 ? rec->sampler_unit : 0;
+            e->logical[0] = rec->def_unit;
+        } else {
+            e->kind = 0;
+            for (int k = 0; k < e->size; k++) {
+                int p = -1;
+                RP(glGetUniformiv, void (*)(unsigned, int, int*))(prog, loc + k, &p);
+                e->phys[k] = p >= 0 ? p : 0;
+                e->logical[k] = rec ? rec->def_unit : 0;
+            }
+        }
+        P->n++;
+    }
+}
+
+static int img_try_uniform(unsigned prog, int loc, int count, const int* vals) {
+    if (loc < 0 || count <= 0 || !vals) return 0;
+    img_prog* P = img_prog_at(prog, 0);
+    if (!P || !P->n) return 0;
+    int touched = 0;
+    for (int i = 0; i < count; i++) {
+        int l = loc + i;
+        img_uni* host = NULL;
+        int idx = -1;
+        for (int j = 0; j < P->n; j++) {
+            img_uni* e = &P->u[j];
+            if (l >= e->loc && l < e->loc + e->size) { host = e; idx = l - e->loc; break; }
+        }
+        if (!host || idx < 0 || idx >= host->size) continue;
+        touched = 1;
+        host->logical[idx] = vals[i];
+        for (int j = 0; j < P->n; j++) {
+            img_uni* o = &P->u[j];
+            if (o != host && idx < o->size && o->loc != host->loc && !strcmp(o->base, host->base))
+                o->logical[idx] = vals[i];
+        }
+    }
+    return touched;
+}
+
+static void img_record_binding(unsigned unit, unsigned tex, int level, unsigned char layered,
+                               int layer, unsigned access, unsigned format) {
+    if (unit >= 64) return;
+    img_shadow[unit].tex = tex;
+    img_shadow[unit].level = level;
+    img_shadow[unit].layered = layered;
+    img_shadow[unit].layer = layer;
+    img_shadow[unit].access = access;
+    img_shadow[unit].format = format;
+    img_shadow[unit].valid = 1;
+    img_mirrored[unit].valid = 0;
+}
+
+static void img_shadow_meta(unsigned unit, unsigned tgt, unsigned ifmt, int w, int h) {
+    if (unit >= 64) return;
+    img_shadow[unit].tgt = tgt; img_shadow[unit].tifmt = ifmt; img_shadow[unit].tw = w; img_shadow[unit].th = h;
+}
+static int dbg_env_on(const char* name) { const char* e = getenv(name); return e && e[0] && e[0] != '0'; }
+static unsigned img_skip_mask(void) {
+    static int cached = -1; static unsigned m;
+    if (cached < 0) { const char* e = getenv("GLX_IMG_SKIP"); cached = 1; m = (e && e[0]) ? (unsigned)strtoul(e, NULL, 0) : 0; }
+    return m;
+}
+static int img_fbo_atts(unsigned* out, int max) {
+    int n = 0;
+    if (!G_mali) return 0;
+    typedef void (*GI)(unsigned, int*);
+    typedef void (*GFAP)(unsigned, unsigned, unsigned, int*);
+    static GI gi; static GFAP gfap;
+    if (!gi) gi = (GI)dlsym(G_mali, "glGetIntegerv");
+    if (!gfap) gfap = (GFAP)dlsym(G_mali, "glGetFramebufferAttachmentParameteriv");
+    if (!gi || !gfap) return 0;
+    int fb = 0; gi(0x8CA6, &fb);
+    if (!fb) return 0;
+    static const unsigned atts[] = {0x8CE0,0x8CE1,0x8CE2,0x8CE3,0x8CE4,0x8CE5,0x8CE6,0x8CE7,0x8D00,0x8D20,0x821A};
+    for (unsigned ai = 0; ai < sizeof atts/sizeof atts[0] && n < max; ai++) {
+        int ty = 0, nm = 0;
+        gfap(0x8D40, atts[ai], 0x8CD0, &ty);
+        if (ty != 0x1702) continue;                           /* GL_TEXTURE */
+        gfap(0x8D40, atts[ai], 0x8CD1, &nm);
+        if (nm > 0) out[n++] = (unsigned)nm;
+    }
+    return n;
+}
+static unsigned img_samp_bound_tex[64];
+static unsigned img_samp_bound_target[64];
+static void img_prepare_draw(void) {
+    if (dbg_env_on("GLX_NO_IMG_PREP")) return;
+    static int ilog_on = -1;
+    if (ilog_on < 0) { const char* e = getenv("GLX_IMGLOG"); ilog_on = e && e[0] && e[0] != '0'; }
+    int prog = 0;
+    RP(glGetIntegerv, F_geti)(0x8B8D, &prog);
+    if (prog <= 0) return;
+    img_prog* P = img_prog_at((unsigned)prog, 0);
+    if (!P || !P->n) return;
+    typedef void (*F_bit)(unsigned, unsigned, int, unsigned char, int, unsigned, unsigned);
+    static F_bit real;
+    if (!real && G_mali) real = (F_bit)dlsym(G_mali, "glBindImageTexture");
+    if (!real) return;
+    for (int i = 0; i < P->n; i++) {
+        img_uni* e = &P->u[i];
+        for (int k = 0; k < e->size; k++) {
+            int phys = e->phys[k];
+            if (phys < 0 || phys >= 64) continue;
+            int log = e->logical[k];
+            if (e->kind == 1) {
+                unsigned want_tex = 0;
+                if (log >= 0 && log < 64 && img_shadow[log].valid) {
+                    want_tex = img_shadow[log].tex;
+                    if (want_tex && tv_is_view(want_tex)) { tv_view* vv = tv_view_find(want_tex); tv_sync_views_for(vv->orig); want_tex = vv->orig; }
+                    else if (want_tex) tv_sync_views_for(want_tex);
+                }
+                if (img_samp_bound_tex[phys] != want_tex || img_samp_bound_target[phys] != e->target) {
+                    int at = 0;
+                    int dbg = gl_erchk_on();
+                    if (dbg) gl_errclr();
+                    RP(glGetIntegerv, F_geti)(0x84E0, &at);
+                    RP(glActiveTexture, F_ui)(0x84C0 + (unsigned)phys);
+                    RP(glBindTexture, F_uiui)(e->target, want_tex);
+                    RP(glActiveTexture, F_ui)((unsigned)at);
+                    if (dbg) { unsigned er = RP(glGetError, unsigned (*)(void))(); if (er) fprintf(stderr, "[errchk] img_samp phys=%d tgt=0x%x tex=%u base=%s err=0x%x\n", phys, e->target, want_tex, e->base, er); }
+                    img_samp_bound_tex[phys] = want_tex;
+                    img_samp_bound_target[phys] = e->target;
+                }
+                continue;
+            }
+            img_bind_state want;
+            if (log >= 0 && log < 64 && img_shadow[log].valid) {
+                want = img_shadow[log];
+            } else {
+                memset(&want, 0, sizeof want);
+                want.access = 0x88BA;
+                want.format = 0x8058;
+            }
+            want.valid = 1;
+            int view_copy = 0;
+            if (want.tex) {
+                tv_view* vv = tv_view_find(want.tex);
+                if (vv) {
+                    unsigned fatt[16]; int nfa = img_fbo_atts(fatt, 16), conf = 0;
+                    for (int fi = 0; fi < nfa; fi++) if (fatt[fi] == vv->orig) { conf = 1; break; }
+                    if (conf && tv_ensure_storage(vv)) {
+                        if (vv->numlayers == 1) want.layered = 0;
+                        view_copy = 1;
+                        vv->dirty = 1;
+                    } else {
+                        want.tex = vv->orig;
+                        want.level += vv->minlevel;
+                        if (vv->numlayers == 1) want.layered = 0;
+                        want.layer += vv->minlayer;
+                        tv_sync_views_for(want.tex);
+                    }
+                    if (!want.format) want.format = vv->ifmt;
+                } else {
+                    tv_sync_views_for(want.tex);
+                }
+            }
+            { const char* m5 = getenv("GLX_IMG5_MODE");
+              if (m5 && phys == 5) {
+                if (!strcmp(m5, "replace")) { want.tex = 121; want.level = 0; want.layered = 1; want.layer = 0; }
+                else if (!strcmp(m5, "layered")) { want.layered = 1; want.layer = 0; }
+              }
+            }
+            img_bind_state* cur = &img_mirrored[phys];
+            if (cur->valid && cur->tex == want.tex && cur->level == want.level &&
+                cur->layered == want.layered && cur->layer == want.layer &&
+                cur->access == want.access && cur->format == want.format)
+                continue;
+            int dbg = gl_erchk_on();
+            if (dbg) gl_errclr();
+            unsigned bfmt = gl_map_es_image_format(want.format);
+            if (ilog_on) fprintf(stderr, "[imglog] prog=%d base=%s log=%d phys=%d tex=%u tgt=0x%x tifmt=0x%x %dx%d lvl=%d lay=%d layer=%d acc=0x%x fmt=0x%x->0x%x\n", prog, e->base, log, phys, want.tex, want.tgt, want.tifmt, want.tw, want.th, want.level, want.layered, want.layer, want.access, want.format, bfmt);
+            if ((img_skip_mask() >> (unsigned)phys) & 1u) { *cur = want; cur->valid = 1; continue; }
+            real((unsigned)phys, want.tex, want.level, (unsigned char)want.layered,
+                 want.layer, want.access, bfmt);
+            if (dbg) { unsigned er = RP(glGetError, unsigned (*)(void))(); if (er) fprintf(stderr, "[errchk] img_bind phys=%d tex=%u tgt=0x%x ifmt=0x%x %dx%d lvl=%d lay=%d layer=%d acc=0x%x fmt=0x%x base=%s err=0x%x\n", phys, want.tex, want.tgt, want.tifmt, want.tw, want.th, want.level, want.layered, want.layer, want.access, want.format, e->base, er); }
+            *cur = want;
+            cur->valid = 1;
+        }
+    }
+}
+
+static void gl_texture_deleted_notify(unsigned tex) {
+    if (!tex) return;
+    unsigned dead[64]; int nd = 0;
+    dead[nd++] = tex;
+    for (int i = 0; i < tv_nviews && nd < 64; i++)
+        if (tv_views[i].orig == tex) dead[nd++] = tv_views[i].view;
+    for (int i = 0; i < 64; i++) {
+        if (img_shadow[i].valid) {
+            unsigned bt = img_shadow[i].tex;
+            for (int k = 0; k < nd; k++) if (bt == dead[k]) { memset(&img_shadow[i], 0, sizeof img_shadow[i]); break; }
+        }
+        if (img_mirrored[i].valid) {
+            unsigned bt = img_mirrored[i].tex;
+            for (int k = 0; k < nd; k++) if (bt == dead[k]) { memset(&img_mirrored[i], 0, sizeof img_mirrored[i]); break; }
+        }
+        unsigned st = img_samp_bound_tex[i];
+        if (st) for (int k = 0; k < nd; k++)
+            if (st == dead[k]) { img_samp_bound_tex[i] = 0; img_samp_bound_target[i] = 0; break; }
+    }
+    tv_view_remove(tex);
+    for (int i = 0; i < tv_n; i++)
+        if (tv_tab[i].tex == tex) { tv_tab[i] = tv_tab[--tv_n]; break; }
+    /* Texture parameter shadows are keyed by object name; reset them so a
+     * recycled name never inherits a previous texture's level range. */
+    memset(tv_lvl_tab, 0, sizeof tv_lvl_tab);
+}
+
+
+GLC void glUniform1i(int loc, int v) {
+    int prog = 0;
+    RP(glGetIntegerv, F_geti)(0x8B8D, &prog);
+    if (prog > 0 && img_try_uniform((unsigned)prog, loc, 1, &v)) return;
+    RP(glUniform1i, UD_i1)(loc, v);
+}
+GLC void glUniform1iv(int loc, int count, const int* v) {
+    int prog = 0;
+    RP(glGetIntegerv, F_geti)(0x8B8D, &prog);
+    if (prog > 0 && img_try_uniform((unsigned)prog, loc, count, v)) return;
+    RP(glUniform1iv, void (*)(int, int, const int*))(loc, count, v);
+}
+GLC int glGetUniformLocation(unsigned prog, const char* name) {
+    return RP(glGetUniformLocation, CC_gul)(prog, name);
+}
+
+/* Desktop GL permits attaching multiple shader objects of the same stage;
+ * they are logically combined at link time.  GLES rejects attaching a second
+ * shader of the same type, so keep the additional ones pending and merge each
+ * duplicate stage group into one source before linking. */
+typedef struct {
+    unsigned att[8];      /* all app-attached shader objects, in order */
+    int n;
+    unsigned merged[4];   /* merged shaders currently attached to Mali */
+    int nmerged;
+} cm_prog;
+static cm_prog* cm_pr;
+static unsigned cm_pr_cap;
+
+static cm_prog* cm_prog_get(unsigned prog) {
+    if (prog == 0 || prog >= (1u << 20)) return NULL;
+    if (prog >= cm_pr_cap) {
+        unsigned nc = cm_pr_cap ? cm_pr_cap : 64;
+        while (nc <= prog) nc *= 2;
+        cm_prog* np = realloc(cm_pr, (size_t)nc * sizeof *cm_pr);
+        if (!np) return NULL;
+        memset(np + cm_pr_cap, 0, (size_t)(nc - cm_pr_cap) * sizeof *np);
+        cm_pr = np; cm_pr_cap = nc;
+    }
+    return &cm_pr[prog];
+}
+
+static int cm_shader_type(unsigned sh) {
+    int ty = 0;
+    RP(glGetShaderiv, void (*)(unsigned, unsigned, int*))(sh, 0x8B4F, &ty);
+    return ty;
+}
+
+static void cm_restore(unsigned prog) {
+    cm_prog* P = cm_prog_get(prog);
+    if (!P || !P->nmerged) return;
+    for (int m = 0; m < P->nmerged; m++) {
+        unsigned ms = P->merged[m];
+        int ty = cm_shader_type(ms);
+        RP(glDetachShader, F_uiui)(prog, ms);
+        for (int i = 0; i < P->n; i++) {
+            if (cm_shader_type(P->att[i]) == ty) {
+                RP(glAttachShader, F_uiui)(prog, P->att[i]);
+                break;
+            }
+        }
+        glDeleteShader(ms);
+    }
+    P->nmerged = 0;
+}
+
+static void cm_program_deleted(unsigned prog) {
+    cm_prog* P = cm_pr && prog < cm_pr_cap ? &cm_pr[prog] : NULL;
+    if (!P) return;
+    for (int m = 0; m < P->nmerged; m++) {
+        RP(glDetachShader, F_uiui)(prog, P->merged[m]);
+        glDeleteShader(P->merged[m]);
+    }
+    P->nmerged = 0;
+    P->n = 0;
+}
+
+static void cm_append(char* d, size_t cap, size_t* n, const char* s, size_t l) {
+    if (*n + l + 1 > cap) return;
+    memcpy(d + *n, s, l);
+    *n += l;
+    d[*n] = 0;
+}
+
+static int cm_trim_eq(const char* a, size_t al, const char* b, size_t bl) {
+    while (al && (a[al-1]=='\n' || a[al-1]=='\r' || a[al-1]==' ' || a[al-1]=='\t')) al--;
+    while (al && (*a==' ' || *a=='\t')) { a++; al--; }
+    while (bl && (b[bl-1]=='\n' || b[bl-1]=='\r' || b[bl-1]==' ' || b[bl-1]=='\t')) bl--;
+    while (bl && (*b==' ' || *b=='\t')) { b++; bl--; }
+    return al == bl && !memcmp(a, b, al);
+}
+
+static unsigned cm_merge_group(unsigned prog, unsigned* grp, int ng) {
+    char* srcs[8] = {0};
+    size_t total = 1024;
+    for (int i = 0; i < ng && i < 8; i++) {
+        srcs[i] = sh_get_dup(grp[i]);
+        if (srcs[i]) total += strlen(srcs[i]) * 2 + 16;
+    }
+    char* headers = malloc(total);
+    char* layouts = malloc(total);
+    char* bodies  = malloc(total);
+    if (!headers || !layouts || !bodies) {
+        free(headers); free(layouts); free(bodies);
+        for (int i = 0; i < ng && i < 8; i++) free(srcs[i]);
+        return 0;
+    }
+    size_t hn = 0, ln = 0, bn = 0;
+    headers[0] = layouts[0] = bodies[0] = 0;
+    int version_seen = 0;
+    for (int i = 0; i < ng && i < 8; i++) {
+        if (!srcs[i]) continue;
+        int depth = 0;
+        const char* p = srcs[i];
+        while (*p) {
+            const char* e = strchr(p, '\n');
+            size_t ll = e ? (size_t)(e - p) + 1 : strlen(p);
+            const char* q = p;
+            while (q < p + ll && (*q == ' ' || *q == '\t')) q++;
+            if (ll >= 8 && !memcmp(q, "#version", 8)) {
+                if (!version_seen) { cm_append(headers, total, &hn, p, ll); version_seen = 1; }
+            } else if (ll >= 10 && !memcmp(q, "#extension", 10)) {
+                int dup = 0;
+                for (size_t z = 0; z + ll <= hn; z++)
+                    if (!memcmp(headers + z, p, ll)) { dup = 1; break; }
+                if (!dup) cm_append(headers, total, &hn, p, ll);
+            } else {
+                int is_local_layout = 0;
+                if (ll >= 11 && (memmem(p, ll, "local_size_", 11) != NULL) &&
+                    (memmem(p, ll, "layout", 6) != NULL)) is_local_layout = 1;
+                if (is_local_layout) {
+                    int dup = 0;
+                    for (size_t z = 0; z + ll <= ln; z++)
+                        if (!memcmp(layouts + z, p, ll)) { dup = 1; break; }
+                    if (!dup) cm_append(layouts, total, &ln, p, ll);
+                } else {
+                    int dup = 0;
+                    if (depth == 0) {
+                        /* skip identical top-level declarations repeated across
+                         * separately compiled shader objects */
+                        size_t qe = ll;
+                        while (qe && (p[qe-1] == '\n' || p[qe-1] == '\r' ||
+                                      p[qe-1] == ' ' || p[qe-1] == '\t')) qe--;
+                        int is_decl = qe > 0 && p[qe-1] == ';' &&
+                                      memchr(p, '{', ll) == NULL && memchr(p, '}', ll) == NULL;
+                        if (is_decl) {
+                            size_t pos = 0;
+                            while (pos < bn) {
+                                const char* be = memchr(bodies + pos, '\n', bn - pos);
+                                size_t bl = be ? (size_t)(be - (bodies + pos)) + 1 : bn - pos;
+                                if (cm_trim_eq(bodies + pos, bl, p, ll)) { dup = 1; break; }
+                                pos += bl;
+                            }
+                        }
+                    }
+                    if (!dup) cm_append(bodies, total, &bn, p, ll);
+                }
+            }
+            /* update brace depth after this line */
+            for (const char* z = p; z < p + ll; z++) {
+                if (*z == '{') depth++;
+                else if (*z == '}' && depth > 0) depth--;
+            }
+            p += ll;
+        }
+        free(srcs[i]);
+    }
+    size_t cn = hn + ln + bn + 4;
+    char* comb = malloc(cn);
+    if (!comb) { free(headers); free(layouts); free(bodies); return 0; }
+    size_t on = 0;
+    comb[0] = 0;
+    cm_append(comb, cn, &on, headers, hn);
+    cm_append(comb, cn, &on, layouts, ln);
+    cm_append(comb, cn, &on, bodies, bn);
+    free(headers); free(layouts); free(bodies);
+
+    int ty = cm_shader_type(grp[0]);
+    unsigned ns = RP(glCreateShader, unsigned (*)(unsigned))(ty ? (unsigned)ty : 0x8B30);
+    if (!ns) { free(comb); return 0; }
+    const char* csrc = comb;
+    glShaderSource(ns, 1, &csrc, NULL);
+    glCompileShader(ns);
+    int ok = 0;
+    RP(glGetShaderiv, void (*)(unsigned, unsigned, int*))(ns, 0x8B81, &ok);
+    free(comb);
+    if (!ok) { glDeleteShader(ns); return 0; }
+    RP(glDetachShader, F_uiui)(prog, grp[0]);
+    RP(glAttachShader, F_uiui)(prog, ns);
+    return ns;
+}
+
+static int cm_note_attach(unsigned prog, unsigned sh) {
+    cm_prog* P = cm_prog_get(prog);
+    if (!P) return 1;
+    int ty = cm_shader_type(sh);
+    int dup_type = 0;
+    for (int i = 0; i < P->n; i++)
+        if (cm_shader_type(P->att[i]) == ty) { dup_type = 1; break; }
+    int dup_id = 0;
+    for (int i = 0; i < P->n; i++)
+        if (P->att[i] == sh) { dup_id = 1; break; }
+    if (!dup_id && P->n < 8) P->att[P->n++] = sh;
+    return dup_type ? 0 : 1;
+}
+
+static void cm_note_detach(unsigned prog, unsigned sh) {
+    cm_prog* P = cm_pr && prog < cm_pr_cap ? &cm_pr[prog] : NULL;
+    if (!P) return;
+    for (int i = 0; i < P->n; i++)
+        if (P->att[i] == sh) { P->att[i] = P->att[--P->n]; break; }
+}
+
+static void cm_prepare(unsigned prog) {
+    cm_restore(prog);
+    cm_prog* P = cm_prog_get(prog);
+    if (!P) return;
+    int seen[8], nseen = 0;
+    for (int i = 0; i < P->n; i++) {
+        int ty = cm_shader_type(P->att[i]);
+        int have = 0;
+        for (int k = 0; k < nseen; k++) if (seen[k] == ty) have = 1;
+        if (have || !ty) continue;
+        if (nseen < 8) seen[nseen++] = ty;
+        unsigned grp[8]; int ng = 0;
+        for (int j = i; j < P->n && ng < 8; j++)
+            if (cm_shader_type(P->att[j]) == ty) grp[ng++] = P->att[j];
+        if (ng < 2 || P->nmerged >= 4) continue;
+        unsigned ns = cm_merge_group(prog, grp, ng);
+        if (ns) P->merged[P->nmerged++] = ns;
+    }
+}
+
 GLC void glDeleteProgram(unsigned p) {
     if (p < sizeof ud_done) ud_done[p] = 0;
-    cc_forget(p); dsb_on_delete(p); RP(glDeleteProgram, F_ui)(p);
+    cm_program_deleted(p);
+    mrt_program_deleted(p);
+    img_program_deleted(p);
+    cc_forget(p); dsb_on_delete(p);
+    sh_life_program_deleted(p);
+    RP(glDeleteProgram, F_ui)(p);
 }
 GLC void glUseProgram(unsigned p) {
     cc_prog = p; ad_install(); dl_install();
@@ -1813,7 +5247,7 @@ GLC void glTexParameteriv(unsigned t, unsigned p, const int* v) {
 GLC void glTexParameterfv(unsigned t, unsigned p, const float* v) { if (p == 0x9580) return; RP(glTexParameterfv, T1_pfv)(t1d(t), p, v); }
 GLC void glGetTexParameteriv(unsigned t, unsigned p, int* v)      { if (p == 0x9580) { *v = 0x9584; return; } RP(glGetTexParameteriv, T1_giv)(t1d(t), p, v); }
 GLC void glGetTexParameterfv(unsigned t, unsigned p, float* v)    { if (p == 0x9580) { *v = (float)0x9584; return; } RP(glGetTexParameterfv, T1_gfv)(t1d(t), p, v); }
-GLC void glGenerateMipmap(unsigned t)                             { RP(glGenerateMipmap, T1_gm)(t1d(t)); }
+GLC void glGenerateMipmap(unsigned t)                             { if (ml_on()) fprintf(stderr, "[mem] mipmap tgt=0x%x rss=%ld\n", t, pf_rss_kb()); RP(glGenerateMipmap, T1_gm)(t1d(t)); }
 
 
 GLC void glGetTexLevelParameteriv(unsigned t, int l, unsigned p, int* v) {
@@ -1844,12 +5278,194 @@ typedef unsigned (*F_chkfb)(unsigned);
 
 GLC void glBindFramebuffer(unsigned target, unsigned fb);
 
+static __thread int gti_failed;
+
+static float gti_h2f(unsigned short h) {
+    int s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    float v;
+    if (e == 0) v = ldexpf((float)m, -24);
+    else if (e == 31) v = m ? 1.0f / 0.0f : 1.0f / 0.0f;
+    else v = ldexpf((float)(m + 1024), e - 25);
+    return s ? -v : v;
+}
+
+/* Read w*h pixels from the bound read framebuffer in Mali's implementation
+ * format and convert to the desktop-requested format/type.  In particular
+ * RGBA16F attachments only accept HALF_FLOAT reads on several Mali devices
+ * while desktop code (Blender's render-result save path; Blender Mali support
+ * asks for GL_FLOAT. */
+static int gti_read_conv(int x, int y, int w, int h, unsigned fmt, unsigned type, void* px) {
+    int rf = 0, rt = 0;
+    RP(glGetIntegerv, F_geti)(0x8B9B, &rf);
+    RP(glGetIntegerv, F_geti)(0x8B9A, &rt);
+    if (!rf) rf = 0x1908;
+    if (!rt) rt = 0x1401;
+    int ncomp = 4;
+    if (rf == 0x1903 || rf == 0x1909) ncomp = 1;
+    else if (rf == 0x8227 || rf == 0x8228 || rf == 0x190A) ncomp = 2;
+    else if (rf == 0x1907) ncomp = 3;
+    int outcomp = (fmt == 0x1903) ? 1 : (fmt == 0x8227) ? 2 : (fmt == 0x1907 || fmt == 0x80E0) ? 3 : 4;
+    size_t np = (size_t)w * (size_t)h;
+    if (!np || np > (1u << 28) / 16) return 0;
+    /* direct read when the requested type matches what Mali accepts */
+    if (type == (unsigned)rt && (fmt == 0x1908 || fmt == 0x1907 || fmt == 0x1903 || fmt == 0x8227 || fmt == 0x80E1)) {
+        // still let raw read handle; caller did this already, we only get here for mismatches
+    }
+    size_t sb = (rt == 0x140B || rt == 0x1403 || rt == 0x1402) ? 2 : (rt == 0x1406 || rt == 0x1405 || rt == 0x1404) ? 4 : 1;
+    unsigned char* tmp = malloc(np * (size_t)ncomp * sb);
+    if (!tmp) return 0;
+    typedef void (*F_rp)(int,int,int,int,unsigned,unsigned,void*);
+    RP(glReadPixels, F_rp)(x, y, w, h, (unsigned)rf, (unsigned)rt, tmp);
+    float* fbuf = NULL;
+    if (type == 0x1406 || type == 0x140B) {
+        fbuf = malloc(np * (size_t)outcomp * sizeof(float));
+        if (!fbuf && type == 0x1406) { free(tmp); return 0; }
+    }
+    for (size_t i = 0; i < np; i++) {
+        float v[4] = {0,0,0,1};
+        for (int c = 0; c < ncomp && c < 4; c++) {
+            const unsigned char* q = tmp + (i * (size_t)ncomp + (size_t)c) * sb;
+            if (rt == 0x140B) { unsigned short hh; memcpy(&hh, q, 2); v[c] = gti_h2f(hh); }
+            else if (rt == 0x1406) { memcpy(&v[c], q, 4); }
+            else if (rt == 0x1405) { unsigned u; memcpy(&u, q, 4); v[c] = (float)u; }
+            else if (rt == 0x1404) { int si; memcpy(&si, q, 4); v[c] = (float)si; }
+            else if (rt == 0x1403) { unsigned short u; memcpy(&u, q, 2); v[c] = (float)u / 65535.0f; }
+            else if (rt == 0x1402) { short si; memcpy(&si, q, 2); v[c] = (float)si / 32767.0f; }
+            else if (rt == 0x1401) { v[c] = (float)q[0] / 255.0f; }
+            else if (rt == 0x1400) { v[c] = (float)(signed char)q[0] / 127.0f; }
+        }
+        if (fbuf && type == 0x1406) {
+            for (int c = 0; c < outcomp; c++) fbuf[i * (size_t)outcomp + (size_t)c] = v[c < 4 ? c : 0];
+        } else {
+            unsigned char* dst = (unsigned char*)px + i * (size_t)outcomp * (type == 0x140B ? 2 : 1);
+            for (int c = 0; c < outcomp; c++) {
+                if (type == 0x1401) {
+                    float x = v[c < 4 ? c : 0];
+                    int iv = (int)(x * 255.0f + (x >= 0.0f ? 0.5f : -0.5f));
+                    if (iv < 0) iv = 0; if (iv > 255) iv = 255;
+                    dst[c] = (unsigned char)iv;
+                } else if (type == 0x140B) {
+                    float x = v[c < 4 ? c : 0];
+                    unsigned short hh;
+                    if (x != x) hh = 0x7e00;
+                    else if (x > 65504.0f) hh = 0x7bff;
+                    else if (x < -65504.0f) hh = 0xfbff;
+                    else {
+                        int e = 0; float m = x;
+                        if (m < 0) m = -m;
+                        if (m < 6.103515625e-5f) hh = (unsigned short)(unsigned)(m * 16777216.0f);
+                        else { frexpf(m, &e); e += 14; int mant = (int)((m / ldexpf(1.0f, e - 15)) - 1024.0f + 0.5f); hh = (unsigned short)(((e + 15) << 10) | (mant & 1023)); }
+                        if (x < 0) hh |= 0x8000;
+                    }
+                    memcpy(dst + c * 2, &hh, 2);
+                }
+            }
+        }
+    }
+    if (fbuf && type == 0x1406) memcpy(px, fbuf, np * (size_t)outcomp * sizeof(float));
+    free(fbuf);
+    free(tmp);
+    return 1;
+}
+/* Read pixels from the currently bound framebuffer, converting from the
+ * driver's implementation read format/type to the desktop request. */
+static void gti_read_fbo(int x, int y, int w, int h, unsigned fmt, unsigned type, void* px) {
+    int rf = 0, rt = 0;
+    RP(glGetIntegerv, F_geti)(0x8B9B, &rf);
+    RP(glGetIntegerv, F_geti)(0x8B9A, &rt);
+    if (fmt == 0x1908 && (type == 0x1401 || type == 0x1406)) {
+        if (rt == (int)type) {
+            RP(glReadPixels, F_rdpx)(x, y, w, h, fmt, type, px);
+        } else if (gti_read_conv(x, y, w, h, fmt, type, px)) {
+            /* converted implementation read */
+        } else {
+            RP(glReadPixels, F_rdpx)(x, y, w, h, fmt, type, px);
+        }
+    } else if (type == 0x1401) {
+        int n = (fmt == 0x1907 || fmt == 0x80E0) ? 3 : (fmt == 0x80E1 ? 4 : (fmt == 0x8227 ? 2 : (fmt == 0x1903 ? 1 : 0)));
+        if (!n) {
+            gti_failed = 1;
+            if (gl_emul_debug_enabled())
+                fprintf(stderr, "[gl_emul] gti_read_fbo: Unsupported format 0x%x\n", fmt);
+            return;
+        }
+        size_t npix, tsz;
+        if (__builtin_mul_overflow((size_t)w, (size_t)h, &npix) ||
+            __builtin_mul_overflow(npix, 4u, &tsz)) {
+            gti_failed = 1;
+            return;
+        }
+        uint8_t* t = malloc(tsz);
+        if (!t) { gti_failed = 1; return; }
+        int pa = 4, prl = 0, psr = 0, psp = 0, ppbo = 0;
+        RP(glGetIntegerv, F_geti)(0x0D05, &pa);
+        RP(glGetIntegerv, F_geti)(0x0D02, &prl);
+        RP(glGetIntegerv, F_geti)(0x0D03, &psr);
+        RP(glGetIntegerv, F_geti)(0x0D04, &psp);
+        RP(glGetIntegerv, F_geti)(0x88ED, &ppbo);
+        RP(glPixelStorei, F_pstore)(0x0D05, 1);
+        RP(glPixelStorei, F_pstore)(0x0D02, 0);
+        RP(glPixelStorei, F_pstore)(0x0D03, 0);
+        RP(glPixelStorei, F_pstore)(0x0D04, 0);
+        if (ppbo) RP(glBindBuffer, F_uiui)(0x88EB, 0);
+        if (rt == 0x1401) RP(glReadPixels, F_rdpx)(x, y, w, h, 0x1908, 0x1401, t);
+        else if (!gti_read_conv(x, y, w, h, 0x1908, 0x1401, t)) {
+            /* fall back to the driver request */
+            RP(glReadPixels, F_rdpx)(x, y, w, h, 0x1908, 0x1401, t);
+        }
+        RP(glPixelStorei, F_pstore)(0x0D05, pa);
+        RP(glPixelStorei, F_pstore)(0x0D02, prl);
+        RP(glPixelStorei, F_pstore)(0x0D03, psr);
+        RP(glPixelStorei, F_pstore)(0x0D04, psp);
+        if (ppbo) RP(glBindBuffer, F_uiui)(0x88EB, (unsigned)ppbo);
+        if (gti_failed || ppbo) {
+            free(t);
+            return;
+        }
+        if (pa <= 0) pa = 4;
+        int rl = prl > 0 ? prl : w;
+        size_t rowbytes, stride, skip, sp, row_span, total;
+        if (__builtin_mul_overflow((size_t)rl, (size_t)n, &rowbytes) ||
+            __builtin_add_overflow(rowbytes, (size_t)pa - 1u, &stride) ||
+            __builtin_mul_overflow(stride / (size_t)pa, (size_t)pa, &stride) ||
+            __builtin_mul_overflow((size_t)(psr > 0 ? psr : 0), stride, &skip) ||
+            __builtin_mul_overflow((size_t)(psp > 0 ? psp : 0), (size_t)n, &sp) ||
+            __builtin_add_overflow(skip, sp, &skip) ||
+            __builtin_mul_overflow((size_t)(h - 1), stride, &row_span) ||
+            __builtin_mul_overflow((size_t)w, (size_t)n, &rowbytes) ||
+            __builtin_add_overflow(row_span, rowbytes, &row_span) ||
+            __builtin_add_overflow(skip, row_span, &total)) {
+            gti_failed = 1;
+            free(t);
+            return;
+        }
+        int bgr = (fmt == 0x80E0 || fmt == 0x80E1);
+        uint8_t* base = (uint8_t*)px + skip;
+        for (int yy = 0; yy < h; yy++) {
+            const uint8_t* sr = t + (size_t)yy * (size_t)w * 4;
+            uint8_t* dr = base + (size_t)yy * stride;
+            for (int xx = 0; xx < w; xx++, sr += 4, dr += n) {
+                if (n == 1) dr[0] = sr[0];
+                else if (n == 2) { dr[0] = sr[0]; dr[1] = sr[1]; }
+                else { dr[0] = sr[bgr ? 2 : 0]; dr[1] = sr[1]; dr[2] = sr[bgr ? 0 : 2]; if (n == 4) dr[3] = sr[3]; }
+            }
+        }
+        free(t);
+    } else {
+        gti_failed = 1;
+        if (gl_emul_debug_enabled())
+            fprintf(stderr, "[gl_emul] gti_read_fbo: Unsupported type 0x%x\n", type);
+    }
+}
+
 GLC void glGetTexImage(unsigned target, int level, unsigned fmt, unsigned type, void* px) {
     unsigned bq;
+    gti_failed = 0;
     target = t1d(target);
     if (target == 0x0DE1) bq = 0x8069;
     else if (target >= 0x8515 && target <= 0x851A) bq = 0x8514;
     else {
+        gti_failed = 1;
         if (gl_emul_debug_enabled()) {
             fprintf(stderr, "[gl_emul] glGetTexImage: Unsupported target 0x%x\n", target);
         }
@@ -1860,50 +5476,48 @@ GLC void glGetTexImage(unsigned target, int level, unsigned fmt, unsigned type, 
     RP(glGetIntegerv, F_geti)(bq, &tex);
     RP(glGetIntegerv, F_geti)(0x8CAA, &rfb);
     RP(glGetIntegerv, F_geti)(0x0D05, &pack);
-    RP(glGetTexLevelParameteriv, F_gtlp)(target, level, 0x1000, &w);
-    RP(glGetTexLevelParameteriv, F_gtlp)(target, level, 0x1001, &h);
-    if (!tex || w <= 0 || h <= 0 || !px) return;
+    unsigned orig_tex = (unsigned)tex;
+    int qlevel = level;
+    int attach_layer = -1;
+    unsigned attach_target = target;
+    tv_view* tvv = tex ? tv_view_find((unsigned)tex) : NULL;
+    if (tvv) {
+        orig_tex = tvv->orig;
+        qlevel = level + tvv->minlevel;
+        const tv_info* ti = tv_get(orig_tex);
+        if (ti) {
+            attach_target = ti->target;
+            w = ti->w; h = ti->h;
+            if (attach_target == 0x8C1A || attach_target == 0x9009 || attach_target == 0x806F) attach_layer = tvv->minlayer;
+            for (int lv = 0; lv < qlevel; lv++) { w = (w + 1) / 2; h = (h + 1) / 2; }
+        } else {
+            RP(glGetTexLevelParameteriv, F_gtlp)(target, level, 0x1000, &w);
+            RP(glGetTexLevelParameteriv, F_gtlp)(target, level, 0x1001, &h);
+        }
+    } else {
+        RP(glGetTexLevelParameteriv, F_gtlp)(target, level, 0x1000, &w);
+        RP(glGetTexLevelParameteriv, F_gtlp)(target, level, 0x1001, &h);
+    }
+    if (!tex || w <= 0 || h <= 0 || !px) { gti_failed = 1; return; }
 
     unsigned fbo = 0;
     RP(glGenFramebuffers, F_genfb)(1, &fbo);
     glBindFramebuffer(0x8CA8, fbo);
-    RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, target, (unsigned)tex, level);
+    if (attach_layer >= 0) {
+        typedef void (*F_fbtl)(unsigned, unsigned, unsigned, int, int);
+        F_fbtl fbtl = (F_fbtl)cs_gp("glFramebufferTextureLayer");
+        if (fbtl) fbtl(0x8CA8, 0x8CE0, orig_tex, qlevel, attach_layer);
+        else RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, attach_target, orig_tex, qlevel);
+    } else {
+        RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, attach_target, orig_tex, qlevel);
+    }
     if (RP(glCheckFramebufferStatus, F_chkfb)(0x8CA8) != 0x8CD5) {
+        gti_failed = 1;
         if (gl_emul_debug_enabled()) {
             fprintf(stderr, "[gl_emul] glGetTexImage: Incomplete FBO\n");
         }
-    } else if (fmt == 0x1908 && (type == 0x1401 || type == 0x1406)) {
-        RP(glReadPixels, F_rdpx)(0, 0, w, h, fmt, type, px);
-    } else if (type == 0x1401) {
-        int n = (fmt == 0x1907 || fmt == 0x80E0) ? 3 : (fmt == 0x80E1 ? 4 : (fmt == 0x8227 ? 2 : (fmt == 0x1903 ? 1 : 0)));
-        if (!n) {
-            if (gl_emul_debug_enabled()) {
-                fprintf(stderr, "[gl_emul] glGetTexImage: Unsupported format 0x%x\n", fmt);
-            }
-        } else {
-            uint8_t* t = malloc((size_t)w * (size_t)h * 4);
-            if (t) {
-                RP(glPixelStorei, F_pstore)(0x0D05, 1);
-                RP(glReadPixels, F_rdpx)(0, 0, w, h, 0x1908, 0x1401, t);
-                RP(glPixelStorei, F_pstore)(0x0D05, pack);
-                size_t stride = (((size_t)w * (size_t)n + (size_t)pack - 1) / (size_t)pack) * (size_t)pack;
-                int bgr = (fmt == 0x80E0 || fmt == 0x80E1);
-                for (int y = 0; y < h; y++) {
-                    const uint8_t* s = t + (size_t)y * (size_t)w * 4;
-                    uint8_t* d = (uint8_t*)px + (size_t)y * stride;
-                    for (int x = 0; x < w; x++, s += 4, d += n) {
-                        if (n == 1) d[0] = s[0];
-                        else if (n == 2) { d[0] = s[0]; d[1] = s[1]; }
-                        else { d[0] = s[bgr ? 2 : 0]; d[1] = s[1]; d[2] = s[bgr ? 0 : 2]; if (n == 4) d[3] = s[3]; }
-                    }
-                }
-                free(t);
-            }
-        }
     } else {
-        if (gl_emul_debug_enabled()) {
-            fprintf(stderr, "[gl_emul] glGetTexImage: Unsupported type 0x%x\n", type);
-        }
+        gti_read_fbo(0, 0, w, h, fmt, type, px);
     }
     glBindFramebuffer(0x8CA8, (unsigned)rfb);
     RP(glDeleteFramebuffers, F_delfb)(1, &fbo);
@@ -2193,6 +5807,10 @@ GLC void glGetFramebufferAttachmentParameteriv(unsigned target, unsigned att,
         }
     }
 
+    if (target == 0x8D40 || target == 0x8CA8 || target == 0x8CA9) {
+        unsigned qfb = (target == 0x8CA8) ? (unsigned)fb : (unsigned)fb;
+        if (qfb && mrt_fbo_query_att(qfb, att, pname, v)) return;
+    }
     RP(glGetFramebufferAttachmentParameteriv, J_gfap)(target, att, pname, v);
 }
 
@@ -2276,7 +5894,7 @@ typedef void (*M_bvb)(unsigned, unsigned, long, int);
 typedef void (*M_at)(unsigned);
 typedef void (*M_bt)(unsigned, unsigned);
 typedef void (*M_bit)(unsigned, unsigned, int, unsigned char, int, unsigned, unsigned);
-  
+
 GLC void glBindBuffersBase(unsigned target, unsigned first, int count, const unsigned* b) {
     for (int i = 0; i < count; i++)
         glBindBufferBase(target, first + (unsigned)i, b ? b[i] : 0);
@@ -2301,11 +5919,23 @@ GLC void glBindVertexBuffers(unsigned first, int count, const unsigned* b,
         RP(glBindVertexBuffer, M_bvb)(first + (unsigned)i, b ? b[i] : 0, b ? off[i] : 0, b ? stride[i] : 0);
 }
 
+static int tv_dbg_bindt_n;
 GLC void glBindTextures(unsigned first, int count, const unsigned* textures) {
     for (int i = 0; i < count; i++) {
-        unsigned tex = textures ? textures[i] : 0;
+        unsigned raw = textures ? textures[i] : 0, tex = raw;
+        unsigned tgt = raw ? tv_texture_target(raw) : 0x0DE1;
+        int base = 0, maxl = -1; unsigned orig = 0;
+        if (tex) {
+            if (tv_prep_sample(&tex, &base, &maxl)) {
+                if (tv_dbg_bindt_n++ < 40)
+                    { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0') fprintf(stderr, "[tvuse] bindTextures view=%u -> orig=%u tgt=0x%x unit=%u\n", raw, tex, tgt, first + (unsigned)i); }
+            }
+            orig = tex;
+        }
+        if (raw) dsa_note(raw, tgt);
         RP(glActiveTexture, M_at)(0x84C0 + first + i);
-        RP(glBindTexture, M_bt)(0x0DE1, tex);
+        RP(glBindTexture, M_bt)(tgt, tex);
+        if (tex) tv_apply_levels(tgt, orig, base, maxl);
     }
     RP(glActiveTexture, M_at)(0x84C0);
 }
@@ -2313,7 +5943,7 @@ GLC void glBindTextures(unsigned first, int count, const unsigned* textures) {
 GLC void glBindImageTextures(unsigned first, int count, const unsigned* textures) {
     for (int i = 0; i < count; i++) {
         unsigned tex = textures ? textures[i] : 0;
-        RP(glBindImageTexture, M_bit)(first + i, tex, 0, 0, 0, 0x8B8C, 0x8814);
+        RP(glBindImageTexture, M_bit)(first + i, tex, 0, 0, 0, 0x88BA, 0x8814);
     }
 }
 
@@ -2348,7 +5978,7 @@ GLC void glTexGenxv(unsigned coord, unsigned pname, const int* params) {
     float p[4] = { (float)params[0], (float)params[1], (float)params[2], (float)params[3] };
     RP(glTexGenfvOES, F_tgfv)(coord, pname, p);
 }
-  
+
 /* ===== L) GL 3.2 multisample textures ===== */
 typedef void (*L_tsm2)(unsigned, int, unsigned, int, int, unsigned char);
 typedef void (*L_tsm3)(unsigned, int, unsigned, int, int, int, unsigned char);
@@ -2432,8 +6062,9 @@ GLC void glPrimitiveBoundingBoxARB(float minX, float minY, float minZ, float min
     if (!p) p = p_glPrimitiveBoundingBoxOES;
     if (p) ((O_pbb)p)(minX, minY, minZ, minW, maxX, maxY, maxZ, maxW);
 }
-      
-#include "gl_dsa.c"     
+
+#include "gl_mrt.c"
+#include "gl_dsa.c"
 
 /* ===== P) GL_ARB_base_instance emulated via vertex binding offsets (Mali has no EXT_base_instance) ===== */
 typedef void (*P_dai0)(unsigned, int, int, int);
@@ -2478,27 +6109,41 @@ static void bi_restore(const bi_sv* s) {
         DP(glBindVertexBuffer, M_bvb)(s->idx[k], s->buf[k], (long)s->off[k], s->st[k]);
 }
 
+static void dx_drawdbg(const char* fn, int a, int b, int c);
+static void dx_drawdbg_post(void);
 GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, int inst, unsigned bi) {
+    dx_drawdbg("DrawArraysInstancedBaseInstance", (int)mode, count, inst);
+    mrt_prepare_main();
+    img_prepare_draw();
     xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
     xb_set("xl_BaseInstance", (int)bi);
     DP(glDrawArraysInstanced, P_dai0)(mode, first, count, inst);
+    { mrt_draw_call dc = { 2, mode, first, count, inst, 0, 0, NULL }; mrt_extra_draw(&dc); }
+    dx_drawdbg_post();
     xb_set("xl_BaseInstance", 0);
     bi_restore(&s);
 }
-      
+
 GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                              int inst, unsigned bi) {
+    dx_drawdbg("DrawElementsInstancedBaseInstance", (int)mode, count, (int)type);
+    mrt_prepare_main();
+    img_prepare_draw();
     xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
     DP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst);
+    { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
     bi_restore(&s);
 }
 GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                                        int inst, int bv, unsigned bi) {
+    mrt_prepare_main();
+    img_prepare_draw();
     xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
     DP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv);
+    { mrt_draw_call dc = { 5, mode, 0, count, inst, bv, type, idx }; mrt_extra_draw(&dc); }
     bi_restore(&s);
 }
 
@@ -2510,16 +6155,18 @@ GLC void glDrawBuffers(int n, const unsigned* b) {
     RP(glGetIntegerv, F_geti)(0x8824, &mx);
     unsigned def = shim_x11_default_fbo();
     int is_def = (!fb || (def && (unsigned)fb == def));
-    unsigned t[16];
-    if (n > mx) n = mx;
+    if (n < 0) n = 0;
     if (n > 16) n = 16;
+    unsigned orig[16], t[16];
     for (int i = 0; i < n; i++) {
-        unsigned m = b[i];
+        unsigned m = b ? b[i] : 0x8CDF;
         if (is_def && m >= 0x0400 /*FRONT_LEFT*/ && m <= 0x0408 /*FRONT_AND_BACK*/)
             m = 0x8CE0;
-        t[i] = m;
+        orig[i] = m;
     }
-    RP(glDrawBuffers, F_drawbufs)(n, t);
+    mrt_fbo_set_drawbuffers((unsigned)fb, n, orig);
+    int rn = mrt_filter_draw_buffers(orig, n, t, mx > 0 ? mx : 4);
+    RP(glDrawBuffers, F_drawbufs)(rn, t);
 }
 
 typedef void (*G46_ff)(float, float);
@@ -2616,13 +6263,24 @@ GLC void glGetTextureSubImage(unsigned tex, int level, int xo, int yo, int zo,
                               int bufSize, void* px) {
     (void)bufSize;
     if (!tex || !px || w <= 0 || h <= 0 || d <= 0) return;
-    if (fmt != 0x1908 || (type != 0x1401 && type != 0x1406)) {
-        if (gl_emul_debug_enabled())
-            fprintf(stderr, "[gl_emul] glGetTextureSubImage: only RGBA/UNSIGNED_BYTE|FLOAT (got 0x%x/0x%x)\n", fmt, type);
-        return;
+    unsigned orig_tex = tex;
+    int qlevel = level;
+    tv_view* vv = tv_view_find(tex);
+    unsigned tg = 0;
+    if (vv) {
+        orig_tex = vv->orig;
+        qlevel = level + vv->minlevel;
+        const tv_info* oi = tv_get(orig_tex);
+        tg = oi && oi->target ? oi->target : vv->target;
+    } else {
+        const tv_info* ti = tv_get(tex);
+        tg = ti && ti->target ? ti->target : ((tex < DSA_MAXTEX && dsa_tt[tex]) ? dsa_tt[tex] : 0x0DE1);
     }
-    size_t slice = (size_t)w * (size_t)h * (type == 0x1406 ? 16u : 4u);
-    unsigned tg = (tex < DSA_MAXTEX && dsa_tt[tex]) ? dsa_tt[tex] : 0x0DE1;   /* from gl_dsa.c */
+    if (!tg) tg = 0x0DE1;
+    int outcomp = (fmt == 0x1903) ? 1 : (fmt == 0x8227) ? 2 : ((fmt == 0x1907 || fmt == 0x80E0) ? 3 : 4);
+    int bpc = (type == 0x1406 || type == 0x1405 || type == 0x1404) ? 4 :
+              ((type == 0x140B || type == 0x1403 || type == 0x1402) ? 2 : 1);
+    size_t slice = (size_t)w * (size_t)h * (size_t)outcomp * (size_t)bpc;
 
     int rfb = 0, pack = 4;
     RP(glGetIntegerv, F_geti)(0x8CAA, &rfb);
@@ -2632,22 +6290,28 @@ GLC void glGetTextureSubImage(unsigned tex, int level, int xo, int yo, int zo,
     unsigned fbo = 0;
     RP(glGenFramebuffers, F_genfb)(1, &fbo);
     glBindFramebuffer(0x8CA8, fbo);
-
+    gti_failed = 0;
     for (int z = 0; z < d; z++) {
-        if (tg == 0x0DE1)                                   /* 2D */
-            RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, 0x0DE1, tex, level);
-        else if (tg == 0x8513)                              /* cubemap: zo = face */
-            RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, 0x8515 + (unsigned)(zo + z), tex, level);
-        else                                                /* 3D / 2D array */
-            RP(glFramebufferTextureLayer, G46_fbl)(0x8CA8, 0x8CE0, tex, level, zo + z);
+        int layer = zo + z;
+        if (vv) layer += vv->minlayer;
+        if (tg == 0x8513) {                                     /* cubemap: zo = face */
+            unsigned face = (unsigned)((zo + z) % 6);
+            RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, 0x8515 + face, orig_tex, qlevel);
+        } else if (tg == 0x0DE1 || tg == 0x0DE0) {              /* 2D */
+            RP(glFramebufferTexture2D, F_fbtex)(0x8CA8, 0x8CE0, tg, orig_tex, qlevel);
+        } else {                                                /* 3D / 2D array / cube array */
+            RP(glFramebufferTextureLayer, G46_fbl)(0x8CA8, 0x8CE0, orig_tex, qlevel, layer);
+        }
         if (RP(glCheckFramebufferStatus, F_chkfb)(0x8CA8) != 0x8CD5) {
+            gti_failed = 1;
             if (gl_emul_debug_enabled())
-                fprintf(stderr, "[gl_emul] glGetTextureSubImage: incomplete FBO\n");
+                fprintf(stderr, "[gl_emul] glGetTextureSubImage: incomplete FBO (tex=%u tgt=0x%x lvl=%d layer=%d)\n",
+                        orig_tex, tg, qlevel, layer);
             break;
         }
-        RP(glReadPixels, F_rdpx)(xo, yo, w, h, fmt, type, (uint8_t*)px + (size_t)z * slice);
+        gti_read_fbo(xo, yo, w, h, fmt, type, (uint8_t*)px + (size_t)z * slice);
+        if (gti_failed) break;
     }
-
     glBindFramebuffer(0x8CA8, (unsigned)rfb);
     RP(glDeleteFramebuffers, F_delfb)(1, &fbo);
     RP(glPixelStorei, F_pstore)(0x0D05, pack);
@@ -2683,7 +6347,7 @@ GLC unsigned glCreateProgramObjectARB(void)         { return RP(glCreateProgram,
 GLC void glDeleteObjectARB(unsigned h) {
     if (!h) return;                                   /* spec: 0 is ignored */
     if (qa_isprog(h)) glDeleteProgram(h);             /* our wrapper (cc_forget/dsb) */
-    else if (RP(glIsShader, Q_is)(h)) RP(glDeleteShader, Q_u)(h);
+    else if (RP(glIsShader, Q_is)(h)) glDeleteShader(h);
 }
 
 GLC unsigned glGetHandleARB(unsigned pname) {
@@ -2693,8 +6357,8 @@ GLC unsigned glGetHandleARB(unsigned pname) {
     return (unsigned)p;
 }
 
-GLC void glAttachObjectARB(unsigned c, unsigned o) { RP(glAttachShader, Q_uu)(c, o); }
-GLC void glDetachObjectARB(unsigned c, unsigned o) { RP(glDetachShader, Q_uu)(c, o); }
+GLC void glAttachObjectARB(unsigned c, unsigned o) { glAttachShader(c, o); }
+GLC void glDetachObjectARB(unsigned c, unsigned o) { glDetachShader(c, o); }
 
 /* route through our glShaderSource so GLSL translation is applied */
 GLC void glShaderSourceARB(unsigned sh, int n, const char* const* s, const int* len) {
@@ -3131,7 +6795,7 @@ GLC void glGetVertexAttribPointervARB(unsigned int idx, unsigned int pname, void
     if (fn) fn(idx, pname, ptr);
 }
 
-      
+
 /* ===== Remaining getproc MISS: legacy colour setters, EdgeFlag, GetShaderSourceARB, GetnXxxARB ===== */
 
 /* Cached resolve: glColor* is called per vertex, so avoid dlsym on every call. */
@@ -3480,7 +7144,7 @@ GLC void glClientActiveTextureARB(unsigned texture) {
 }
 
 GLC void glGetProgramivARB(unsigned target, unsigned pname, int* params) {
-    if (params) *params = 0; 
+    if (params) *params = 0;
 }
 
 #include "gl_extmem.c"

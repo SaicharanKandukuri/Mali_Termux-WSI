@@ -1,7 +1,7 @@
 /*
  * gl_ssbo.c - included by gl_es_emul.c AFTER gl_litfix.c (uses gl_sb/sb_put, gl_has, gl_idch, s1d_ws).
  *
- * Mali G52 reports MAX_VERTEX_SHADER_STORAGE_BLOCKS = 0, so vertex shaders cannot declare SSBOs.
+ * Mali devices report MAX_VERTEX_SHADER_STORAGE_BLOCKS = 0, so vertex shaders cannot declare SSBOs.
  * Emulation for "readonly" scalar-array blocks (float[] / uint[] / int[]) in VERTEX shaders:
  *
  *   layout(binding = N, std430) restrict readonly buffer _pos { float pos[]; };
@@ -58,9 +58,9 @@ typedef void (*XS_gbp)(unsigned, unsigned, int*);
 static int xs_base(void) {
     static int b;
     if (!b) {
-        int n = 16;
+        int n = 48;
         RP(glGetIntegerv, F_geti)(0x8B4C, &n);          /* real MAX_VERTEX_TEXTURE_IMAGE_UNITS */
-        if (n > 16) n = 16;
+        if (n > 48) n = 48;                             /* reserve units 32..47 for SSBO emulation */
         if (n < 9) n = 9;
         b = n - 1;
     }
@@ -83,14 +83,25 @@ static int xs_unit(int bind) {
     return xs_unit_map[bind];
 }
 
-static size_t xs_ws(const char* s, size_t n, size_t i) { while (i < n && s1d_ws(s[i])) i++; return i; }
+static size_t xs_ws(const char* s, size_t n, size_t i) {
+    for (;;) {
+        while (i < n && s1d_ws(s[i])) i++;
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i = i + 1 < n ? i + 2 : n; continue;
+        }
+        break;
+    }
+    return i;
+}
 static size_t xs_id(const char* s, size_t n, size_t i) { while (i < n && gl_idch(s[i])) i++; return i; }
 
 typedef struct {
-    int n, stride;
+    int n, stride, align;
     char name[48];
-    char ty[16][32], nm[16][64], bs[16];
-    int c[16], off[16];
+    char ty[64][32], nm[64][64], bs[64];
+    int c[64], off[64], ac[64], astr[64];
 } xs_st;
 
 static int xs_sp(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
@@ -122,7 +133,7 @@ static int xs_mtype_core(const char* t, size_t l, char* base, int* cnt, int* mat
     else if (l >= 3 && !memcmp(t, "int", 3)) { b = 'i'; t += 3; l -= 3; }
     else if (l >= 5 && !memcmp(t, "short", 5)) { b = 'i'; t += 5; l -= 5; }
     else if (l >= 4 && !memcmp(t, "char", 4)) { b = 'i'; t += 4; l -= 4; }
-    else if (l >= 4 && !memcmp(t, "bool", 4)) { b = 'i'; t += 4; l -= 4; }
+    else if (l >= 4 && !memcmp(t, "bool", 4)) { b = 'o'; t += 4; l -= 4; }
     else if (l >= 4 && !memcmp(t, "long", 4)) { b = 'i'; t += 4; l -= 4; }
     if (!b) return 0;
     *base = b;
@@ -136,8 +147,9 @@ static int xs_mtype_core(const char* t, size_t l, char* base, int* cnt, int* mat
 typedef struct { char name[48], param[32], body[96]; int fn; } xs_mac;
 
 /* Find a simple #define in src[0..n). Used only when a type token is not a
- * built-in GLSL type (Blender's GPU headers define aliases such as
- * packed_float3 -> float3 -> vec3 and eObjectInfoFlag -> _enum_type(...) -> uint). */
+ * built-in GLSL type (the Blender shader corpus, for the initial Mali compatibility work, defines
+ * aliases such as packed_float3 -> float3 -> vec3 and
+ * eObjectInfoFlag -> _enum_type(...) -> uint). */
 static int xs_macro_find(const char* s, size_t n, const char* name, size_t nl, xs_mac* out) {
     size_t i = 0;
     while (i < n) {
@@ -271,8 +283,90 @@ static size_t xs_skip_pp(const char* s, size_t n, size_t j) {
     return j;
 }
 
+/* Evaluate a small integer constant expression (macros, literals, + - * / % parens). */
+static long xs_expr_parse(const char* src, size_t sn, const char* e, size_t el, size_t* pp, int depth, int* ok);
+static long xs_expr_atom(const char* src, size_t sn, const char* e, size_t el, size_t* pp, int depth, int* ok) {
+    size_t p = xs_ws(e, el, *pp);
+    if (p >= el || !*ok) { *ok = 0; return 0; }
+    if (e[p] == '(') {
+        p++; *pp = p;
+        long v = xs_expr_parse(src, sn, e, el, pp, depth, ok);
+        p = xs_ws(e, el, *pp);
+        if (p >= el || e[p] != ')') { *ok = 0; return 0; }
+        *pp = p + 1; return v;
+    }
+    if (e[p] == '+' || e[p] == '-') {
+        char op = e[p++]; *pp = p;
+        long v = xs_expr_atom(src, sn, e, el, pp, depth, ok);
+        return op == '-' ? -v : v;
+    }
+    if (e[p] >= '0' && e[p] <= '9') {
+        long v = 0;
+        if (e[p] == '0' && p + 1 < el && (e[p+1] == 'x' || e[p+1] == 'X')) {
+            p += 2; size_t d0 = p;
+            while (p < el && ((e[p] >= '0' && e[p] <= '9') || (e[p] >= 'a' && e[p] <= 'f') || (e[p] >= 'A' && e[p] <= 'F'))) {
+                int dv = e[p] <= '9' ? e[p] - '0' : (e[p] <= 'F' ? e[p] - 'A' + 10 : e[p] - 'a' + 10);
+                if (v < 100000000L) v = v * 16 + dv;
+                p++;
+            }
+            if (p == d0) { *ok = 0; return 0; }
+        } else {
+            while (p < el && e[p] >= '0' && e[p] <= '9') { if (v < 100000000L) v = v * 10 + (e[p] - '0'); p++; }
+        }
+        while (p < el && (e[p] == 'u' || e[p] == 'U' || e[p] == 'l' || e[p] == 'L')) p++;
+        *pp = p; return v;
+    }
+    if ((e[p] >= 'a' && e[p] <= 'z') || (e[p] >= 'A' && e[p] <= 'Z') || e[p] == '_') {
+        size_t a = p;
+        while (p < el && gl_idch(e[p])) p++;
+        size_t nl = p - a;
+        *pp = p;
+        if (depth > 8 || nl >= 48) { *ok = 0; return 0; }
+        xs_mac m;
+        if (!xs_macro_find(src, sn, e + a, nl, &m)) {
+            if (nl == 4 && !memcmp(e + a, "true", 4)) return 1;
+            if (nl == 5 && !memcmp(e + a, "false", 5)) return 0;
+            *ok = 0; return 0;
+        }
+        if (m.fn) { *ok = 0; return 0; }
+        size_t ml = strlen(m.body), q = 0; int ok2 = 1;
+        long v = xs_expr_parse(src, sn, m.body, ml, &q, depth + 1, &ok2);
+        q = xs_ws(m.body, ml, q);
+        if (!ok2 || q != ml) { *ok = 0; return 0; }
+        return v;
+    }
+    *ok = 0; return 0;
+}
+static long xs_expr_parse(const char* src, size_t sn, const char* e, size_t el, size_t* pp, int depth, int* ok) {
+    long v = xs_expr_atom(src, sn, e, el, pp, depth, ok);
+    for (;;) {
+        size_t p = xs_ws(e, el, *pp);
+        if (p >= el || !*ok) break;
+        char op = e[p];
+        if (op != '+' && op != '-' && op != '*' && op != '/' && op != '%') break;
+        p++; *pp = p;
+        long r = xs_expr_atom(src, sn, e, el, pp, depth, ok);
+        if (!*ok) return 0;
+        if (op == '+') v += r;
+        else if (op == '-') v -= r;
+        else if (op == '*') v *= r;
+        else if (op == '/') { if (!r) { *ok = 0; return 0; } v /= r; }
+        else { if (!r) { *ok = 0; return 0; } v %= r; }
+    }
+    return v;
+}
+static int xs_eval_const(const char* src, size_t sn, const char* e, size_t el, int* out) {
+    size_t p = 0; int ok = 1;
+    long v = xs_expr_parse(src, sn, e, el, &p, 0, &ok);
+    p = xs_ws(e, el, p);
+    if (!ok || p != el) return 0;
+    *out = (int)v;
+    return 1;
+}
+
 /* finds "struct NAME { members };" in s[0..n) and computes std430 offsets (in 4-byte words) */
-static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* st) {
+static int xs_struct_r(const char* s, size_t n, const char* tn, size_t tl, xs_st* st, int depth) {
+    if (depth > 6) return 0;
     for (size_t i = 0; i + 6 < n; i++) {
         if (memcmp(s + i, "struct", 6) || (i && gl_idch(s[i - 1])) || gl_idch(s[i + 6])) continue;
         size_t j = xs_ws(s, n, i + 6), a = j;
@@ -289,34 +383,72 @@ static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* 
             if (s[j] == '#') { j = xs_skip_pp(s, n, j); continue; }
             if (s[j] == '}') break;
             size_t t0 = j; j = xs_id(s, n, j); size_t t1 = j;
-            char bs; int c, ismat;
-            if (t1 == t0 || t1 - t0 >= 32 || st->n >= 16
-                || !xs_mtype(s, n, s + t0, t1 - t0, &bs, &c, &ismat)) {
-                if (gl_emul_debug_enabled())
-                    fprintf(stderr, "[ssbo-struct] %.*s: member type '%.*s' rejected\n",
-                            (int)tl, tn, (int)(t1 - t0), s + t0);
-                return 0;
-            }
+            if (t1 == t0 || t1 - t0 >= 32) return 0;
             j = xs_ws(s, n, j);
             size_t n0 = j; j = xs_id(s, n, j); size_t n1 = j;
             if (n1 == n0 || n1 - n0 >= 64) return 0;
             j = xs_ws(s, n, j);
-            if (j >= n || s[j] != ';') return 0;      /* array / multiple declarators: not handled */
+            int ac = 1;
+            if (j < n && s[j] == '[') {
+                j = xs_ws(s, n, j + 1);
+                size_t a0 = j;
+                while (j < n && s[j] != ']' && s[j] != ';' && s[j] != '}') j++;
+                if (j == a0 || j >= n || s[j] != ']') return 0;
+                int ev = 0;
+                if (!xs_eval_const(s, n, s + a0, j - a0, &ev)) return 0;
+                ac = ev;
+                if (ac < 1 || ac > 256) return 0;
+                j = xs_ws(s, n, j + 1);
+            }
+            if (j >= n || s[j] != ';') return 0;      /* multiple declarators: not handled */
             j++;
-            int ma = c == 1 ? 1 : c == 2 ? 2 : 4;
-            w = (w + ma - 1) / ma * ma;
-            int k = st->n++;
-            memcpy(st->ty[k], s + t0, t1 - t0); st->ty[k][t1 - t0] = 0;
-            memcpy(st->nm[k], s + n0, n1 - n0); st->nm[k][n1 - n0] = 0;
-            st->bs[k] = bs; st->c[k] = c; st->off[k] = w;
-            w += c;
-            if (ma > al) al = ma;
+            char bs; int c, ismat;
+            if (xs_mtype(s, n, s + t0, t1 - t0, &bs, &c, &ismat)) {
+                int ma = c == 1 ? 1 : c == 2 ? 2 : 4;
+                int astr = (c + ma - 1) / ma * ma;
+                w = (w + ma - 1) / ma * ma;
+                if (st->n >= 64) return 0;
+                int k = st->n++;
+                memcpy(st->ty[k], s + t0, t1 - t0); st->ty[k][t1 - t0] = 0;
+                memcpy(st->nm[k], s + n0, n1 - n0); st->nm[k][n1 - n0] = 0;
+                st->bs[k] = bs; st->c[k] = c; st->off[k] = w;
+                st->ac[k] = ac; st->astr[k] = astr;
+                w += astr * ac;
+                if (ma > al) al = ma;
+            } else {
+                xs_st sub;
+                memset(&sub, 0, sizeof sub);
+                if (ac != 1 || !xs_struct_r(s, n, s + t0, t1 - t0, &sub, depth + 1)) {
+                    if (gl_emul_debug_enabled())
+                        fprintf(stderr, "[ssbo-struct] %.*s: member type '%.*s' rejected\n",
+                                (int)tl, tn, (int)(t1 - t0), s + t0);
+                    return 0;
+                }
+                int salign = sub.align ? sub.align : 1;
+                w = (w + salign - 1) / salign * salign;
+                for (int q = 0; q < sub.n; q++) {
+                    if (st->n >= 64) return 0;
+                    int k = st->n++;
+                    memcpy(st->ty[k], sub.ty[q], sizeof st->ty[k]);
+                    snprintf(st->nm[k], sizeof st->nm[k], "%.*s.%s",
+                             (int)(n1 - n0), s + n0, sub.nm[q]);
+                    st->bs[k] = sub.bs[q]; st->c[k] = sub.c[q];
+                    st->off[k] = w + sub.off[q];
+                    st->ac[k] = sub.ac[q]; st->astr[k] = sub.astr[q];
+                }
+                w += sub.stride;
+                if (salign > al) al = salign;
+            }
         }
         if (!st->n) return 0;
         st->stride = (w + al - 1) / al * al;
+        st->align = al;
         return 1;
     }
     return 0;
+}
+static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* st) {
+    return xs_struct_r(s, n, tn, tl, st, 0);
 }
 
 #define XS_SKIP() do { if (gl_emul_debug_enabled()) \
@@ -327,7 +459,7 @@ static int xs_struct(const char* s, size_t n, const char* tn, size_t tl, xs_st* 
 /* 0 = no more blocks, 1 = handled block [*ds,*de), 2 = skipped (continue from *de) */
 static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
                    int* bind, char* nm, int* kind, char* ebase, int* ecnt, int* emat,
-                   int* wonly, xs_st* st) {
+                   int* wonly, int* is_arr, xs_st* st) {
     for (size_t i = from; i + 6 <= n; i++) {
         if (memcmp(s + i, "buffer", 6) || (i && gl_idch(s[i - 1])) || (i + 6 < n && gl_idch(s[i + 6]))) continue;
         size_t d = i;
@@ -350,10 +482,15 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
         j = xs_ws(s, n, j);
         size_t n0 = j; j = xs_id(s, n, j); size_t n1 = j;         /* array name */
         j = xs_ws(s, n, j);
-        if (t1 == t0 || n1 == n0 || n1 - n0 >= 48 || j >= n || s[j] != '[') XS_SKIP();
-        j = xs_ws(s, n, j + 1);
-        if (j >= n || s[j] != ']') XS_SKIP();
-        j = xs_ws(s, n, j + 1);
+        if (t1 == t0 || n1 == n0 || n1 - n0 >= 48 || j >= n) XS_SKIP();
+        *is_arr = 0;
+        if (s[j] == '[') {
+            *is_arr = 1;
+            j++;
+            while (j < n && s[j] != ']' && s[j] != ';' && s[j] != '}') j++;
+            if (j >= n || s[j] != ']') XS_SKIP();
+            j = xs_ws(s, n, j + 1);
+        }
         if (j >= n || s[j] != ';') XS_SKIP();
         j = xs_ws(s, n, j + 1);
         if (j >= n || s[j] != '}') XS_SKIP();
@@ -365,7 +502,7 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
         *ebase = 'f'; *ecnt = 1; *emat = 0;
         if (xs_mtype(s, d, s + t0, tl, &tb, &tc, &tm)) {
             if (tc == 1) {
-                *kind = tb == 'f' ? 1 : tb == 'u' ? 2 : 3;
+                *kind = tb == 'f' ? 1 : tb == 'u' ? 2 : tb == 'o' ? 6 : 3;
             } else {
                 *kind = 5; *ebase = tb; *ecnt = tc; *emat = tm;
             }
@@ -384,8 +521,8 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
 
 static int xs_decl(char* o, size_t cap, int bind, const char* nm, int kind) {
     xs_tu_add(nm, bind);
-    const char* ty = kind == 1 ? "float" : kind == 2 ? "uint" : "int";
-    const char* cv = kind == 1 ? "uintBitsToFloat" : kind == 2 ? "uint" : "int";
+    const char* ty = kind == 1 ? "float" : kind == 2 ? "uint" : kind == 6 ? "bool" : "int";
+    const char* cv = kind == 1 ? "uintBitsToFloat" : kind == 2 ? "uint" : kind == 6 ? "bool" : "int";
     return snprintf(o, cap,
         "layout(binding = %d) uniform highp usampler2D xs_%s_t; "
         "uint xs_%s_r(int i){ return texelFetch(xs_%s_t, ivec2(i & 4095, i >> 12), 0).r; } "
@@ -415,6 +552,8 @@ static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, 
     for (int q = 0; q < cnt; q++) {
         if (base == 'f')
             l = snprintf(t, sizeof t, "%suintBitsToFloat(xs_%s_r(xs_b + %d))", q ? ", " : "", nm, q);
+        else if (base == 'o')
+            l = snprintf(t, sizeof t, "%sbool(xs_%s_r(xs_b + %d))", q ? ", " : "", nm, q);
         else if (base == 'i')
             l = snprintf(t, sizeof t, "%sint(xs_%s_r(xs_b + %d))", q ? ", " : "", nm, q);
         else
@@ -435,16 +574,31 @@ static void xs_decl_struct(gl_sb* b, int bind, const char* nm, const xs_st* st) 
         xs_unit(bind), nm, nm, nm, st->name, nm, st->stride, st->name);
     sb_put(b, t, (size_t)l);
     for (int k = 0; k < st->n; k++) {
-        l = snprintf(t, sizeof t, "xs_s.%s = ", st->nm[k]);
-        sb_put(b, t, (size_t)l);
-        if (st->c[k] > 1) { l = snprintf(t, sizeof t, "%s(", st->ty[k]); sb_put(b, t, (size_t)l); }
-        for (int q = 0; q < st->c[k]; q++) {
-            const char* f = st->bs[k] == 'f' ? "uintBitsToFloat(" : st->bs[k] == 'i' ? "int(" : "(";
-            l = snprintf(t, sizeof t, "%s%s%s xs_%s_r(xs_b + %d))", q ? ", " : "", f, "", nm, st->off[k] + q);
+        int ac = st->ac[k] ? st->ac[k] : 1;
+        int c = st->c[k] > 0 ? st->c[k] : 1;
+        for (int e = 0; e < ac; e++) {
+            if (ac > 1)
+                l = snprintf(t, sizeof t, "xs_s.%s[%d] = ", st->nm[k], e);
+            else
+                l = snprintf(t, sizeof t, "xs_s.%s = ", st->nm[k]);
             sb_put(b, t, (size_t)l);
+            if (c > 1) { l = snprintf(t, sizeof t, "%s(", st->ty[k]); sb_put(b, t, (size_t)l); }
+            int base = st->off[k] + e * (st->astr[k] ? st->astr[k] : c);
+            for (int q = 0; q < c; q++) {
+                if (q) { sb_put(b, ", ", 2); }
+                if (st->bs[k] == 'f')
+                    l = snprintf(t, sizeof t, "uintBitsToFloat(xs_%s_r(xs_b + %d))", nm, base + q);
+                else if (st->bs[k] == 'o')
+                    l = snprintf(t, sizeof t, "bool(xs_%s_r(xs_b + %d))", nm, base + q);
+                else if (st->bs[k] == 'i')
+                    l = snprintf(t, sizeof t, "int(xs_%s_r(xs_b + %d))", nm, base + q);
+                else
+                    l = snprintf(t, sizeof t, "xs_%s_r(xs_b + %d)", nm, base + q);
+                sb_put(b, t, (size_t)l);
+            }
+            if (c > 1) sb_put(b, ")", 1);
+            sb_put(b, "; ", 2);
         }
-        sb_put(b, st->c[k] > 1 ? ");" : ";", st->c[k] > 1 ? 2 : 1);
-        sb_put(b, " ", 1);
     }
     l = snprintf(t, sizeof t, "return xs_s; } %s xs_%s(uint xs_i){ return xs_%s(int(xs_i)); }",
                  st->name, nm, nm);
@@ -472,6 +626,44 @@ static void xs_accesses(gl_sb* b, const char* s, size_t n, const char* nm, const
                     continue;
                 }
             }
+        }
+        sb_put(b, s + i, 1);
+        i++;
+    }
+}
+
+/* For non-array blocks: replace identifier references (and the underscore-less
+ * alias generated by #define name (_name)) with xs_<name>(0). */
+static void xs_accesses_val(gl_sb* b, const char* s, size_t n, const char* nm) {
+    size_t nl = strlen(nm), i = 0;
+    int at_bol = 1;
+    while (i < n) {
+        if (at_bol) {
+            size_t k = i;
+            while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
+            if (k < n && s[k] == '#') {
+                while (i < n) {
+                    char c = s[i++];
+                    sb_put(b, &c, 1);
+                    if (c == '\n') { at_bol = 1; break; }
+                }
+                continue;
+            }
+            at_bol = 0;
+        }
+        if (s[i] == '\n') { sb_put(b, s + i, 1); i++; at_bol = 1; continue; }
+        size_t ml = 0;
+        if (i + nl <= n && !memcmp(s + i, nm, nl) && (i == 0 || !gl_idch(s[i - 1])) &&
+            (i + nl == n || !gl_idch(s[i + nl]))) ml = nl;
+        else if (nm[0] == '_' && strlen(nm + 1) && i + nl - 1 <= n &&
+                 !memcmp(s + i, nm + 1, nl - 1) && (i == 0 || !gl_idch(s[i - 1])) &&
+                 (i + nl - 1 == n || !gl_idch(s[i + nl - 1]))) ml = nl - 1;
+        if (ml) {
+            sb_put(b, "xs_", 3);
+            sb_put(b, nm, nl);
+            sb_put(b, "(0)", 3);
+            i += ml;
+            continue;
         }
         sb_put(b, s + i, 1);
         i++;
@@ -538,10 +730,10 @@ static char* xs_rewrite(const char* src) {
     const char* s = src;
     size_t n = strlen(src), from = 0;
     for (int guard = 0; guard < 64; guard++) {
-        size_t ds = 0, de = 0; int bind = 0, kind = 0;
+        size_t ds = 0, de = 0; int bind = 0, kind = 0, is_arr = 1;
         char nm[48], ebase = 'f'; int ecnt = 1, emat = 0, wonly = 0;
         xs_st st;
-        int r = xs_find(s, n, from, &ds, &de, &bind, nm, &kind, &ebase, &ecnt, &emat, &wonly, &st);
+        int r = xs_find(s, n, from, &ds, &de, &bind, nm, &kind, &ebase, &ecnt, &emat, &wonly, &is_arr, &st);
         if (!r) break;
         if (r == 2) { from = de; continue; }
 
@@ -562,11 +754,15 @@ static char* xs_rewrite(const char* src) {
             continue;
         }
         gl_sb pre = { 0 };
-        xs_accesses(&pre, s, ds, nm, nm);
-        if (nm[0] == '_') {
-            gl_sb pre2 = { 0 };
-            xs_accesses(&pre2, pre.p ? pre.p : "", pre.n, nm + 1, nm);
-            free(pre.p); pre = pre2;
+        if (!is_arr) {
+            xs_accesses_val(&pre, s, ds, nm);
+        } else {
+            xs_accesses(&pre, s, ds, nm, nm);
+            if (nm[0] == '_') {
+                gl_sb pre2 = { 0 };
+                xs_accesses(&pre2, pre.p ? pre.p : "", pre.n, nm + 1, nm);
+                free(pre.p); pre = pre2;
+            }
         }
         sb_put(&b, pre.p ? pre.p : "", pre.n);
         free(pre.p);
@@ -580,11 +776,15 @@ static char* xs_rewrite(const char* src) {
         from = b.n;
 
         gl_sb t1 = { 0 };
-        xs_accesses(&t1, s + de, n - de, nm, nm);
-        if (nm[0] == '_') {
-            gl_sb t2 = { 0 };
-            xs_accesses(&t2, t1.p ? t1.p : "", t1.n, nm + 1, nm);
-            free(t1.p); t1 = t2;
+        if (!is_arr) {
+            xs_accesses_val(&t1, s + de, n - de, nm);
+        } else {
+            xs_accesses(&t1, s + de, n - de, nm, nm);
+            if (nm[0] == '_') {
+                gl_sb t2 = { 0 };
+                xs_accesses(&t2, t1.p ? t1.p : "", t1.n, nm + 1, nm);
+                free(t1.p); t1 = t2;
+            }
         }
         sb_put(&b, t1.p ? t1.p : "", t1.n);
         free(t1.p);
@@ -678,6 +878,7 @@ static void xs_sync(unsigned idx, unsigned buf, long off, long size) {
 }
 
 static void xs_sync_all(void) {
+    const char* e = getenv("GLX_NO_XS_SYNC"); if (e && e[0] && e[0] != '0') return;
     if (!xs_cur_has_ssbo) return;
     for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++)
         if (xs_cur_buf[i] && ((xs_mask >> i) & 1u))
@@ -690,6 +891,8 @@ GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
         xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
         if (buf) xs_sync(idx, buf, 0, -1);
     }
+    if (target == 0x92C0)                       /* ATOMIC_COUNTER_BUFFER -> emulated SSBO */
+        RP(glBindBufferBase, XS_bbb)(XS_SSBO, 54u + (idx & 15u), buf);
 }
 
 GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off, long size) {
@@ -698,4 +901,6 @@ GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off
         xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
         if (buf) xs_sync(idx, buf, off, size);
     }
+    if (target == 0x92C0)
+        RP(glBindBufferRange, XS_bbr)(XS_SSBO, 54u + (idx & 15u), buf, off, size);
 }

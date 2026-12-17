@@ -477,13 +477,30 @@ GLC void glDisable(unsigned cap) {
     dsb_on_enable(cap, 0);
 }
 
+static int tv_is_view(unsigned tex);
+static unsigned tv_orig(unsigned tex);
+static void tv_sync_views_for(unsigned orig);
+static int tv_prep_sample(unsigned* tex, int* base, int* maxl);
+static void tv_apply_levels(unsigned tgt, unsigned orig, int base, int maxl);
+static void dsa_note(unsigned tex, unsigned tgt);
+static int tv_dbg_bind_n;
 GLC void glBindTexture(unsigned target, unsigned tex) {
-    target = t1d(target);                                  /* Convert GL_TEXTURE_1D -> GL_TEXTURE_2D */
+    target = t1d(target);                                        /* Convert GL_TEXTURE_1D -> GL_TEXTURE_2D */
+    unsigned raw = tex, orig = 0; int base = 0, maxl = -1;
+    if (tex) {
+        orig = tex;
+        if (tv_prep_sample(&orig, &base, &maxl)) {
+            { const char* tve = getenv("GLX_TEXVIEW"); if (tve && tve[0] && tve[0] != '0' && tv_dbg_bind_n++ < 40) fprintf(stderr, "[tvuse] bindTexture view=%u -> orig=%u tgt=0x%x\n", raw, orig, target); }
+            tex = orig;
+        }
+    }
     if (IM.rec_id) {
         gl_cmd* c = rec_cmd(OP_BINDTEX); c->u[0] = target; c->u[1] = tex;
         if (REC_SKIP()) return;
     }
     RP(glBindTexture, F_uiui)(target, tex);
+    if (raw) dsa_note(raw, target);
+    if (tex) tv_apply_levels(target, orig, base, maxl);
 }
 
 GLC void glPushMatrix(void) {

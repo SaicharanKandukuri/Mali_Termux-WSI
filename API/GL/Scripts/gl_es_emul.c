@@ -1544,6 +1544,7 @@ static void dl_shader(unsigned, const char*);
 static void dl_attach(unsigned, unsigned);
 static void dl_install(void);
 static char* xs_rewrite(const char* src);
+static char* xs_fix_low16_mask(const char* src);
 
 #include "gl_dsb.c"
 
@@ -3987,6 +3988,8 @@ static char* glsl_to_es(const char* src) {
             char* r = xs_rewrite(body);
             if (r) {
                 free(body); body = r; bn = strlen(r);
+                char* f16 = xs_fix_low16_mask(body);
+                if (f16) { free(body); body = f16; bn = strlen(f16); }
                 if (bn > blen) {
                     blen = bn;
                     char* o2 = realloc(out, blen * 2 + 8192);
@@ -4145,6 +4148,116 @@ static char* glsl_to_es(const char* src) {
 
 
 #include "gl_litfix.c"
+
+/* Mali's ESSL compiler miscompiles `x & 0xffff` when the mask is folded
+ * directly onto a texelFetch result (as our vertex-shader SSBO accessors
+ * are). Rewrite unsigned low-16 masks into the equivalent shift pair,
+ * which compiles correctly. */
+static int xs_l16_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+static int xs_l16_id(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+static char* xs_fix_low16_mask(const char* s) {
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    if (!memchr(s, '&', n)) return NULL;
+    gl_sb o = {0};
+    size_t i = 0, last = 0;
+    int changed = 0;
+    while (i + 4 < n) {
+        if (s[i] == 'x' && s[i+1] == 's' && s[i+2] == '_' && s[i+3] == '_' &&
+            (i == 0 || !xs_l16_id(s[i-1]))) {
+            size_t id_end = i + 4;
+            while (id_end < n && xs_l16_id(s[id_end])) id_end++;
+            size_t p = id_end;
+            while (p < n && xs_l16_ws(s[p])) p++;
+            if (p < n && s[p] == '(') {
+                int depth = 0;
+                size_t q = p;
+                for (; q < n; q++) {
+                    if (s[q] == '(') depth++;
+                    else if (s[q] == ')') { depth--; if (depth == 0) { q++; break; } }
+                }
+                if (depth == 0 && q > p) {
+                    size_t ex = q;
+                    for (;;) {
+                        size_t z = ex;
+                        while (z < n && xs_l16_ws(s[z])) z++;
+                        if (z < n && s[z] == '.') {
+                            z++;
+                            while (z < n && xs_l16_ws(s[z])) z++;
+                            size_t e = z;
+                            while (e < n && xs_l16_id(s[e])) e++;
+                            if (e == z) break;
+                            ex = e;
+                            continue;
+                        }
+                        if (z < n && s[z] == '[') {
+                            int bd = 0;
+                            size_t e = z;
+                            for (; e < n; e++) {
+                                if (s[e] == '[') bd++;
+                                else if (s[e] == ']') { bd--; if (bd == 0) { e++; break; } }
+                            }
+                            if (bd == 0 && e > z) { ex = e; continue; }
+                        }
+                        break;
+                    }
+                    size_t am = ex;
+                    while (am < n && xs_l16_ws(s[am])) am++;
+                    if (am < n && s[am] == '&' &&
+                        !(am + 1 < n && (s[am+1] == '&' || s[am+1] == '='))) {
+                        size_t lt = am + 1;
+                        while (lt < n && xs_l16_ws(s[lt])) lt++;
+                        size_t l0 = lt;
+                        unsigned long v = 0;
+                        int ok = 0, isu = 0;
+                        if (lt + 2 <= n && s[lt] == '0' && (s[lt+1] == 'x' || s[lt+1] == 'X')) {
+                            lt += 2;
+                            int any = 0;
+                            while (lt < n) {
+                                char c = s[lt];
+                                int d;
+                                if (c >= '0' && c <= '9') d = c - '0';
+                                else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+                                else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+                                else break;
+                                if (v <= 0xfffffful) v = v * 16ul + (unsigned long)d;
+                                lt++; any = 1;
+                            }
+                            if (any) ok = 1;
+                        } else {
+                            while (lt < n && s[lt] >= '0' && s[lt] <= '9') {
+                                if (v <= 0xfffffful) v = v * 10ul + (unsigned long)(s[lt] - '0');
+                                lt++;
+                            }
+                            if (lt > l0) ok = 1;
+                        }
+                        if (ok && lt < n && (s[lt] == 'u' || s[lt] == 'U')) { isu = 1; lt++; }
+                        if (ok && isu && v == 65535ul &&
+                            (lt >= n || (!xs_l16_id(s[lt]) && s[lt] != '.'))) {
+                            sb_put(&o, s + last, i - last);
+                            sb_put(&o, "((", 2);
+                            sb_put(&o, s + i, ex - i);
+                            static const char tail[] = " << 16u) >> 16u)";
+                            sb_put(&o, tail, sizeof tail - 1);
+                            last = lt;
+                            i = lt;
+                            changed = 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    if (!changed) { free(o.p); return NULL; }
+    if (last < n) sb_put(&o, s + last, n - last);
+    return o.p;
+}
+
 
 /* Desktop GLSL 4.20+ array initializer lists (including nested brace
  * initializers for vectors and unsized array types written as T[]) are not

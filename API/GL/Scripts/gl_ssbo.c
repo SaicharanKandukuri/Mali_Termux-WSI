@@ -40,8 +40,8 @@ static unsigned char xs_prog_use[4096];
 static int xs_cur_has_ssbo;
 
 static void xs_tu_add(const char* nm, int bind) {
-    char key[64];
-    snprintf(key, sizeof key, "xs_%s_t", nm);
+    char key[80];
+    snprintf(key, sizeof key, "xs_%s_%d_t", nm, bind);
     for (int i = 0; i < xs_tu_n; i++)
         if (!strcmp(xs_tu_nm[i], key)) { xs_tu_unit[i] = xs_unit(bind); return; }
     if (xs_tu_n < 256) {
@@ -521,14 +521,16 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
 
 static int xs_decl(char* o, size_t cap, int bind, const char* nm, int kind) {
     xs_tu_add(nm, bind);
+    char un[80];
+    snprintf(un, sizeof un, "xs_%s_%d_t", nm, bind);
     const char* ty = kind == 1 ? "float" : kind == 2 ? "uint" : kind == 6 ? "bool" : "int";
     const char* cv = kind == 1 ? "uintBitsToFloat" : kind == 2 ? "uint" : kind == 6 ? "bool" : "int";
     return snprintf(o, cap,
-        "layout(binding = %d) uniform highp usampler2D xs_%s_t; "
-        "uint xs_%s_r(int i){ return texelFetch(xs_%s_t, ivec2(i & 4095, i >> 12), 0).r; } "
+        "layout(binding = %d) uniform highp usampler2D %s; "
+        "uint xs_%s_r(int i){ return texelFetch(%s, ivec2(i & 4095, i >> 12), 0).r; } "
         "%s xs_%s(int i){ return %s(xs_%s_r(i)); } "
         "%s xs_%s(uint i){ return xs_%s(int(i)); }",
-        xs_unit(bind), nm, nm, nm, ty, nm, cv, nm, ty, nm, nm);
+        xs_unit(bind), un, nm, un, ty, nm, cv, nm, ty, nm, nm);
 }
 
 static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, int mat) {
@@ -542,12 +544,14 @@ static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, 
         const char* p = base == 'f' ? "vec" : base == 'i' ? "ivec" : "uvec";
         snprintf(ty, sizeof ty, "%s%d", p, cnt);
     }
-    char t[384];
+    char un[80];
+    snprintf(un, sizeof un, "xs_%s_%d_t", nm, bind);
+    char t[448];
     int l = snprintf(t, sizeof t,
-        "layout(binding = %d) uniform highp usampler2D xs_%s_t; "
-        "uint xs_%s_r(int i){ return texelFetch(xs_%s_t, ivec2(i & 4095, i >> 12), 0).r; } "
+        "layout(binding = %d) uniform highp usampler2D %s; "
+        "uint xs_%s_r(int i){ return texelFetch(%s, ivec2(i & 4095, i >> 12), 0).r; } "
         "%s xs_%s(int i){ int xs_b = i * %d; return %s(",
-        xs_unit(bind), nm, nm, nm, ty, nm, cnt, ty);
+        xs_unit(bind), un, nm, un, ty, nm, cnt, ty);
     sb_put(b, t, (size_t)l);
     for (int q = 0; q < cnt; q++) {
         if (base == 'f')
@@ -566,12 +570,14 @@ static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, 
 
 static void xs_decl_struct(gl_sb* b, int bind, const char* nm, const xs_st* st) {
     xs_tu_add(nm, bind);
-    char t[640];
+    char un[80];
+    snprintf(un, sizeof un, "xs_%s_%d_t", nm, bind);
+    char t[704];
     int l = snprintf(t, sizeof t,
-        "layout(binding = %d) uniform highp usampler2D xs_%s_t; "
-        "uint xs_%s_r(int i){ return texelFetch(xs_%s_t, ivec2(i & 4095, i >> 12), 0).r; } "
+        "layout(binding = %d) uniform highp usampler2D %s; "
+        "uint xs_%s_r(int i){ return texelFetch(%s, ivec2(i & 4095, i >> 12), 0).r; } "
         "%s xs_%s(int xs_i){ int xs_b = xs_i * %d; %s xs_s; ",
-        xs_unit(bind), nm, nm, nm, st->name, nm, st->stride, st->name);
+        xs_unit(bind), un, nm, un, st->name, nm, st->stride, st->name);
     sb_put(b, t, (size_t)l);
     for (int k = 0; k < st->n; k++) {
         int ac = st->ac[k] ? st->ac[k] : 1;

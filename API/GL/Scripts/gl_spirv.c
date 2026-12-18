@@ -839,7 +839,11 @@ static char* glsl_try_spirv_path(const char* src) {
         char* pe = gl_expand_paste(body);
         if (pe) { free(body); body = pe; bn = strlen(pe); }
         char* r = xs_rewrite(body);
-        if (r) { free(body); body = r; bn = strlen(r); }
+        if (r) {
+            free(body); body = r; bn = strlen(r);
+            char* f16 = xs_fix_low16_mask(body);
+            if (f16) { free(body); body = f16; bn = strlen(f16); }
+        }
     }
     if (gl_is_vertex_source(src)) bn = gl_strip_ssbo_vertex(body, bn);
     s1d_apply(body, bn);

@@ -8,7 +8,7 @@
  * Link: -ldl -lxcb -lxcb-dri3 -lxcb-present
  * Env:  GL_DEBUG=1 | SHIM_DMABUF=0 | SHIM_SYNC=flush | SHIM_PRESENT_COPY=1 | SHIM_FORMAT=1|5
  *       SHIM_W / SHIM_H (default 1280x720) | SHIM_REAL_SWAP=1 | SHIM_NORM16=0|1|2
- *       SHIM_NORM16_FMT=half|float | GLX_LASTFN=1
+ *       SHIM_NORM16_FMT=auto|half|float | GLX_LASTFN=1
  */
 #define _GNU_SOURCE
 #include "../Include/mali_sphal.h"
@@ -1228,19 +1228,32 @@ EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
 #define C_RB_INT_FMT          0x8D42
 
 static const char* NORM16_EXT = "GL_EXT_texture_norm16";
+/* Marker listed only when norm16 is EMULATED (R16F/R32F storage), so applications can tell it from native
+ * support: emulated targets do not clamp to [0,1] / [-1,1] on write or blend. */
+static const char* NORM16_EMU_EXT = "GL_ZENFOX_texture_norm16_emulated";
 static const char* EXT_COLOR_BUFFER_FLOAT = "GL_EXT_color_buffer_float";
+static const char* EXT_FLOAT_LINEAR = "GL_OES_texture_float_linear";
+static const char* EXT_FLOAT_BLEND = "GL_EXT_float_blend";
 
 typedef struct {
     int align, row_len, skip_px, skip_rows;
 } unpack_state;
 
-/* Use half-float (16F) by default for linear filtering compatibility, or float (32F) when requested */
+static int has_ext_name(const char* name);
+
+/* Storage format of the emulation. SHIM_NORM16_FMT=half|float forces one; default (auto):
+ *   float (R32F/RGBA32F): exact for every 16-bit value; used when the GPU can also filter and blend 32F
+ *                         (GL_OES_texture_float_linear + GL_EXT_float_blend).
+ *   half  (R16F/RGBA16F): 11-bit precision (UNORM16 values near 1.0 are off by up to 16/65535).
+ * Decided once, with a current GL context. */
 static int norm16_use_half(void) {
     static int half_mode = -1;
     if (half_mode >= 0) return half_mode;
     const char* f = getenv("SHIM_NORM16_FMT");
     if (f && strcasecmp(f, "float") == 0) return half_mode = 0;
-    return half_mode = 1;
+    if (f && strcasecmp(f, "half") == 0)  return half_mode = 1;
+    if (!real_glGetStringi || !real_glGetIntegerv) return 1;   /* too early: do not cache */
+    return half_mode = (has_ext_name(EXT_FLOAT_LINEAR) && has_ext_name(EXT_FLOAT_BLEND)) ? 0 : 1;
 }
 
 static int has_ext_name(const char* name) {
@@ -1310,6 +1323,8 @@ static int norm16_state(void) {
             fprintf(stderr, "[gles-shim] EXT_texture_norm16 skipped: missing %s\n", EXT_COLOR_BUFFER_FLOAT);
         return st = 0;
     }
+
+    (void)norm16_use_half();   /* decide the storage format now, while the context is current */
 
     if (env && atoi(env) == 2) {
         if (gles_debug_enabled())
@@ -1736,10 +1751,12 @@ EXPORT const unsigned char* glGetString(unsigned name) {
         static char* buf;
         if (!buf) {
             const char* base = (const char*)real_glGetString(name);
-            size_t len = (base ? strlen(base) : 0) + strlen(NORM16_EXT) + 2;
+            const char* marker = norm16_emulated() ? NORM16_EMU_EXT : NULL;
+            size_t len = (base ? strlen(base) : 0) + strlen(NORM16_EXT) + (marker ? strlen(marker) + 1 : 0) + 2;
             buf = malloc(len);
             if (!buf) return real_glGetString(name);
-            snprintf(buf, len, "%s%s%s", base ? base : "", (base && *base) ? " " : "", NORM16_EXT);
+            int off = snprintf(buf, len, "%s%s%s", base ? base : "", (base && *base) ? " " : "", NORM16_EXT);
+            if (marker && off > 0 && (size_t)off < len) snprintf(buf + off, len - (size_t)off, " %s", marker);
         }
         return (const unsigned char*)buf;
     }
@@ -1751,6 +1768,7 @@ EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
     if (name == C_GL_EXTENSIONS && norm16_needed()) {
         int n = 0; real_glGetIntegerv(C_NUM_EXTENSIONS, &n);
         if ((int)idx == n) return (const unsigned char*)NORM16_EXT;
+        if ((int)idx == n + 1 && norm16_emulated()) return (const unsigned char*)NORM16_EMU_EXT;
     }
     return real_glGetStringi(name, idx);
 }
@@ -1758,6 +1776,6 @@ EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
 EXPORT void glGetIntegerv(unsigned pname, int* v) {
     if (!real_glGetIntegerv) return;
     real_glGetIntegerv(pname, v);
-    if (pname == C_NUM_EXTENSIONS && v && norm16_needed()) (*v)++;
+    if (pname == C_NUM_EXTENSIONS && v && norm16_needed()) *v += norm16_emulated() ? 2 : 1;
 }
 #endif /* GLX_SHIM_BUILD */

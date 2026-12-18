@@ -138,16 +138,25 @@ inline bool readbackRaw(GLuint fbo, Kind k, int x, int y, int w, int h,
     return glGetError() == GL_NO_ERROR;
 }
 
-// True if the driver exposes native GL_EXT_texture_norm16 (e.g. Adreno).
-// Always false on Mali: there the emulation is the only path.
-inline bool hasNativeNorm16() {
+inline bool hasExtension(const char* name) {
     GLint n = 0;
     glGetIntegerv(GL_NUM_EXTENSIONS, &n);
     for (GLint i = 0; i < n; ++i) {
         const GLubyte* e = glGetStringi(GL_EXTENSIONS, (GLuint)i);
-        if (e && std::strcmp((const char*)e, "GL_EXT_texture_norm16") == 0) return true;
+        if (e && std::strcmp((const char*)e, name) == 0) return true;
     }
     return false;
+}
+
+// True if libGLESv2_shim emulates GL_EXT_texture_norm16 (R16F/R32F storage; it lists
+// GL_SHIM_texture_norm16_emulated). Such "norm16" does not clamp on write/blend and
+// with half storage has only 11 bits of precision.
+inline bool hasShimNorm16() { return hasExtension("GL_SHIM_texture_norm16_emulated"); }
+
+// True only for REAL native GL_EXT_texture_norm16 (e.g. Adreno). Always false on Mali,
+// including when a shim lists the extension name for its own emulation.
+inline bool hasNativeNorm16() {
+    return hasExtension("GL_EXT_texture_norm16") && !hasShimNorm16();
 }
 
 // ---- GPU conversion (GLSL ES 3.00): float <-> raw ----
@@ -290,7 +299,8 @@ struct StateGuard {
         glViewport(vp[0], vp[1], vp[2], vp[3]);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)readFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)drawFbo);
-        glUseProgram((GLuint)prog);
+        // the caller's program may have been deleted while current: glUseProgram(dead name) = GL_INVALID_VALUE
+        glUseProgram(glIsProgram((GLuint)prog) ? (GLuint)prog : 0);
     }
 };
 
@@ -361,6 +371,8 @@ public:
         const GLuint prog = program(false, dst.fmt.kind);
         if (!prog) return false;
         detail::drainErrors();
+        bool ok = false;
+        {   // scope of the state guard: the caller's state is restored at the closing brace
         detail::StateGuard guard;
 
         GLenum ifmt, efmt;
@@ -378,7 +390,7 @@ public:
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 
         const GLuint fbo = unorm_emu::createFbo(toUnorm(dst));  // same for snorm: only the id is used
-        bool ok = fbo != 0;
+        ok = fbo != 0;
         if (!ok) err_ = "destination FBO incomplete";
         if (ok) {
             glViewport(0, 0, dst.w, dst.h);
@@ -388,6 +400,7 @@ public:
             glDeleteFramebuffers(1, &fbo);
         }
         glDeleteTextures(1, &stage);
+        }
         if (ok && glGetError() != GL_NO_ERROR) { err_ = "GL error"; ok = false; }
         return ok;
     }
@@ -398,6 +411,8 @@ public:
         const GLuint prog = program(true, src.fmt.kind);
         if (!prog) return false;
         detail::drainErrors();
+        bool ok = false;
+        {   // scope of the state guard
         detail::StateGuard guard;
 
         GLuint tgt = 0, fbo = 0;
@@ -409,7 +424,7 @@ public:
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tgt, 0);
-        bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         if (!ok) err_ = "RGBA32F target not renderable";
         if (ok) {
             glBindTexture(GL_TEXTURE_2D, src.id);               // unit 0 = source
@@ -423,6 +438,7 @@ public:
         }
         glDeleteFramebuffers(1, &fbo);
         glDeleteTextures(1, &tgt);
+        }
         if (ok && glGetError() != GL_NO_ERROR) { err_ = "GL error"; ok = false; }
         return ok;
     }
@@ -509,7 +525,24 @@ public:
         const GLuint prog = program(dst.fmt.kind);
         if (!prog) return false;
         detail::drainErrors();
-        detail::StateGuard guard;
+        bool ok = false;
+        { detail::StateGuard guard; ok = draw(src, dst, d, prog); }   // caller's GL state restored here
+        if (ok && glGetError() != GL_NO_ERROR) { err_ = "GL error"; ok = false; }
+        return ok;
+    }
+
+    void destroy() {
+        for (GLuint& p : prog_) { if (p) glDeleteProgram(p); p = 0; }
+        if (scratch_.id) norm16::destroy(scratch_);
+    }
+    const std::string& error() const { return err_; }
+
+private:
+    GLuint prog_[2] = {0, 0};                    // [snorm]
+    Texture scratch_ = {0, 0, 0, R16_UNORM};
+    std::string err_;
+
+    bool draw(const Texture& src, const Texture& dst, const BlendDesc& d, GLuint prog) {
         if (!ensureScratch(dst)) return false;
         copy(dst, scratch_);
 
@@ -536,17 +569,6 @@ public:
         if (glGetError() != GL_NO_ERROR) { err_ = "GL error"; return false; }
         return true;
     }
-
-    void destroy() {
-        for (GLuint& p : prog_) { if (p) glDeleteProgram(p); p = 0; }
-        if (scratch_.id) norm16::destroy(scratch_);
-    }
-    const std::string& error() const { return err_; }
-
-private:
-    GLuint prog_[2] = {0, 0};                    // [snorm]
-    Texture scratch_ = {0, 0, 0, R16_UNORM};
-    std::string err_;
 
     GLuint program(Kind k) {
         GLuint& p = prog_[k == Kind::Snorm ? 1 : 0];

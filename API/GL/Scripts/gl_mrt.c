@@ -142,6 +142,7 @@ static struct {
 
 static unsigned mrt_dummy_img;
 static unsigned mrt_inj_last_tex, mrt_inj_last_prog;
+static int mrt_used;
 static int mrt_inj_last_lvl = -1, mrt_inj_last_layer = -999, mrt_inj_last_loc = -999;
 
 static void mrt_load(void) {
@@ -763,6 +764,7 @@ static void mrt_link_program(unsigned prog) {
         pe->inject = 1;
         pe->inj_loc = si->inj_loc;
         pe->inj_layer_loc = MR.getuniformloc ? MR.getuniformloc(prog, "xs_mrt_layer") : -1;
+        mrt_used = 1;
         return;
     }
 
@@ -813,8 +815,11 @@ static void mrt_link_program(unsigned prog) {
         int oldprog = 0;
         MR.geti(0x8B8D, &oldprog);
         MR.useprog(vprog);
+        glx_cur_prog = vprog;
         xs_bind_uniforms(vprog);
         MR.useprog((unsigned)oldprog);
+        glx_cur_prog = (unsigned)oldprog;
+        xs_bind_uniforms((unsigned)oldprog);
         mrt_variant* v = &pe->var[g];
         v->present = 1;
         v->group = g;
@@ -822,6 +827,7 @@ static void mrt_link_program(unsigned prog) {
         v->prog = vprog;
         mrt_build_uniforms(prog, v);
         pe->ngroups++;
+        mrt_used = 1;
     }
 }
 
@@ -1061,10 +1067,10 @@ static int mrt_has_extra_targets(const mrt_fbo* f, int mask, int base) {
 }
 
 static void mrt_extra_draw_inner(const mrt_draw_call* dc) {
+    if (!mrt_used) return;
     mrt_load();
     if (!G_mali || !MR.geti || !MR.useprog || !MR.bindfb) return;
-    int prog = 0;
-    MR.geti(0x8B8D, &prog);
+    int prog = (int)glx_cur_prog;
     if (prog <= 0) return;
     mrt_prog* pe = mrt_prog_at((unsigned)prog, 0);
     if (!pe || pe->ngroups <= 0) return;
@@ -1122,9 +1128,11 @@ static void mrt_extra_draw_inner(const mrt_draw_call* dc) {
             mrt_tmp_attach(ai, fb->att[ai].kind ? &fb->att[ai] : NULL);
         if (MR.dbs) MR.dbs(kmax, bufs);
         MR.useprog(v->prog);
+        glx_cur_prog = v->prog;
         mrt_sync_images((unsigned)prog, v->prog);
         mrt_sync_uniforms2((unsigned)prog, v);
         img_prepare_draw();
+        xs_apply_bases((unsigned)v->prog);
         mrt_exec_draw(dc);
     }
 
@@ -1133,6 +1141,7 @@ static void mrt_extra_draw_inner(const mrt_draw_call* dc) {
         if (MR.depthmask) MR.depthmask(depth_mask);
     }
     MR.useprog((unsigned)prog);
+    glx_cur_prog = (unsigned)prog;
     /* restore draw and read FBO bindings */
     MR.bindfb(0x8CA9, (unsigned)saved_draw);
     MR.bindfb(0x8CA8, (unsigned)saved_read);
@@ -1146,6 +1155,7 @@ static void mrt_extra_draw(const mrt_draw_call* dc) {
 
 static void mrt_clear_extra_color(int type, const void* val) {
     /* type 0 = float, 1 = int, 2 = uint */
+    if (!mrt_used) return;
     mrt_load();
     if (!MR.geti) return;
     int drawfb = 0;
@@ -1179,6 +1189,7 @@ static void mrt_clear_extra_color(int type, const void* val) {
 
 static int mrt_clear_buffer_color(unsigned buffer, int drawbuffer, unsigned target_fb,
                                   int type, const void* val) {
+    if (!mrt_used) return 0;
     mrt_load();
     if (buffer != 0x1800) return 0;                /* only GL_COLOR */
     mrt_fbo* fb = mrt_fb_at(target_fb, 0);
@@ -1206,8 +1217,9 @@ static int mrt_clear_buffer_color(unsigned buffer, int drawbuffer, unsigned targ
 
 /* clear hook entry points invoked from glx_shim wrapped GL clears */
 static void mrt_gl_clear_hook_impl(unsigned mask, void (*real_clear)(unsigned)) {
-    mrt_load();
     if (real_clear) real_clear(mask);
+    if (!mrt_used) return;
+    mrt_load();
     if (!(mask & 0x00004000)) return;              /* GL_COLOR_BUFFER_BIT */
     int drawfb = 0;
     if (MR.geti) MR.geti(0x8CA6, &drawfb);
@@ -1245,10 +1257,10 @@ static void mrt_gl_clear_hook_impl(unsigned mask, void (*real_clear)(unsigned)) 
 
 
 static void mrt_prepare_main(void) {
+    if (!mrt_used) return;
     mrt_load();
     if (!G_mali || !MR.geti || !MR.bindimg) return;
-    int prog = 0;
-    MR.geti(0x8B8D, &prog);
+    int prog = (int)glx_cur_prog;
     if (prog <= 0) return;
     mrt_prog* pe = mrt_prog_at((unsigned)prog, 0);
     if (!pe || !pe->inject) return;

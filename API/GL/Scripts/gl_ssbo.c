@@ -5,11 +5,13 @@
  * Emulation for "readonly" scalar-array blocks (float[] / uint[] / int[]) in VERTEX shaders:
  *
  *   layout(binding = N, std430) restrict readonly buffer _pos { float pos[]; };
- *       -> layout(binding = U) uniform highp usampler2D xs_pos_t;  + accessor xs_pos(int|uint)
+ *       -> layout(binding = U) uniform highp usamplerBuffer xs_pos_N_t; + base uniform + accessor xs_pos(int|uint)
  *   pos[expr]  ->  xs_pos(expr)
  *
- * The SSBO content is copied (GPU side, via PIXEL_UNPACK_BUFFER) into an R32UI texture, 4096 texels wide,
- * on every glBindBufferBase/Range(GL_SHADER_STORAGE_BUFFER, N, buf). Float/int are bit-reinterpreted.
+ * At draw time the bound buffer is attached to a GL_TEXTURE_BUFFER with GL_R32UI (via glTexBuffer) on
+ * a reserved texture unit; no CPU/GPU copies are needed. A per-program base-offset uniform handles
+ * glBindBufferRange offsets (texture-buffer range alignment is 64 bytes, SSBO ranges are often less
+ * aligned). Float/int are bit-reinterpreted with uintBitsToFloat/int casts.
  * Texture unit U = (min(MAX_VERTEX_TEXTURE_IMAGE_UNITS,16) - 1) - N, i.e. 15..8, fixed via layout(binding).
  * Compute / fragment shaders keep using the native SSBO.
  *
@@ -26,27 +28,107 @@ static unsigned xs_mask;                 /* slots rewritten in at least one vert
 #define SSBO_MAX_SLOTS 8
 #endif
 
-static unsigned xs_tex[SSBO_MAX_SLOTS];
-static int      xs_rows[SSBO_MAX_SLOTS];
 static unsigned xs_cur_buf[SSBO_MAX_SLOTS];
 static long     xs_cur_off[SSBO_MAX_SLOTS], xs_cur_sz[SSBO_MAX_SLOTS];
 
-/* sampler uniform name -> texture unit (bound explicitly after link/use) */
+/* Buffer textures (GL_TEXTURE_BUFFER) cached per buffer object. Blender cycles
+ * many buffers through the same vertex SSBO bindings every draw; a per-slot
+ * texture would call glTexBuffer each switch. */
+#define XS_BUF_TEX 0x8C2A
+#define XS_R32UI   0x8236
+#define XS_BTEX_MAX 256
+typedef struct {
+    unsigned buf, tex, last_use, pin;
+    unsigned char used, attached;
+} xs_btex_ent;
+static xs_btex_ent xs_btex[XS_BTEX_MAX];
+static unsigned xs_btex_hint[256];
+static unsigned xs_btex_clock, xs_btex_pin_gen;
+static unsigned xs_slot_cur_tex[SSBO_MAX_SLOTS];    /* texture currently bound on slot unit */
+
+/* Active texture shadow (shared with glBindTextures/img helpers). */
+static unsigned xs_active_tex = 0x84C0;
+static int xs_state_inited;
+static void xs_state_init(void) {
+    if (xs_state_inited) return;
+    int v = 0x84C0;
+    RP(glGetIntegerv, F_geti)(0x84E0, &v);
+    xs_active_tex = (unsigned)v;
+    xs_state_inited = 1;
+}
+static void xs_state_set_active(unsigned tex) {
+    if (xs_state_inited) xs_active_tex = tex;
+}
+static unsigned xs_state_active(void) {
+    if (!xs_state_inited) xs_state_init();
+    return xs_active_tex;
+}
+
+/* sampler/base uniform names -> texture unit and binding index */
 static int xs_unit(int bind);
-static char xs_tu_nm[256][48];
-static int  xs_tu_unit[256], xs_tu_n;
+static char xs_tu_nm[256][96];
+static char xs_tu_base[256][96];
+static int  xs_tu_unit[256], xs_tu_bind[256], xs_tu_n;
 static unsigned char xs_prog_done[4096];
 static unsigned char xs_prog_use[4096];
+static unsigned xs_prog_slots[4096];
+static unsigned xs_cur_slot_mask;
 static int xs_cur_has_ssbo;
 
+/* Per-program base-offset uniform locations (lazily built at first use). */
+typedef struct { int loc; int slot; int last; } xs_base_ent;
+typedef struct { xs_base_ent* u; int n, cap; } xs_base_prog;
+static xs_base_prog* xs_bprogs;
+static unsigned xs_bprog_cap;
+static xs_base_prog* xs_bprog_at(unsigned id, int create) {
+    if (id == 0 || id >= (1u << 20)) return NULL;
+    if (id >= xs_bprog_cap) {
+        if (!create) return NULL;
+        unsigned nc = xs_bprog_cap ? xs_bprog_cap : 64;
+        while (nc <= id) nc *= 2;
+        xs_base_prog* np = realloc(xs_bprogs, (size_t)nc * sizeof *np);
+        if (!np) return NULL;
+        memset(np + xs_bprog_cap, 0, (size_t)(nc - xs_bprog_cap) * sizeof *np);
+        xs_bprogs = np; xs_bprog_cap = nc;
+    }
+    return &xs_bprogs[id];
+}
+static void xs_base_clear(unsigned prog) {
+    xs_base_prog* P = xs_bprog_at(prog, 0);
+    if (P) P->n = 0;
+}
+static void xs_base_add(unsigned prog, int loc, int slot) {
+    xs_base_prog* P = xs_bprog_at(prog, 1);
+    if (!P) return;
+    for (int i = 0; i < P->n; i++) if (P->u[i].loc == loc) return;
+    if (P->n >= P->cap) {
+        int nc = P->cap ? P->cap * 2 : 8;
+        xs_base_ent* nu = realloc(P->u, (size_t)nc * sizeof *nu);
+        if (!nu) return;
+        P->u = nu; P->cap = nc;
+    }
+    P->u[P->n].loc = loc;
+    P->u[P->n].slot = slot;
+    P->u[P->n].last = 0x7fffffff;
+    P->n++;
+}
+
 static void xs_tu_add(const char* nm, int bind) {
-    char key[80];
+    char key[96], bkey[96];
     snprintf(key, sizeof key, "xs_%s_%d_t", nm, bind);
+    snprintf(bkey, sizeof bkey, "xs_%s_%d_base", nm, bind);
     for (int i = 0; i < xs_tu_n; i++)
-        if (!strcmp(xs_tu_nm[i], key)) { xs_tu_unit[i] = xs_unit(bind); return; }
+        if (!strcmp(xs_tu_nm[i], key)) {
+            xs_tu_unit[i] = xs_unit(bind); xs_tu_bind[i] = bind;
+            snprintf(xs_tu_base[i], sizeof xs_tu_base[i], "%s", bkey);
+            return;
+        }
     if (xs_tu_n < 256) {
         snprintf(xs_tu_nm[xs_tu_n], sizeof xs_tu_nm[xs_tu_n], "%s", key);
-        xs_tu_unit[xs_tu_n++] = xs_unit(bind);
+        snprintf(xs_tu_base[xs_tu_n], sizeof xs_tu_base[xs_tu_n], "%s", bkey);
+        xs_tu_unit[xs_tu_n] = xs_unit(bind);
+        xs_tu_bind[xs_tu_n] = bind;
+        xs_tu_n++;
     }
 }
 
@@ -521,16 +603,17 @@ static int xs_find(const char* s, size_t n, size_t from, size_t* ds, size_t* de,
 
 static int xs_decl(char* o, size_t cap, int bind, const char* nm, int kind) {
     xs_tu_add(nm, bind);
-    char un[80];
+    char un[128], bn[128];
     snprintf(un, sizeof un, "xs_%s_%d_t", nm, bind);
+    snprintf(bn, sizeof bn, "xs_%s_%d_base", nm, bind);
     const char* ty = kind == 1 ? "float" : kind == 2 ? "uint" : kind == 6 ? "bool" : "int";
     const char* cv = kind == 1 ? "uintBitsToFloat" : kind == 2 ? "uint" : kind == 6 ? "bool" : "int";
     return snprintf(o, cap,
-        "layout(binding = %d) uniform highp usampler2D %s; "
-        "uint xs_%s_r(int i){ return texelFetch(%s, ivec2(i & 4095, i >> 12), 0).r; } "
+        "layout(binding = %d) uniform highp usamplerBuffer %s; uniform highp int %s; "
+        "uint xs_%s_r(int i){ return texelFetch(%s, i + %s).r; } "
         "%s xs_%s(int i){ return %s(xs_%s_r(i)); } "
         "%s xs_%s(uint i){ return xs_%s(int(i)); }",
-        xs_unit(bind), un, nm, un, ty, nm, cv, nm, ty, nm, nm);
+        xs_unit(bind), un, bn, nm, un, bn, ty, nm, cv, nm, ty, nm, nm);
 }
 
 static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, int mat) {
@@ -544,14 +627,15 @@ static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, 
         const char* p = base == 'f' ? "vec" : base == 'i' ? "ivec" : "uvec";
         snprintf(ty, sizeof ty, "%s%d", p, cnt);
     }
-    char un[80];
+    char un[128], bn[128];
     snprintf(un, sizeof un, "xs_%s_%d_t", nm, bind);
-    char t[448];
+    snprintf(bn, sizeof bn, "xs_%s_%d_base", nm, bind);
+    char t[640];
     int l = snprintf(t, sizeof t,
-        "layout(binding = %d) uniform highp usampler2D %s; "
-        "uint xs_%s_r(int i){ return texelFetch(%s, ivec2(i & 4095, i >> 12), 0).r; } "
+        "layout(binding = %d) uniform highp usamplerBuffer %s; uniform highp int %s; "
+        "uint xs_%s_r(int i){ return texelFetch(%s, i + %s).r; } "
         "%s xs_%s(int i){ int xs_b = i * %d; return %s(",
-        xs_unit(bind), un, nm, un, ty, nm, cnt, ty);
+        xs_unit(bind), un, bn, nm, un, bn, ty, nm, cnt, ty);
     sb_put(b, t, (size_t)l);
     for (int q = 0; q < cnt; q++) {
         if (base == 'f')
@@ -570,14 +654,15 @@ static void xs_decl_agg(gl_sb* b, int bind, const char* nm, char base, int cnt, 
 
 static void xs_decl_struct(gl_sb* b, int bind, const char* nm, const xs_st* st) {
     xs_tu_add(nm, bind);
-    char un[80];
+    char un[128], bn[128];
     snprintf(un, sizeof un, "xs_%s_%d_t", nm, bind);
-    char t[704];
+    snprintf(bn, sizeof bn, "xs_%s_%d_base", nm, bind);
+    char t[896];
     int l = snprintf(t, sizeof t,
-        "layout(binding = %d) uniform highp usampler2D %s; "
-        "uint xs_%s_r(int i){ return texelFetch(%s, ivec2(i & 4095, i >> 12), 0).r; } "
+        "layout(binding = %d) uniform highp usamplerBuffer %s; uniform highp int %s; "
+        "uint xs_%s_r(int i){ return texelFetch(%s, i + %s).r; } "
         "%s xs_%s(int xs_i){ int xs_b = xs_i * %d; %s xs_s; ",
-        xs_unit(bind), un, nm, un, st->name, nm, st->stride, st->name);
+        xs_unit(bind), un, bn, nm, un, bn, st->name, nm, st->stride, st->name);
     sb_put(b, t, (size_t)l);
     for (int k = 0; k < st->n; k++) {
         int ac = st->ac[k] ? st->ac[k] : 1;
@@ -775,7 +860,7 @@ static char* xs_rewrite(const char* src) {
         if (kind == 4) xs_decl_struct(&b, bind, nm, &st);
         else if (kind == 5) xs_decl_agg(&b, bind, nm, ebase, ecnt, emat);
         else {
-            char decl[768];
+            char decl[1280];
             int dl = xs_decl(decl, sizeof decl, bind, nm, kind);
             sb_put(&b, decl, (size_t)dl);
         }
@@ -799,7 +884,7 @@ static char* xs_rewrite(const char* src) {
         cur = b.p; s = cur; n = b.n;
         xs_mask |= 1u << bind;
         if (gl_emul_debug_enabled())
-            fprintf(stderr, "[ssbo] vertex block '%s' (binding %d) -> usampler2D, unit %d\n", nm, bind, xs_unit(bind));
+            fprintf(stderr, "[ssbo] vertex block '%s' (binding %d) -> usamplerBuffer, unit %d\n", nm, bind, xs_unit(bind));
     }
     return cur;
 }
@@ -807,12 +892,16 @@ static char* xs_rewrite(const char* src) {
 /* Bind our sampler uniforms explicitly: layout(binding=) is not necessarily
  * honored on every ES 3.2 driver. Called with the program current. */
 static void xs_bind_uniforms(unsigned prog) {
-    if (!prog) { xs_cur_has_ssbo = 0; return; }
+    if (!prog) { xs_cur_has_ssbo = 0; xs_cur_slot_mask = 0; return; }
     if (prog < 4096 && xs_prog_done[prog]) {
         xs_cur_has_ssbo = xs_prog_use[prog];
+        xs_cur_slot_mask = xs_prog_slots[prog];
         return;
     }
     int any = 0;
+    unsigned slots = 0;
+    if (prog < 4096 && !xs_prog_done[prog]) xs_base_clear(prog);
+    if (prog >= 4096) xs_base_clear(prog);
     if (xs_tu_n) {
         typedef int  (*X_gul)(unsigned, const char*);
         typedef void (*X_u1i)(int, int);
@@ -820,75 +909,163 @@ static void xs_bind_uniforms(unsigned prog) {
             int loc = RP(glGetUniformLocation, X_gul)(prog, xs_tu_nm[i]);
             if (loc >= 0) {
                 RP(glUniform1i, X_u1i)(loc, xs_tu_unit[i]);
+                int bloc = RP(glGetUniformLocation, X_gul)(prog, xs_tu_base[i]);
+                if (bloc >= 0 && xs_tu_bind[i] >= 0 && xs_tu_bind[i] < SSBO_MAX_SLOTS)
+                    xs_base_add(prog, bloc, xs_tu_bind[i]);
                 any = 1;
+                if (xs_tu_bind[i] >= 0 && xs_tu_bind[i] < SSBO_MAX_SLOTS)
+                    slots |= 1u << xs_tu_bind[i];
             }
         }
     }
     if (prog < 4096) {
         xs_prog_done[prog] = 1;
         xs_prog_use[prog] = (unsigned char)any;
+        xs_prog_slots[prog] = slots;
     }
     xs_cur_has_ssbo = any;
+    xs_cur_slot_mask = slots;
 }
 
 static void xs_reset_program(unsigned prog) {
-    if (prog < 4096) { xs_prog_done[prog] = 0; xs_prog_use[prog] = 0; }
-}
-
-/* ---- runtime: copy the SSBO range into the slot's texture ---- */
-static void xs_sync(unsigned idx, unsigned buf, long off, long size) {
-    if (!buf || idx >= SSBO_MAX_SLOTS || !((xs_mask >> idx) & 1)) return;
-    static const unsigned pn[4] = { 0x0CF2, 0x0CF3, 0x0CF4, 0x0CF5 };
-    int ub = 0, at = 0, bsz = 0, mx = 4096, sv[4], i;
-
-    RP(glGetIntegerv, F_geti)(0x88EF, &ub);                      /* PIXEL_UNPACK_BUFFER_BINDING */
-    RP(glBindBuffer, F_uiui)(0x88EC, buf);
-    RP(glGetBufferParameteriv, XS_gbp)(0x88EC, 0x8764, &bsz);    /* BUFFER_SIZE */
-    if (size < 0) size = bsz - off;
-    long cnt = size / 4;
-    if (off < 0 || (off & 3) || cnt <= 0) { RP(glBindBuffer, F_uiui)(0x88EC, (unsigned)ub); return; }
-    RP(glGetIntegerv, F_geti)(0x0D33, &mx);                      /* MAX_TEXTURE_SIZE */
-    int rows = (int)((cnt + XS_W - 1) / XS_W);
-    if (rows > mx) { rows = mx; cnt = (long)rows * XS_W; }
-
-    RP(glMemoryBarrier, F_ui)(0x2000 | 0x0200 | 0x0080);         /* SSBO | BUFFER_UPDATE | PIXEL_BUFFER */
-    RP(glGetIntegerv, F_geti)(0x84E0, &at);                      /* ACTIVE_TEXTURE */
-    for (i = 0; i < 4; i++) { RP(glGetIntegerv, F_geti)(pn[i], &sv[i]); RP(glPixelStorei, F_pstore)(pn[i], i == 3 ? 4 : 0); }
-
-    RP(glActiveTexture, F_ui)(0x84C0 + (unsigned)xs_unit((int)idx));
-    if (!xs_tex[idx]) RP(glGenTextures, F_gentex)(1, &xs_tex[idx]);
-    RP(glBindTexture, F_uiui)(0x0DE1, xs_tex[idx]);
-    if (rows > xs_rows[idx]) {
-        RP(glBindBuffer, F_uiui)(0x88EC, 0);                     /* NULL data, not a PBO offset */
-        RP(glTexParameteri, F_da)(0x0DE1, 0x2801, 0x2600);
-        RP(glTexParameteri, F_da)(0x0DE1, 0x2800, 0x2600);
-        RP(glTexParameteri, F_da)(0x0DE1, 0x2802, 0x812F);
-        RP(glTexParameteri, F_da)(0x0DE1, 0x2803, 0x812F);
-        RP(glTexImage2D, F_teximg)(0x0DE1, 0, 0x8236, XS_W, rows, 0, 0x8D94, 0x1405, NULL);   /* R32UI */
-        RP(glBindBuffer, F_uiui)(0x88EC, buf);
-        xs_rows[idx] = rows;
+    if (prog < 4096) {
+        xs_prog_done[prog] = 0; xs_prog_use[prog] = 0; xs_prog_slots[prog] = 0;
     }
-    long fr = cnt / XS_W, rem = cnt - fr * XS_W;
-    if (fr > 0)
-        RP(glTexSubImage2D, F_teximg)(0x0DE1, 0, 0, 0, XS_W, (int)fr, 0x8D94, 0x1405, (const void*)(uintptr_t)off);
-    if (rem > 0)
-        RP(glTexSubImage2D, F_teximg)(0x0DE1, 0, 0, (int)fr, (int)rem, 1, 0x8D94, 0x1405,
-                                      (const void*)(uintptr_t)(off + fr * XS_W * 4));
-
-    /* Keep our texture bound on its reserved unit so the rewritten sampler
-     * accessors actually sample it at draw time. */
-    RP(glBindTexture, F_uiui)(0x0DE1, xs_tex[idx]);
-    RP(glActiveTexture, F_ui)((unsigned)at);
-    for (i = 0; i < 4; i++) RP(glPixelStorei, F_pstore)(pn[i], sv[i]);
-    RP(glBindBuffer, F_uiui)(0x88EC, (unsigned)ub);
+    xs_base_clear(prog);
 }
 
-static void xs_sync_all(void) {
-    const char* e = getenv("GLX_NO_XS_SYNC"); if (e && e[0] && e[0] != '0') return;
-    if (!xs_cur_has_ssbo) return;
+static void xs_apply_bases(unsigned prog) {
+    xs_base_prog* P = xs_bprog_at(prog, 0);
+    if (!P || P->n <= 0) return;
+    typedef void (*X_u1i)(int, int);
+    for (int i = 0; i < P->n; i++) {
+        int slot = P->u[i].slot;
+        if (slot < 0 || slot >= SSBO_MAX_SLOTS) continue;
+        long off = xs_cur_off[slot];
+        if (off < 0 || (off & 3)) continue;
+        int val = (int)(off / 4);
+        if (P->u[i].last != val) {
+            RP(glUniform1i, X_u1i)(P->u[i].loc, val);
+            P->u[i].last = val;
+        }
+    }
+}
+
+static unsigned xs_btex_hash(unsigned buf) {
+    return (buf * 2654435761u) >> 24;
+}
+static xs_btex_ent* xs_btex_get(unsigned buf, unsigned pin) {
+    unsigned h = xs_btex_hash(buf) & 255u;
+    unsigned hi = xs_btex_hint[h];
+    if (hi && hi <= XS_BTEX_MAX) {
+        xs_btex_ent* e = &xs_btex[hi - 1];
+        if (e->used && e->buf == buf) {
+            e->last_use = ++xs_btex_clock; e->pin = pin;
+            return e;
+        }
+    }
+    for (unsigned i = 0; i < XS_BTEX_MAX; i++) {
+        xs_btex_ent* e = &xs_btex[i];
+        if (e->used && e->buf == buf) {
+            xs_btex_hint[h] = i + 1;
+            e->last_use = ++xs_btex_clock; e->pin = pin;
+            return e;
+        }
+    }
+    int idx = -1;
+    for (unsigned i = 0; i < XS_BTEX_MAX; i++)
+        if (!xs_btex[i].used) { idx = (int)i; break; }
+    if (idx < 0) {
+        unsigned best = 0xffffffffu;
+        for (unsigned i = 0; i < XS_BTEX_MAX; i++)
+            if (xs_btex[i].used && xs_btex[i].pin != pin && xs_btex[i].last_use < best) {
+                best = xs_btex[i].last_use; idx = (int)i;
+            }
+    }
+    if (idx < 0) return NULL;
+    xs_btex_ent* e = &xs_btex[idx];
+    if (e->used) {
+        unsigned oldtex = e->tex;
+        for (unsigned j = 0; j < SSBO_MAX_SLOTS; j++)
+            if (xs_slot_cur_tex[j] == oldtex) xs_slot_cur_tex[j] = 0;
+    } else {
+        memset(e, 0, sizeof *e);
+    }
+    e->used = 1; e->buf = buf; e->attached = 0;
+    e->last_use = ++xs_btex_clock; e->pin = pin;
+    xs_btex_hint[h] = (unsigned)idx + 1;
+    return e;
+}
+
+static void xs_forget_buffers(int n, const unsigned* ids) {
+    if (!ids || n <= 0) return;
     for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++)
-        if (xs_cur_buf[i] && ((xs_mask >> i) & 1u))
-            xs_sync(i, xs_cur_buf[i], xs_cur_off[i], xs_cur_sz[i]);
+        for (int k = 0; k < n; k++)
+            if (xs_cur_buf[i] && xs_cur_buf[i] == ids[k]) xs_cur_buf[i] = 0;
+    for (unsigned i = 0; i < XS_BTEX_MAX; i++) {
+        xs_btex_ent* e = &xs_btex[i];
+        if (!e->used) continue;
+        for (int k = 0; k < n; k++) {
+            if (e->buf != ids[k]) continue;
+            if (e->tex) {
+                unsigned t = e->tex;
+                for (unsigned j = 0; j < SSBO_MAX_SLOTS; j++)
+                    if (xs_slot_cur_tex[j] == t) xs_slot_cur_tex[j] = 0;
+                typedef void (*X_deltex)(int, const unsigned*);
+                RP(glDeleteTextures, X_deltex)(1, &t);
+            }
+            memset(e, 0, sizeof *e);
+            break;
+        }
+    }
+}
+
+/* Attach bound SSBO buffers as buffer textures and set range base uniforms. */
+static void xs_bind_textures(void) {
+    if (!xs_cur_has_ssbo) return;
+    unsigned active = xs_mask & xs_cur_slot_mask;
+    if (active) {
+        if (++xs_btex_pin_gen == 0) xs_btex_pin_gen = 1;
+        unsigned pin = xs_btex_pin_gen;
+        unsigned at0 = xs_state_active();
+        unsigned at = at0;
+        for (unsigned m = active; m; m &= m - 1u) {
+            unsigned i = (unsigned)__builtin_ctz(m);
+            unsigned buf = xs_cur_buf[i];
+            unsigned unit = (unsigned)xs_unit((int)i);
+            unsigned u = 0x84C0u + unit;
+            if (!buf) {
+                if (xs_slot_cur_tex[i]) {
+                    if (at != u) { RP(glActiveTexture, F_ui)(u); at = u; }
+                    RP(glBindTexture, F_uiui)(XS_BUF_TEX, 0);
+                    xs_slot_cur_tex[i] = 0;
+                }
+                continue;
+            }
+            xs_btex_ent* e = xs_btex_get(buf, pin);
+            if (!e) continue;
+            if (!e->attached) {
+                if (at != u) { RP(glActiveTexture, F_ui)(u); at = u; }
+                if (!e->tex) {
+                    RP(glGenTextures, F_gentex)(1, &e->tex);
+                    RP(glBindTexture, F_uiui)(XS_BUF_TEX, e->tex);
+                    RP(glTexParameteri, F_da)(XS_BUF_TEX, 0x2801, 0x2600); /* MIN_FILTER = NEAREST */
+                    RP(glTexParameteri, F_da)(XS_BUF_TEX, 0x2800, 0x2600); /* MAG_FILTER = NEAREST */
+                } else {
+                    RP(glBindTexture, F_uiui)(XS_BUF_TEX, e->tex);
+                }
+                RP(glTexBuffer, void (*)(unsigned, unsigned, unsigned))(XS_BUF_TEX, XS_R32UI, buf);
+                e->attached = 1;
+                xs_slot_cur_tex[i] = e->tex;
+            } else if (xs_slot_cur_tex[i] != e->tex) {
+                if (at != u) { RP(glActiveTexture, F_ui)(u); at = u; }
+                RP(glBindTexture, F_uiui)(XS_BUF_TEX, e->tex);
+                xs_slot_cur_tex[i] = e->tex;
+            }
+        }
+        if (at != at0) RP(glActiveTexture, F_ui)(at0);
+    }
+    xs_apply_bases(glx_cur_prog);
 }
 
 GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
@@ -896,8 +1073,9 @@ GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
         xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
     }
-    if (target == 0x92C0)                       /* ATOMIC_COUNTER_BUFFER -> emulated SSBO */
+    if (target == 0x92C0) {                     /* ATOMIC_COUNTER_BUFFER -> emulated SSBO */
         RP(glBindBufferBase, XS_bbb)(XS_SSBO, 54u + (idx & 15u), buf);
+    }
 }
 
 GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off, long size) {
@@ -905,6 +1083,7 @@ GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
         xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
     }
-    if (target == 0x92C0)
+    if (target == 0x92C0) {
         RP(glBindBufferRange, XS_bbr)(XS_SSBO, 54u + (idx & 15u), buf, off, size);
+    }
 }

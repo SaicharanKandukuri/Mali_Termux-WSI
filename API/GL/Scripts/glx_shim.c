@@ -108,6 +108,7 @@
 #define glShaderBinary glx_ovr_glShaderBinary
 #define glBindBuffer glx_ovr_glBindBuffer
 #define glBindFramebuffer glx_ovr_glBindFramebuffer
+#define glViewport glx_ovr_glViewport
 #define glDrawArraysInstanced     glx_ovr_glDrawArraysInstanced
 #define glDrawElementsInstanced   glx_ovr_glDrawElementsInstanced
 #define glDrawArraysIndirect      glx_ovr_glDrawArraysIndirect
@@ -119,6 +120,7 @@
 #include "libGLESv2_shim.c"
 
 #undef glBindFramebuffer
+#undef glViewport
 #undef glBindBuffer
 #undef glShaderBinary
 #undef glVertexPointer
@@ -334,6 +336,19 @@ static void glx_bd_mem_hook(unsigned tgt, long sz, const void* d, unsigned u) {
     ml_buffer("bufferdata", tgt, sz, u);
     if (glx_real_bd_mem) glx_real_bd_mem(tgt, sz, d, u);
 }
+
+/* Active texture shadow for glBindTextures/img helpers. */
+static void (*glx_real_active_tex)(unsigned);
+static void glx_active_tex_hook(unsigned tex) {
+    if (glx_real_active_tex) glx_real_active_tex(tex);
+    xs_state_set_active(tex);
+}
+/* Buffer deletions invalidate cached TEXTURE_BUFFER attachments. */
+static void (*glx_real_del_buf)(int, const unsigned*);
+static void glx_del_buf_hook(int n, const unsigned* ids) {
+    if (glx_real_del_buf) glx_real_del_buf(n, ids);
+    xs_forget_buffers(n, ids);
+}
 static void (*glx_real_ti3)(unsigned, int, int, int, int, int, int, unsigned, unsigned, const void*);
 static void glx_ti3_hook(unsigned t, int l, int ifmt, int w, int h, int d, int b, unsigned f, unsigned ty, const void* px) {
     typedef void (*TS_GI)(unsigned, int*);
@@ -461,6 +476,14 @@ static void glx_install_mem_hooks(void) {
     if (p_glBufferData && !glx_real_bd_mem) {
         *(void**)&glx_real_bd_mem = p_glBufferData;
         p_glBufferData = (void*)glx_bd_mem_hook;
+    }
+    if (p_glActiveTexture && !glx_real_active_tex) {
+        *(void**)&glx_real_active_tex = p_glActiveTexture;
+        p_glActiveTexture = (void*)glx_active_tex_hook;
+    }
+    if (p_glDeleteBuffers && !glx_real_del_buf) {
+        *(void**)&glx_real_del_buf = p_glDeleteBuffers;
+        p_glDeleteBuffers = (void*)glx_del_buf_hook;
     }
     if (p_glTexStorage3D && !glx_real_ts3_mem) {
         *(void**)&glx_real_ts3_mem = p_glTexStorage3D;

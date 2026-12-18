@@ -1778,4 +1778,27 @@ EXPORT void glGetIntegerv(unsigned pname, int* v) {
     real_glGetIntegerv(pname, v);
     if (pname == C_NUM_EXTENSIONS && v && norm16_needed()) *v += norm16_emulated() ? 2 : 1;
 }
+
+/* Lets egl_x11_shim.c's eglGetProcAddress return THESE wrappers (extension strings + norm16 emulation)
+ * instead of the raw driver entry points. Exporting a dedicated symbol also proves the loaded libGLESv2
+ * is this shim and not some unrelated libGLESv2. */
+EXPORT void* shim_gles_get_hook(const char* name) {
+    static const struct { const char* n; void* f; } hooks[] = {
+        { "glGetString",           (void*)glGetString },
+        { "glGetStringi",          (void*)glGetStringi },
+        { "glGetIntegerv",         (void*)glGetIntegerv },
+        { "glTexImage2D",          (void*)glTexImage2D },
+        { "glTexSubImage2D",       (void*)glTexSubImage2D },
+        { "glTexImage3D",          (void*)glTexImage3D },
+        { "glTexSubImage3D",       (void*)glTexSubImage3D },
+        { "glTexStorage2D",        (void*)glTexStorage2D },
+        { "glTexStorage3D",        (void*)glTexStorage3D },
+        { "glRenderbufferStorage", (void*)glRenderbufferStorage },
+        { "glReadPixels",          (void*)glReadPixels },
+    };
+    if (!name) return NULL;
+    for (unsigned i = 0; i < sizeof hooks / sizeof hooks[0]; i++)
+        if (!strcmp(name, hooks[i].n)) return hooks[i].f;
+    return NULL;
+}
 #endif /* GLX_SHIM_BUILD */

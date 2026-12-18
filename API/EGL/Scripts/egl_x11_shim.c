@@ -4125,6 +4125,18 @@ static void* gles_shim_sym(const char* n) {
     }
     return h ? dlsym(h, n) : NULL;
 }
+
+/* GL entry points that libGLESv2_shim.c overrides (extension strings, norm16 emulation).
+ * NULL if the loaded libGLESv2 is not our shim (no shim_gles_get_hook) -> caller keeps the old path. */
+static void* gles_shim_hook(const char* n) {
+    static void* (*res)(const char*);
+    static int tried;
+    if (!tried) {
+        *(void**)&res = gles_shim_sym("shim_gles_get_hook");
+        tried = 1;
+    }
+    return res ? res(n) : NULL;
+}
   
 /* ---------- eglGetProcAddress ---------- */
 #define PA(n) { #n, (void*)n }
@@ -4160,6 +4172,14 @@ EXPORT void* eglGetProcAddress(const char* name) {
         { "glBindFramebufferOES", (void*)shim_glBindFramebuffer },
     };
     if (!name) return NULL;
+
+    /* 0. GLES mode: functions overridden by libGLESv2_shim.c must come from the shim, otherwise
+     *    loaders that use eglGetProcAddress (glad, epoxy, SDL...) see only the driver's extensions
+     *    and the raw, non-emulated texture/readback paths. glShaderSource stays on its own path. */
+    if (!gl_sym_active() && name[0] == 'g' && name[1] == 'l') {
+        void* h = gles_shim_hook(name);
+        if (h) return h;
+    }
 
     /* 1. Shader / string hooks */
     if (!strcmp(name, "glShaderSource") || !strcmp(name, "glGetString") ||

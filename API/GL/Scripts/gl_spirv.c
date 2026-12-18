@@ -319,6 +319,107 @@ static char* spv_prepare_source(const char* src, size_t n, int* need_bi, int* ne
     if (mapped) { free(o.p); return mapped; }
     return o.p;
 }
+/* SPIRV-Cross 0.68 maps sampler1DArray to sampler2DArray (matching the
+ * shim's 1D_ARRAY -> 2D_ARRAY texture mapping) and correctly pads texelFetch/
+ * texture coordinates, but its OpImageQuerySizeLod lowering for 1D arrays is
+ * wrong: it emits `textureSize(s, lod).x` for the whole ivec2 result and then
+ * appends the original swizzle, producing `.x.x` / `.x.y` (not valid ESSL) or
+ * a scalar where an ivec2 was expected.  For a mapped sampler2DArray,
+ * textureSize returns ivec3(width, 1, layers), so rewrite those patterns to
+ * use width=.x and layers=.z. */
+static int spv_collect_1darray_names(const char* raw, char names[][48], int max) {
+    static const char* types[] = { "usampler1DArray", "isampler1DArray", "sampler1DArray" };
+    int nn = 0;
+    if (!raw) return 0;
+    size_t n = strlen(raw);
+    for (int t = 0; t < 3; t++) {
+        size_t tl = strlen(types[t]);
+        for (size_t i = 0; i + tl <= n; i++) {
+            if (memcmp(raw + i, types[t], tl)) continue;
+            if (i && spv_idch_c(raw[i - 1])) continue;
+            if (i + tl < n && spv_idch_c(raw[i + tl])) continue;
+            size_t j = i + tl;
+            while (j < n && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r')) j++;
+            size_t b = j;
+            while (j < n && spv_idch_c(raw[j])) j++;
+            size_t l = j - b;
+            if (l && l < 48) {
+                int dup = 0;
+                for (int k = 0; k < nn; k++)
+                    if (strlen(names[k]) == l && !memcmp(names[k], raw + b, l)) { dup = 1; break; }
+                if (!dup && nn < max) {
+                    memcpy(names[nn], raw + b, l);
+                    names[nn][l] = 0;
+                    nn++;
+                }
+            }
+            i = j;
+        }
+    }
+    return nn;
+}
+static char* spv_fix_1darray_texsize(const char* es, const char* raw) {
+    if (!es || !raw || !strstr(raw, "sampler1DArray")) return NULL;
+    char names[64][48];
+    int nn = spv_collect_1darray_names(raw, names, 64);
+    if (!nn) return NULL;
+    gl_sb o = {0};
+    size_t n = strlen(es), last = 0;
+    for (size_t i = 0; i + 11 <= n; ) {
+        if (memcmp(es + i, "textureSize", 11) || (i && spv_idch_c(es[i - 1])) ||
+            (i + 11 < n && spv_idch_c(es[i + 11]))) { i++; continue; }
+        size_t j = i + 11;
+        while (j < n && (es[j] == ' ' || es[j] == '\t')) j++;
+        if (j >= n || es[j] != '(') { i = j; continue; }
+        int depth = 0; size_t close = 0;
+        for (size_t p = j; p < n; p++) {
+            if (es[p] == '(') depth++;
+            else if (es[p] == ')') { if (--depth == 0) { close = p; break; } }
+        }
+        if (!close) { i++; continue; }
+        size_t ab = j + 1;
+        while (ab < n && (es[ab] == ' ' || es[ab] == '\t')) ab++;
+        size_t ae = ab;
+        while (ae < n && spv_idch_c(es[ae])) ae++;
+        int hit = 0;
+        for (int k = 0; k < nn; k++) {
+            size_t al = ae - ab;
+            if (al == strlen(names[k]) && !memcmp(names[k], es + ab, al)) { hit = 1; break; }
+        }
+        if (!hit) { i = close + 1; continue; }
+        size_t p = close + 1;
+        if (p + 1 < n && es[p] == '.' && es[p + 1] == 'x') {
+            size_t q = p + 2;
+            if (q < n && es[q] == '.') {
+                size_t sw = q + 1, swe = sw;
+                while (swe < n && (es[swe] == 'x' || es[swe] == 'y' || es[swe] == 'z' || es[swe] == 'w')) swe++;
+                int ok = swe > sw;
+                for (size_t k = sw; ok && k < swe; k++)
+                    if (es[k] != 'x' && es[k] != 'y') ok = 0;
+                if (ok) {
+                    sb_put(&o, es + last, close + 1 - last);
+                    sb_put(&o, ".", 1);
+                    for (size_t k = sw; k < swe; k++) sb_put(&o, es[k] == 'x' ? "x" : "z", 1);
+                    last = swe;
+                    i = swe;
+                    continue;
+                }
+            } else if (q >= n || !spv_idch_c(es[q])) {
+                /* Whole ivec2 result (no original swizzle): (width, layers). */
+                sb_put(&o, es + last, close + 1 - last);
+                sb_put(&o, ".xz", 3);
+                last = q;
+                i = q;
+                continue;
+            }
+        }
+        i = close + 1;
+    }
+    if (o.n == 0 && last == 0) { free(o.p); return NULL; }
+    sb_put(&o, es + last, n - last);
+    return o.p;
+}
+
 /* SPIRV-Cross emits const arrays as e.g. `const float a[16] = float[1](...)`;
  * Mali requires the constructor dimension to match the declared size. */
 static char* spv_fix_array_ctors(const char* src) {
@@ -547,6 +648,10 @@ static char* glsl_try_spirv_path(const char* src) {
             }
             fclose(cf);
         }
+        if (es) {
+            char* fx = spv_fix_1darray_texsize(es, src);
+            if (fx) { free(es); es = fx; }
+        }
     }
     double pf_b = 0.0, pf_c = 0.0;
     if (!es) {
@@ -628,6 +733,10 @@ static char* glsl_try_spirv_path(const char* src) {
         pf_d = pf_on() ? pf_now_ms() : 0.0;
         if (pf_on()) pf_cross_ms = pf_d - pf_o1;
         if (!es) { if (dbg) fprintf(stderr, "[spirv-src] cross failed: %s\n", err); return NULL; }
+        {
+            char* fx = spv_fix_1darray_texsize(es, src);
+            if (fx) { free(es); es = fx; }
+        }
         if (cross_path[0]) {
             size_t ln = strlen(es);
             if (ln < (1u << 28)) {
@@ -778,11 +887,22 @@ static char* glsl_try_spirv_path(const char* src) {
     const char dsbdef[] = "#define out inout\n";
     size_t exl = dsb ? sizeof dsbext - 1 : 0;
     size_t dfl = dsb ? sizeof dsbdef - 1 : 0;
-    static const char cctail[] =
-        "\nuniform vec2 xl_clip;\n"
-        "void main(){xcc_();gl_Position.y*=1.0-2.0*xl_clip.x;"
-        "gl_Position.z+=xl_clip.y*(gl_Position.z-gl_Position.w);}\n";
-    size_t ccl = cc_wrap ? sizeof cctail - 1 : 0;
+    char cdinit[96] = {0};
+    if (cd_n > 0)
+        snprintf(cdinit, sizeof cdinit,
+                 "for(int cdi=0;cdi<%d;cdi++)vClipDistance_x[cdi]=1.0;", cd_n);
+    char cctail[384];
+    size_t ccl = 0;
+    if (cc_wrap) {
+        char tmp[256];
+        snprintf(tmp, sizeof tmp,
+                 "\nuniform vec2 xl_clip;\n"
+                 "void main(){%sxcc_();gl_Position.y*=1.0-2.0*xl_clip.x;"
+                 "gl_Position.z+=xl_clip.y*(gl_Position.z-gl_Position.w);}\n", cdinit);
+        ccl = strlen(tmp);
+        if (ccl >= sizeof cctail) ccl = sizeof cctail - 1;
+        memcpy(cctail, tmp, ccl);
+    }
     size_t extra = (dsb ? 4096 : 0) + ccl;
     char* out = malloc(pl + en + bn + exl + dfl + extra + 64);
     if (!out) { free(body); free(ext.p); return NULL; }

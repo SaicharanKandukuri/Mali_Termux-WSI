@@ -392,6 +392,8 @@ static int mrt_shader_prepare_source(unsigned sh, const char* src, char** out);
 static void mrt_link_program(unsigned prog);
 static void mrt_program_deleted(unsigned prog);
 static void dsa_note(unsigned tex, unsigned tgt);
+GLC void glDrawArraysIndirect(unsigned mode, const void* ind);
+GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind);
 static int mrt_fbo_query_att(unsigned fb, unsigned att, unsigned pname, int* v);
 static void mrt_prepare_main(void);
 
@@ -6109,6 +6111,35 @@ static void bi_restore(const bi_sv* s) {
         DP(glBindVertexBuffer, M_bvb)(s->idx[k], s->buf[k], (long)s->off[k], s->st[k]);
 }
 
+/* Read baseInstance (and baseVertex for element draws) from an indirect command. */
+static int ind_get_bi_bv(int elements, const void* ind, unsigned* bi, unsigned* bv) {
+    if (bi) *bi = 0;
+    if (bv) *bv = 0;
+    if (!ind) return 0;
+    int n = elements ? 5 : 4;
+    unsigned cmd[5] = {0,0,0,0,0};
+    int ib = 0;
+    RP(glGetIntegerv, F_geti)(0x8F43, &ib);              /* DRAW_INDIRECT_BUFFER_BINDING */
+    if (ib) {
+        int cb = 0;
+        RP(glGetIntegerv, F_geti)(0x8F36, &cb);          /* COPY_READ_BUFFER */
+        RP(glBindBuffer, F_uiui)(0x8F36, (unsigned)ib);
+        const void* p = RP(glMapBufferRange, F_mapr)(0x8F36, (long)(uintptr_t)ind,
+                                                      (long)n * 4, 0x0001);
+        if (p) {
+            memcpy(cmd, p, (size_t)n * 4);
+            RP(glUnmapBuffer, F_unmap)(0x8F36);
+        }
+        RP(glBindBuffer, F_uiui)(0x8F36, (unsigned)cb);
+        if (!p) return 0;
+    } else {
+        memcpy(cmd, ind, (size_t)n * 4);
+    }
+    if (bi) *bi = elements ? cmd[4] : cmd[3];
+    if (bv) *bv = elements ? cmd[3] : 0;
+    return 1;
+}
+
 static void dx_drawdbg(const char* fn, int a, int b, int c);
 static void dx_drawdbg_post(void);
 GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, int inst, unsigned bi) {
@@ -6132,8 +6163,10 @@ GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned 
     img_prepare_draw();
     xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
+    xb_set("xl_BaseInstance", (int)bi);
     DP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst);
     { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
+    xb_set("xl_BaseInstance", 0);
     bi_restore(&s);
 }
 GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
@@ -6142,8 +6175,12 @@ GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count,
     img_prepare_draw();
     xs_sync_all();
     bi_sv s; bi_shift(bi, &s);
+    xb_set("xl_BaseInstance", (int)bi);
+    xb_set("xl_BaseVertex", bv);
     DP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv);
     { mrt_draw_call dc = { 5, mode, 0, count, inst, bv, type, idx }; mrt_extra_draw(&dc); }
+    xb_set("xl_BaseVertex", 0);
+    xb_set("xl_BaseInstance", 0);
     bi_restore(&s);
 }
 
@@ -6216,7 +6253,7 @@ GLC void glMultiDrawArraysIndirectCount(unsigned mode, const void* indirect, lon
     if (n > (unsigned)maxdraw) n = (unsigned)maxdraw;
     size_t st = stride ? (size_t)stride : 16;                    /* DrawArraysIndirectCommand */
     for (unsigned i = 0; i < n; i++)
-        RP(glDrawArraysIndirect, G46_dai)(mode, (const char*)indirect + (size_t)i * st);
+        glDrawArraysIndirect(mode, (const char*)indirect + (size_t)i * st);
 }
 
 GLC void glMultiDrawElementsIndirectCount(unsigned mode, unsigned type, const void* indirect,
@@ -6226,7 +6263,7 @@ GLC void glMultiDrawElementsIndirectCount(unsigned mode, unsigned type, const vo
     if (n > (unsigned)maxdraw) n = (unsigned)maxdraw;
     size_t st = stride ? (size_t)stride : 20;                    /* DrawElementsIndirectCommand */
     for (unsigned i = 0; i < n; i++)
-        RP(glDrawElementsIndirect, G46_dei)(mode, type, (const char*)indirect + (size_t)i * st);
+        glDrawElementsIndirect(mode, type, (const char*)indirect + (size_t)i * st);
 }
 
 /* ===== GL 4.5 ===== */
@@ -6997,7 +7034,7 @@ GLC void glMultiDrawArraysIndirect(unsigned mode, const void* indirect, int draw
     if (drawcount <= 0 || stride < 0) return;
     size_t st = stride ? (size_t)stride : 16;                    /* DrawArraysIndirectCommand */
     for (int i = 0; i < drawcount; i++)
-        RP(glDrawArraysIndirect, G46_dai)(mode, (const char*)indirect + (size_t)i * st);
+        glDrawArraysIndirect(mode, (const char*)indirect + (size_t)i * st);
 }
 GLC void glMultiDrawElementsIndirect(unsigned mode, unsigned type, const void* indirect,
                                      int drawcount, int stride) {
@@ -7005,7 +7042,7 @@ GLC void glMultiDrawElementsIndirect(unsigned mode, unsigned type, const void* i
     if (drawcount <= 0 || stride < 0) return;
     size_t st = stride ? (size_t)stride : 20;                    /* DrawElementsIndirectCommand */
     for (int i = 0; i < drawcount; i++)
-        RP(glDrawElementsIndirect, G46_dei)(mode, type, (const char*)indirect + (size_t)i * st);
+        glDrawElementsIndirect(mode, type, (const char*)indirect + (size_t)i * st);
 }
 
 /* ARB_indirect_parameters names (advertised in emu_arb3) -> the core 4.6 implementations */

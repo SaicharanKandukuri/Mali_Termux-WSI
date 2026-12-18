@@ -889,7 +889,6 @@ GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
     RP(glBindBufferBase, XS_bbb)(target, idx, buf);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
         xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
-        if (buf) xs_sync(idx, buf, 0, -1);
     }
     if (target == 0x92C0)                       /* ATOMIC_COUNTER_BUFFER -> emulated SSBO */
         RP(glBindBufferBase, XS_bbb)(XS_SSBO, 54u + (idx & 15u), buf);
@@ -899,7 +898,6 @@ GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off
     RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
         xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
-        if (buf) xs_sync(idx, buf, off, size);
     }
     if (target == 0x92C0)
         RP(glBindBufferRange, XS_bbr)(XS_SSBO, 54u + (idx & 15u), buf, off, size);

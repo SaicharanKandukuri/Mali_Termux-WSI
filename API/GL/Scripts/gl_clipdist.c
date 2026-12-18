@@ -173,6 +173,7 @@ GLC void glLinkProgram(unsigned prog) {
     cc_forget(prog);
     if (prog == cc_prog) cc_apply();
     dsb_on_link(prog);
+    xs_vp_program_linked(prog);
     if (pf_on()) fprintf(stderr, "[prof] L prog=%u tot=%.2f pre=%.2f drvlink=%.2f post=%.2f rss=%ld\n",
                          prog, pf_now_ms() - pf_l0, pf_l1 - pf_l0, pf_l2 - pf_l1, pf_now_ms() - pf_l2, pf_rss_kb());
 }

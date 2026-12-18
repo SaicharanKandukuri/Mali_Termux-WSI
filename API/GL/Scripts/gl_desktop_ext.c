@@ -27,7 +27,7 @@ GLC void glMultiDrawArrays(unsigned mode, const int* first, const int* count, in
     dx_drawdbg("MultiDrawArrays", (int)mode, n, 0);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     for (int i = 0; i < n; i++) if (count[i] > 0) {
         RP(glDrawArrays, F_da)(mode, first[i], count[i]);
         mrt_draw_call dc = { 0, mode, first[i], count[i], 0, 0, 0, NULL };
@@ -39,7 +39,7 @@ GLC void glMultiDrawElements(unsigned mode, const int* count, unsigned type, con
     dx_drawdbg("MultiDrawElements", (int)mode, n, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     for (int i = 0; i < n; i++) if (count[i] > 0) {
         RP(glDrawElements, F_de)(mode, count[i], type, idx[i]);
         mrt_draw_call dc = { 1, mode, 0, count[i], 0, 0, type, idx[i] };
@@ -490,7 +490,7 @@ GLC void glDrawArraysInstanced(unsigned mode, int first, int count, int inst) {
     dx_drawdbg("DrawArraysInstanced", (int)mode, count, inst);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     typedef void (*P)(unsigned, int, int, int);
     RP(glDrawArraysInstanced, P)(mode, first, count, inst);
     { mrt_draw_call dc = { 2, mode, first, count, inst, 0, 0, NULL }; mrt_extra_draw(&dc); }
@@ -500,7 +500,7 @@ GLC void glDrawElementsInstanced(unsigned mode, int count, unsigned type, const 
     dx_drawdbg("DrawElementsInstanced", (int)mode, count, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     typedef void (*P)(unsigned, int, unsigned, const void*, int);
     RP(glDrawElementsInstanced, P)(mode, count, type, idx, inst);
     { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
@@ -510,7 +510,7 @@ GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
     dx_drawdbg("DrawArraysIndirect", (int)mode, (int)(size_t)ind, 0);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     typedef void (*P)(unsigned, const void*);
     RP(glDrawArraysIndirect, P)(mode, ind);
     { mrt_draw_call dc = { 6, mode, 0, 0, 0, 0, 0, ind }; mrt_extra_draw(&dc); }
@@ -525,7 +525,7 @@ GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
     if (!noimg || !noimg[0] || noimg[0] == '0') img_prepare_draw();
     gl_erchk("prep-before-DrawElementsIndirect");
     gl_errclr();
-    xs_sync_all();
+    xs_bind_textures();
     gl_erchk("sync-before-DrawElementsIndirect");
     gl_errclr();
     unsigned bi = 0, bv = 0;
@@ -633,7 +633,7 @@ GLC void glDrawElementsBaseVertex(unsigned mode, int count, unsigned type, const
     dx_drawdbg("DrawElementsBaseVertex", (int)mode, count, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     xb_set("xl_BaseVertex", bv);
     typedef void (*P)(unsigned, int, unsigned, const void*, int);
     RP(glDrawElementsBaseVertex, P)(mode, count, type, idx, bv);
@@ -816,7 +816,7 @@ GLC void glDrawArrays(unsigned mode, int first, int count) {
     img_prepare_draw();
     gl_erchk("prep-before-DrawArrays");
     gl_errclr();
-    xs_sync_all();
+    xs_bind_textures();
     gl_erchk("sync-before-DrawArrays");
     gl_errclr();
     if (pm_mode != 0x1B02 && mode >= 4 && mode <= 6 && count >= 3 && dx_emulated()) {
@@ -838,7 +838,7 @@ GLC void glDrawElements(unsigned mode, int count, unsigned type, const void* ind
     img_prepare_draw();
     gl_erchk("prep-before-DrawElements");
     gl_errclr();
-    xs_sync_all();
+    xs_bind_textures();
     gl_erchk("sync-before-DrawElements");
     gl_errclr();
     int tb = type == 0x1401 ? 1 : type == 0x1403 ? 2 : type == 0x1405 ? 4 : 0;
@@ -870,7 +870,7 @@ GLC void glDispatchCompute(unsigned nx, unsigned ny, unsigned nz) {
     dx_drawdbg("DispatchCompute", (int)nx, (int)ny, (int)nz);
     gl_errclr();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     gl_erchk("prep-before-DispatchCompute");
     gl_errclr();
     RP(glDispatchCompute, void (*)(unsigned, unsigned, unsigned))(nx, ny, nz);
@@ -882,7 +882,7 @@ GLC void glDispatchCompute(unsigned nx, unsigned ny, unsigned nz) {
 GLC void glDispatchComputeIndirect(long ind) {
     dx_drawdbg("DispatchComputeIndirect", (int)ind, 0, 0);
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     RP(glDispatchComputeIndirect, void (*)(long))(ind);
 }
 

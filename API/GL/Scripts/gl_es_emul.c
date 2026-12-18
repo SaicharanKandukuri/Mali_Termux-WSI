@@ -396,6 +396,14 @@ GLC void glDrawArraysIndirect(unsigned mode, const void* ind);
 GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind);
 static int mrt_fbo_query_att(unsigned fb, unsigned att, unsigned pname, int* v);
 static void mrt_prepare_main(void);
+static unsigned glx_cur_prog;
+
+/* Viewport-index emulation (GL_ARB_viewport_array / EEVEE Next shadows). */
+static unsigned char xs_sh_vp[65536];
+static int gl_last_vpi;
+static void xs_vp_install(void);
+static void xs_vp_program_deleted(unsigned prog);
+static void xs_vp_program_linked(unsigned prog);
 
 #define BCDEC_IMPLEMENTATION
 #include "bcdec.h"
@@ -405,12 +413,16 @@ typedef void (*F_shsrc)(unsigned, int, const char* const*, const int*);
 
 /* ---------- Debug Logging Helper ---------- */
 static inline int gl_emul_debug_enabled(void) {
-    const char* env_gl = getenv("GL_DEBUG");
-    const char* env_mali = getenv("MALI_DEBUG");
-    const char* env_egl = getenv("EGL_DEBUG");
-    return (env_gl && env_gl[0] != '0') ||
-           (env_mali && env_mali[0] != '0') ||
-           (env_egl && env_egl[0] != '0');
+    static int c = -1;
+    if (c < 0) {
+        const char* env_gl = getenv("GL_DEBUG");
+        const char* env_mali = getenv("MALI_DEBUG");
+        const char* env_egl = getenv("EGL_DEBUG");
+        c = (env_gl && env_gl[0] != '0') ||
+            (env_mali && env_mali[0] != '0') ||
+            (env_egl && env_egl[0] != '0');
+    }
+    return c;
 }
 
 #include <dlfcn.h>
@@ -3840,8 +3852,65 @@ static char* gl_rewrite_atomic_counters(const char* b, size_t n, size_t* out_n) 
 
 static char* glsl_try_spirv_path(const char* src);
 
+/* Geometry shaders produced by Blender write gl_ViewportIndex per vertex before
+ * EmitVertex().  Mali ES has a single viewport, so turn that write into a filter
+ * checked against xs_vp_mask; the draw layer replays the draw once per unique
+ * viewport with the matching mask bit set. */
+static int xs_vp_is_decl(const char* src, size_t i) {
+    size_t q = i;
+    while (q > 0 && s1d_ws(src[q-1])) q--;
+    size_t e = q;
+    while (q > 0 && gl_idch(src[q-1])) q--;
+    size_t l = e - q;
+    if (l == 3 && !memcmp(src + q, "int", 3)) return 1;
+    if (l == 4 && (!memcmp(src + q, "uint", 4) || !memcmp(src + q, "bool", 4))) return 1;
+    if (l == 5 && !memcmp(src + q, "float", 5)) return 1;
+    return 0;
+}
+static int xs_vp_asgn_end(const char* src, size_t n, size_t i) {
+    if (i + 16 >= n || memcmp(src + i, "xs_ViewportIndex", 16) ||
+        (i && gl_idch(src[i-1])) || gl_idch(src[i+16])) return 0;
+    if (xs_vp_is_decl(src, i)) return 0;
+    size_t j = i + 16;
+    while (j < n && s1d_ws(src[j])) j++;
+    if (j >= n || src[j] != '=' || (j + 1 < n && src[j+1] == '=')) return 0;
+    size_t k = j + 1;
+    while (k < n && src[k] != ';') k++;
+    return k < n ? (int)k : 0;
+}
+static char* xs_vp_filter_source(const char* src) {
+    static const char chk[] =
+        " if(xs_ViewportIndex<0||xs_ViewportIndex>=16||"
+        "((xs_vp_mask>>uint(xs_ViewportIndex))&1u)==0u)return;";
+    size_t n = strlen(src), add = 0, cnt = 0;
+    for (size_t i = 0; i + 16 < n; i++) {
+        int e = xs_vp_asgn_end(src, n, i);
+        if (e > 0) { cnt++; i = (size_t)e; }
+    }
+    if (!cnt || n > (1u << 27)) return NULL;
+    add = cnt * (sizeof chk - 1);
+    char* out = malloc(n + add + 1);
+    if (!out) return NULL;
+    size_t on = 0;
+    for (size_t i = 0; i < n; ) {
+        int e = xs_vp_asgn_end(src, n, i);
+        if (e > 0) {
+            memcpy(out + on, src + i, (size_t)e - i + 1);
+            on += (size_t)e - i + 1;
+            memcpy(out + on, chk, sizeof chk - 1);
+            on += sizeof chk - 1;
+            i = (size_t)e + 1;
+            continue;
+        }
+        out[on++] = src[i++];
+    }
+    out[on] = 0;
+    return out;
+}
+
 static char* glsl_to_es(const char* src) {
     static int said; if (!said && gl_emul_debug_enabled()) { said = 1; fprintf(stderr, "[glsl] build: dsb-vertex-fix\n"); }
+    gl_last_vpi = 0;
     const char* v = strstr(src, "#version");
     const char* start = src;
     int ver = 110;
@@ -3854,6 +3923,7 @@ static char* glsl_to_es(const char* src) {
         start = eol + 1;
     }
     int legacy = ver < 130;
+    int is_gs = strstr(start, "GPU_GEOMETRY_SHADER") != NULL;
     if (!legacy) {
         char* spvout = glsl_try_spirv_path(src);
         if (spvout) return spvout;
@@ -4021,7 +4091,10 @@ static char* glsl_to_es(const char* src) {
         dsb = dsb_ok ? dsb_find(body, bn, dn0, dn1) : 0;
         gl_warn_unsupported(body, bn);
         has_vpi = gl_word(body, bn, "gl_ViewportIndex");
-        if (has_vpi) gl_rep_word(body, bn, "gl_ViewportIndex", "xs_ViewportIndex");
+        if (has_vpi) {
+            gl_last_vpi = 1;
+            gl_rep_word(body, bn, "gl_ViewportIndex", "xs_ViewportIndex");
+        }
         /* ARB_shader_draw_parameters -> uniforms */
         has_bi = gl_word(body, bn, "gl_BaseInstanceARB");
         has_bv = gl_word(body, bn, "gl_BaseVertexARB");
@@ -4079,7 +4152,7 @@ static char* glsl_to_es(const char* src) {
         if (has_bv) on += (size_t)sprintf(out + on, "uniform int xl_BaseVertex;\n");
         if (has_di) on += (size_t)sprintf(out + on, "const int xl_DrawID = 0;\n");
         if (has_fc) on += (size_t)sprintf(out + on, "layout(location = 0) out vec4 xl_FragColor;\n");
-        if (has_vpi) on += (size_t)sprintf(out + on, "int xs_ViewportIndex = 0;\n");
+        if (has_vpi) on += (size_t)sprintf(out + on, "int xs_ViewportIndex = 0;\nuniform uint xs_vp_mask;\n");
         if (dsb) on += (size_t)sprintf(out + on, "#define out inout\n");
         on += (size_t)sprintf(out + on, "#line 2\n");
     }
@@ -4141,6 +4214,10 @@ static char* glsl_to_es(const char* src) {
         snprintf(pre, sizeof pre, "out float vClipDistance_x[%d];", cd);
         snprintf(post, sizeof post, "for(int cdi=0;cdi<%d;cdi++)vClipDistance_x[cdi]=1.0;", cd);
         out = cd_inject(out, pre, post);
+    }
+    if (has_vpi && is_gs) {
+        char* vf = xs_vp_filter_source(out);
+        if (vf) { free(out); out = vf; }
     }
     free(hdr); free(body);
     return out;
@@ -4672,6 +4749,8 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
 
     gl_last_cd = 0;
     gl_last_dsb = 0;
+    gl_last_vpi = 0;
+    if (sh < sizeof xs_sh_vp) xs_sh_vp[sh] = 0;
     double pf_t0 = pf_on() ? pf_now_ms() : 0.0;
     pf_glslang_ms = pf_cross_ms = pf_post_ms = pf_prep_ms = pf_opt_ms = 0.0;
     pf_stage_kind = -1;
@@ -4702,6 +4781,7 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
 
     cd_note(sh, t ? gl_last_cd : 0);
     dsb_note(sh, t ? gl_last_dsb : 0);
+    if (sh < sizeof xs_sh_vp) xs_sh_vp[sh] = (unsigned char)(t && gl_last_vpi ? 1 : 0);
 
     const char* s = t ? t : j;
 
@@ -4751,6 +4831,7 @@ typedef struct {
 typedef struct { img_uni* u; int n, cap; } img_prog;
 static img_prog* img_progs;
 static unsigned img_prog_cap;
+static int img_any;
 
 typedef struct {
     unsigned tex, access, format;
@@ -4879,10 +4960,11 @@ static void img_program_linked(unsigned prog) {
         }
         P->n++;
     }
+    if (P->n > 0) img_any = 1;
 }
 
 static int img_try_uniform(unsigned prog, int loc, int count, const int* vals) {
-    if (loc < 0 || count <= 0 || !vals) return 0;
+    if (!img_any || loc < 0 || count <= 0 || !vals) return 0;
     img_prog* P = img_prog_at(prog, 0);
     if (!P || !P->n) return 0;
     int touched = 0;
@@ -4953,13 +5035,15 @@ static int img_fbo_atts(unsigned* out, int max) {
 static unsigned img_samp_bound_tex[64];
 static unsigned img_samp_bound_target[64];
 static void img_prepare_draw(void) {
-    if (dbg_env_on("GLX_NO_IMG_PREP")) return;
+    if (!img_any) return;
+    static int no_prep = -1;
+    if (no_prep < 0) no_prep = dbg_env_on("GLX_NO_IMG_PREP");
+    if (no_prep) return;
     static int ilog_on = -1;
     if (ilog_on < 0) { const char* e = getenv("GLX_IMGLOG"); ilog_on = e && e[0] && e[0] != '0'; }
-    int prog = 0;
-    RP(glGetIntegerv, F_geti)(0x8B8D, &prog);
-    if (prog <= 0) return;
-    img_prog* P = img_prog_at((unsigned)prog, 0);
+    unsigned prog = glx_cur_prog;
+    if (!prog) return;
+    img_prog* P = img_prog_at(prog, 0);
     if (!P || !P->n) return;
     typedef void (*F_bit)(unsigned, unsigned, int, unsigned char, int, unsigned, unsigned);
     static F_bit real;
@@ -4979,13 +5063,12 @@ static void img_prepare_draw(void) {
                     else if (want_tex) tv_sync_views_for(want_tex);
                 }
                 if (img_samp_bound_tex[phys] != want_tex || img_samp_bound_target[phys] != e->target) {
-                    int at = 0;
+                    unsigned at = xs_state_active();
                     int dbg = gl_erchk_on();
                     if (dbg) gl_errclr();
-                    RP(glGetIntegerv, F_geti)(0x84E0, &at);
                     RP(glActiveTexture, F_ui)(0x84C0 + (unsigned)phys);
                     RP(glBindTexture, F_uiui)(e->target, want_tex);
-                    RP(glActiveTexture, F_ui)((unsigned)at);
+                    RP(glActiveTexture, F_ui)(at);
                     if (dbg) { unsigned er = RP(glGetError, unsigned (*)(void))(); if (er) fprintf(stderr, "[errchk] img_samp phys=%d tgt=0x%x tex=%u base=%s err=0x%x\n", phys, e->target, want_tex, e->base, er); }
                     img_samp_bound_tex[phys] = want_tex;
                     img_samp_bound_target[phys] = e->target;
@@ -5077,15 +5160,13 @@ static void gl_texture_deleted_notify(unsigned tex) {
 
 
 GLC void glUniform1i(int loc, int v) {
-    int prog = 0;
-    RP(glGetIntegerv, F_geti)(0x8B8D, &prog);
-    if (prog > 0 && img_try_uniform((unsigned)prog, loc, 1, &v)) return;
+    unsigned prog = glx_cur_prog;
+    if (prog > 0 && img_try_uniform(prog, loc, 1, &v)) return;
     RP(glUniform1i, UD_i1)(loc, v);
 }
 GLC void glUniform1iv(int loc, int count, const int* v) {
-    int prog = 0;
-    RP(glGetIntegerv, F_geti)(0x8B8D, &prog);
-    if (prog > 0 && img_try_uniform((unsigned)prog, loc, count, v)) return;
+    unsigned prog = glx_cur_prog;
+    if (prog > 0 && img_try_uniform(prog, loc, count, v)) return;
     RP(glUniform1iv, void (*)(int, int, const int*))(loc, count, v);
 }
 GLC int glGetUniformLocation(unsigned prog, const char* name) {
@@ -5316,10 +5397,14 @@ GLC void glDeleteProgram(unsigned p) {
     img_program_deleted(p);
     cc_forget(p); dsb_on_delete(p);
     sh_life_program_deleted(p);
+    xs_vp_program_deleted(p);
     RP(glDeleteProgram, F_ui)(p);
 }
 GLC void glUseProgram(unsigned p) {
+    xs_vp_install();
+    if (p && p < 4096 && p == glx_cur_prog && xs_prog_done[p]) return;
     cc_prog = p; ad_install(); dl_install();
+    glx_cur_prog = p;
     RP(glUseProgram, F_ui)(p); dsb_on_use(p); cc_apply();
     if (p) ud_apply(p);
     xs_bind_uniforms(p);
@@ -6036,6 +6121,8 @@ GLC void glBindVertexBuffers(unsigned first, int count, const unsigned* b,
 
 static int tv_dbg_bindt_n;
 GLC void glBindTextures(unsigned first, int count, const unsigned* textures) {
+    unsigned old = xs_state_active();
+    unsigned cur = old;
     for (int i = 0; i < count; i++) {
         unsigned raw = textures ? textures[i] : 0, tex = raw;
         unsigned tgt = raw ? tv_texture_target(raw) : 0x0DE1;
@@ -6048,11 +6135,15 @@ GLC void glBindTextures(unsigned first, int count, const unsigned* textures) {
             orig = tex;
         }
         if (raw) dsa_note(raw, tgt);
-        RP(glActiveTexture, M_at)(0x84C0 + first + i);
+        unsigned unit = 0x84C0u + (unsigned)(first + i);
+        if (cur != unit) {
+            RP(glActiveTexture, M_at)(unit);
+            cur = unit;
+        }
         RP(glBindTexture, M_bt)(tgt, tex);
         if (tex) tv_apply_levels(tgt, orig, base, maxl);
     }
-    RP(glActiveTexture, M_at)(0x84C0);
+    if (cur != old) RP(glActiveTexture, M_at)(old);
 }
 
 GLC void glBindImageTextures(unsigned first, int count, const unsigned* textures) {
@@ -6143,7 +6234,7 @@ GLC void glEndTransformFeedback(void) {
 }
 
 GLC void glDrawTransformFeedback(unsigned mode, unsigned id) {
-    xs_sync_all();
+    xs_bind_textures();
     unsigned n = 0;
     if (id < TFO_MAX && tfo_q[id]) {
         RP(glGetQueryObjectuiv, N_gqo)(tfo_q[id], 0x8866, &n);
@@ -6153,12 +6244,12 @@ GLC void glDrawTransformFeedback(unsigned mode, unsigned id) {
 }
 
 GLC void glDrawTransformFeedbackStream(unsigned mode, unsigned id, unsigned stream) {
-    xs_sync_all();
+    xs_bind_textures();
     (void)stream; glDrawTransformFeedback(mode, id);
 }
 
 GLC void glDrawTransformFeedbackInstanced(unsigned mode, unsigned id, int inst) {
-    xs_sync_all();
+    xs_bind_textures();
     unsigned n = 0;
     if (id < TFO_MAX && tfo_q[id]) {
         RP(glGetQueryObjectuiv, N_gqo)(tfo_q[id], 0x8866, &n);
@@ -6259,10 +6350,10 @@ GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, 
     dx_drawdbg("DrawArraysInstancedBaseInstance", (int)mode, count, inst);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     bi_sv s; bi_shift(bi, &s);
     xb_set("xl_BaseInstance", (int)bi);
-    DP(glDrawArraysInstanced, P_dai0)(mode, first, count, inst);
+    RP(glDrawArraysInstanced, P_dai0)(mode, first, count, inst);
     { mrt_draw_call dc = { 2, mode, first, count, inst, 0, 0, NULL }; mrt_extra_draw(&dc); }
     dx_drawdbg_post();
     xb_set("xl_BaseInstance", 0);
@@ -6274,10 +6365,10 @@ GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned 
     dx_drawdbg("DrawElementsInstancedBaseInstance", (int)mode, count, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     bi_sv s; bi_shift(bi, &s);
     xb_set("xl_BaseInstance", (int)bi);
-    DP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst);
+    RP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst);
     { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
     xb_set("xl_BaseInstance", 0);
     bi_restore(&s);
@@ -6286,11 +6377,11 @@ GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count,
                                                        int inst, int bv, unsigned bi) {
     mrt_prepare_main();
     img_prepare_draw();
-    xs_sync_all();
+    xs_bind_textures();
     bi_sv s; bi_shift(bi, &s);
     xb_set("xl_BaseInstance", (int)bi);
     xb_set("xl_BaseVertex", bv);
-    DP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv);
+    RP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv);
     { mrt_draw_call dc = { 5, mode, 0, count, inst, bv, type, idx }; mrt_extra_draw(&dc); }
     xb_set("xl_BaseVertex", 0);
     xb_set("xl_BaseInstance", 0);
@@ -7039,6 +7130,183 @@ GLC void glGetnMinmaxARB(unsigned target, unsigned char reset, unsigned format, 
 }
 
 
+/* ===== Viewport array / gl_ViewportIndex emulation =====
+ * GLES exposes one viewport.  EEVEE Next renders its shadow atlas with a set of
+ * multi-viewports (sizes 256..8192) and selects one per primitive in a generated
+ * geometry shader via gl_ViewportIndex.  We replay each indexed draw once per
+ * unique viewport, setting the real viewport for that pass and passing a bitmask
+ * of matching viewport indices to the geometry shader, where gl_ViewportIndex
+ * writes are guarded by the mask (xs_vp_filter_source above). */
+#define XS_VP_MAX 16
+static float xs_vp_state[XS_VP_MAX][4];
+static int xs_vp_state_ready;
+
+typedef void (*XS_vi4)(int, int, int, int);
+typedef void (*XS_gi)(unsigned, int*);
+typedef void (*XS_gas_t)(unsigned, int, int*, unsigned*);
+typedef int  (*XS_gul_t)(unsigned, const char*);
+typedef void (*XS_u1ui_t)(int, unsigned);
+
+static void xs_native_viewport(int x, int y, int w, int h) {
+    RP(glViewport, XS_vi4)(x, y, w, h);
+}
+
+static void xs_vp_state_init(void) {
+    if (xs_vp_state_ready) return;
+    xs_vp_state_ready = 1;
+    int v[4] = {0, 0, 1, 1};
+    RP(glGetIntegerv, XS_gi)(0x0BA2, v);
+    for (int i = 0; i < XS_VP_MAX; i++)
+        for (int k = 0; k < 4; k++) xs_vp_state[i][k] = (float)v[k];
+}
+
+typedef struct { unsigned char known, uses; int mask_loc; } xs_vp_prog;
+static xs_vp_prog* xs_vp_progs;
+static unsigned xs_vp_prog_cap;
+
+static xs_vp_prog* xs_vp_prog_at(unsigned p, int create) {
+    if (p >= (1u << 20)) return NULL;
+    if (p >= xs_vp_prog_cap) {
+        if (!create) return NULL;
+        unsigned nc = xs_vp_prog_cap ? xs_vp_prog_cap : 64;
+        while (nc <= p) nc *= 2;
+        xs_vp_prog* np = realloc(xs_vp_progs, (size_t)nc * sizeof *np);
+        if (!np) return NULL;
+        memset(np + xs_vp_prog_cap, 0, (size_t)(nc - xs_vp_prog_cap) * sizeof *np);
+        xs_vp_progs = np; xs_vp_prog_cap = nc;
+    }
+    return &xs_vp_progs[p];
+}
+
+static void xs_vp_program_deleted(unsigned p) {
+    xs_vp_prog* P = xs_vp_prog_at(p, 0);
+    if (P) memset(P, 0, sizeof *P);
+}
+static void xs_vp_program_linked(unsigned p) {
+    xs_vp_prog* P = xs_vp_prog_at(p, 0);
+    if (P) memset(P, 0, sizeof *P);
+}
+
+static xs_vp_prog* xs_vp_prog_info(unsigned p) {
+    if (!p) return NULL;
+    xs_vp_prog* P = xs_vp_prog_at(p, 1);
+    if (!P) return NULL;
+    if (P->known) return P;
+    P->known = 1; P->uses = 0; P->mask_loc = -1;
+    unsigned sh[16]; int cnt = 0;
+    RP(glGetAttachedShaders, XS_gas_t)(p, 16, &cnt, sh);
+    for (int i = 0; i < cnt; i++)
+        if (sh[i] < sizeof xs_sh_vp && xs_sh_vp[sh[i]]) P->uses = 1;
+    if (P->uses) {
+        P->mask_loc = RP(glGetUniformLocation, XS_gul_t)(p, "xs_vp_mask");
+        if (P->mask_loc < 0) P->uses = 0;
+    }
+    return P;
+}
+
+typedef struct { unsigned mask; int vp[4]; } xs_vp_group;
+typedef struct { int n; int mask_loc; xs_vp_group g[XS_VP_MAX]; } xs_vp_plan;
+
+static int xs_vp_begin(xs_vp_plan* P) {
+    memset(P, 0, sizeof *P);
+    xs_vp_prog* pi = xs_vp_prog_info(glx_cur_prog);
+    if (!pi || !pi->uses) return 0;
+    xs_vp_state_init();
+    P->mask_loc = pi->mask_loc;
+    int ng = 0;
+    for (int i = 0; i < XS_VP_MAX; i++) {
+        int vp[4];
+        for (int k = 0; k < 4; k++) vp[k] = (int)xs_vp_state[i][k];
+        if (vp[2] <= 0 || vp[3] <= 0) continue;
+        int found = -1;
+        for (int g = 0; g < ng; g++)
+            if (!memcmp(P->g[g].vp, vp, sizeof vp)) { found = g; break; }
+        if (found < 0) {
+            if (ng >= XS_VP_MAX) continue;
+            found = ng++;
+            memcpy(P->g[found].vp, vp, sizeof vp);
+            P->g[found].mask = 0;
+        }
+        P->g[found].mask |= 1u << (unsigned)i;
+    }
+    P->n = ng;
+    return ng ? ng : -1;
+}
+
+static void xs_vp_apply(xs_vp_plan* P, int g) {
+    xs_native_viewport(P->g[g].vp[0], P->g[g].vp[1], P->g[g].vp[2], P->g[g].vp[3]);
+    RP(glUniform1ui, XS_u1ui_t)(P->mask_loc, P->g[g].mask);
+}
+
+static void xs_vp_end(xs_vp_plan* P) {
+    if (P->mask_loc >= 0)
+        RP(glUniform1ui, XS_u1ui_t)(P->mask_loc, 0xFFFFu);
+    xs_vp_state_init();
+    xs_native_viewport((int)xs_vp_state[0][0], (int)xs_vp_state[0][1],
+                       (int)xs_vp_state[0][2], (int)xs_vp_state[0][3]);
+}
+
+#define XS_DRAW_HOOK(name, proto, params, args) \
+    static proto xs_vp_orig_##name; \
+    static void xs_vp_hook_##name params { \
+        xs_vp_plan P; \
+        int np = xs_vp_begin(&P); \
+        if (np == 0) { xs_vp_orig_##name args; return; } \
+        if (np < 0) { xs_vp_end(&P); return; } \
+        for (int i = 0; i < np; i++) { \
+            xs_vp_apply(&P, i); \
+            xs_vp_orig_##name args; \
+        } \
+        xs_vp_end(&P); \
+    }
+
+typedef void (*XS_da_t)(unsigned, int, int);
+typedef void (*XS_dai_t)(unsigned, int, int, int);
+typedef void (*XS_daind_t)(unsigned, const void*);
+typedef void (*XS_de_t)(unsigned, int, unsigned, const void*);
+typedef void (*XS_dei_t)(unsigned, int, unsigned, const void*, int);
+typedef void (*XS_deind_t)(unsigned, unsigned, const void*);
+typedef void (*XS_drei_t)(unsigned, int, unsigned, const void*, int);
+typedef void (*XS_deibv_t)(unsigned, int, unsigned, const void*, int, int);
+typedef void (*XS_dre_t)(unsigned, unsigned, unsigned, int, unsigned, const void*);
+typedef void (*XS_drebv_t)(unsigned, unsigned, unsigned, int, unsigned, const void*, int);
+
+XS_DRAW_HOOK(glDrawArrays, XS_da_t, (unsigned mode, int first, int count), (mode, first, count))
+XS_DRAW_HOOK(glDrawArraysInstanced, XS_dai_t, (unsigned mode, int first, int count, int inst), (mode, first, count, inst))
+XS_DRAW_HOOK(glDrawArraysIndirect, XS_daind_t, (unsigned mode, const void* ind), (mode, ind))
+XS_DRAW_HOOK(glDrawElements, XS_de_t, (unsigned mode, int count, unsigned type, const void* ind), (mode, count, type, ind))
+XS_DRAW_HOOK(glDrawElementsInstanced, XS_dei_t, (unsigned mode, int count, unsigned type, const void* ind, int inst), (mode, count, type, ind, inst))
+XS_DRAW_HOOK(glDrawElementsIndirect, XS_deind_t, (unsigned mode, unsigned type, const void* ind), (mode, type, ind))
+XS_DRAW_HOOK(glDrawElementsBaseVertex, XS_drei_t, (unsigned mode, int count, unsigned type, const void* ind, int bv), (mode, count, type, ind, bv))
+XS_DRAW_HOOK(glDrawElementsInstancedBaseVertex, XS_deibv_t, (unsigned mode, int count, unsigned type, const void* ind, int inst, int bv), (mode, count, type, ind, inst, bv))
+XS_DRAW_HOOK(glDrawRangeElements, XS_dre_t, (unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void* ind), (mode, start, end, count, type, ind))
+XS_DRAW_HOOK(glDrawRangeElementsBaseVertex, XS_drebv_t, (unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void* ind, int bv), (mode, start, end, count, type, ind, bv))
+
+static void xs_vp_install(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+#define XS_HOOK(N, T) do { if (p_##N) { xs_vp_orig_##N = (T)p_##N; p_##N = (void*)xs_vp_hook_##N; } } while (0)
+    XS_HOOK(glDrawArrays, XS_da_t);
+    XS_HOOK(glDrawArraysInstanced, XS_dai_t);
+    XS_HOOK(glDrawArraysIndirect, XS_daind_t);
+    XS_HOOK(glDrawElements, XS_de_t);
+    XS_HOOK(glDrawElementsInstanced, XS_dei_t);
+    XS_HOOK(glDrawElementsIndirect, XS_deind_t);
+    XS_HOOK(glDrawElementsBaseVertex, XS_drei_t);
+    XS_HOOK(glDrawElementsInstancedBaseVertex, XS_deibv_t);
+    XS_HOOK(glDrawRangeElements, XS_dre_t);
+    XS_HOOK(glDrawRangeElementsBaseVertex, XS_drebv_t);
+#undef XS_HOOK
+}
+
+GLC void glViewport(int x, int y, int w, int h) {
+    xs_vp_state_init();
+    xs_vp_state[0][0] = (float)x; xs_vp_state[0][1] = (float)y;
+    xs_vp_state[0][2] = (float)w; xs_vp_state[0][3] = (float)h;
+    xs_native_viewport(x, y, w, h);
+}
+
 /* ===== GL 4.x entry points that map onto ES 3.2 =====
  * ES has a single viewport / scissor / depth range / query stream, so the *Indexed and *Array
  * variants act on index 0 only; any other index is ignored (logged with GL_DEBUG=1).
@@ -7068,8 +7336,10 @@ static int gx_range_has0(const char* fn, unsigned first, int count) {
 
 /* ES viewport/scissor are integer: fractional parts of the float viewport are truncated. */
 static void gx_viewport(float x, float y, float w, float h) {
-    gx_fn_i4 fn = (gx_fn_i4)glc_resolve_gl_sym("glViewport");
-    if (fn) fn((int)x, (int)y, (int)w, (int)h);
+    xs_vp_state_init();
+    xs_vp_state[0][0] = x; xs_vp_state[0][1] = y;
+    xs_vp_state[0][2] = w; xs_vp_state[0][3] = h;
+    xs_native_viewport((int)x, (int)y, (int)w, (int)h);
 }
 static void gx_scissor(int x, int y, int w, int h) {
     gx_fn_i4 fn = (gx_fn_i4)glc_resolve_gl_sym("glScissor");
@@ -7081,13 +7351,25 @@ static void gx_depthrange(double n, double f) {
 }
 
 GLC void glViewportIndexedf(unsigned index, float x, float y, float w, float h) {
-    if (gx_idx_ok("glViewportIndexedf", index)) gx_viewport(x, y, w, h);
+    if (index >= XS_VP_MAX) { gx_idx_ok("glViewportIndexedf", index); return; }
+    xs_vp_state_init();
+    xs_vp_state[index][0] = x; xs_vp_state[index][1] = y;
+    xs_vp_state[index][2] = w; xs_vp_state[index][3] = h;
+    if (index == 0) xs_native_viewport((int)x, (int)y, (int)w, (int)h);
 }
 GLC void glViewportIndexedfv(unsigned index, const float* v) {
-    if (v && gx_idx_ok("glViewportIndexedfv", index)) gx_viewport(v[0], v[1], v[2], v[3]);
+    if (v) glViewportIndexedf(index, v[0], v[1], v[2], v[3]);
 }
 GLC void glViewportArrayv(unsigned first, int count, const float* v) {
-    if (v && gx_range_has0("glViewportArrayv", first, count)) gx_viewport(v[0], v[1], v[2], v[3]);
+    if (!v || count <= 0) return;
+    xs_vp_state_init();
+    for (int i = 0; i < count; i++) {
+        unsigned idx = first + (unsigned)i;
+        if (idx >= XS_VP_MAX) { if (gl_emul_debug_enabled()) fprintf(stderr, "[gl_emul] glViewportArrayv: index %u ignored\n", idx); continue; }
+        xs_vp_state[idx][0] = v[4*i]; xs_vp_state[idx][1] = v[4*i+1];
+        xs_vp_state[idx][2] = v[4*i+2]; xs_vp_state[idx][3] = v[4*i+3];
+    }
+    if (first == 0) xs_native_viewport((int)v[0], (int)v[1], (int)v[2], (int)v[3]);
 }
 
 GLC void glScissorIndexed(unsigned index, int l, int b, int w, int h) {
@@ -7109,7 +7391,14 @@ GLC void glDepthRangeArrayv(unsigned first, int count, const double* v) {
 
 /* targets: GL_VIEWPORT 0x0BA2, GL_SCISSOR_BOX 0x0C10, GL_DEPTH_RANGE 0x0B70 */
 GLC void glGetFloati_v(unsigned target, unsigned index, float* data) {
-    if (!data || !gx_idx_ok("glGetFloati_v", index)) return;
+    if (!data) return;
+    if (target == 0x0BA2) {
+        if (index >= XS_VP_MAX) { gx_idx_ok("glGetFloati_v", index); return; }
+        xs_vp_state_init();
+        for (int k = 0; k < 4; k++) data[k] = xs_vp_state[index][k];
+        return;
+    }
+    if (!gx_idx_ok("glGetFloati_v", index)) return;
     gx_fn_getfv fn = (gx_fn_getfv)glc_resolve_gl_sym("glGetFloatv");
     if (fn) fn(target, data);
 }
@@ -7143,7 +7432,7 @@ GLC void glGetQueryIndexediv(unsigned target, unsigned index, unsigned pname, in
 /* Non-count multi draw: same approach as glMultiDraw*IndirectCount above.
  * `indirect` is an offset into GL_DRAW_INDIRECT_BUFFER; stride 0 = tightly packed. */
 GLC void glMultiDrawArraysIndirect(unsigned mode, const void* indirect, int drawcount, int stride) {
-    xs_sync_all();
+    xs_bind_textures();
     if (drawcount <= 0 || stride < 0) return;
     size_t st = stride ? (size_t)stride : 16;                    /* DrawArraysIndirectCommand */
     for (int i = 0; i < drawcount; i++)
@@ -7151,7 +7440,7 @@ GLC void glMultiDrawArraysIndirect(unsigned mode, const void* indirect, int draw
 }
 GLC void glMultiDrawElementsIndirect(unsigned mode, unsigned type, const void* indirect,
                                      int drawcount, int stride) {
-    xs_sync_all();
+    xs_bind_textures();
     if (drawcount <= 0 || stride < 0) return;
     size_t st = stride ? (size_t)stride : 20;                    /* DrawElementsIndirectCommand */
     for (int i = 0; i < drawcount; i++)

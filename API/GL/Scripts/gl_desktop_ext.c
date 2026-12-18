@@ -511,15 +511,9 @@ GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
     mrt_prepare_main();
     img_prepare_draw();
     xs_sync_all();
-    unsigned bi = 0, bv = 0;
-    ind_get_bi_bv(0, ind, &bi, &bv);
-    bi_sv st; bi_shift(bi, &st);
-    xb_set("xl_BaseInstance", (int)bi);
     typedef void (*P)(unsigned, const void*);
     RP(glDrawArraysIndirect, P)(mode, ind);
     { mrt_draw_call dc = { 6, mode, 0, 0, 0, 0, 0, ind }; mrt_extra_draw(&dc); }
-    xb_set("xl_BaseInstance", 0);
-    bi_restore(&st);
     dx_drawdbg_post();
     gl_erchk("DrawArraysIndirect");
 }
@@ -536,15 +530,11 @@ GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
     gl_errclr();
     unsigned bi = 0, bv = 0;
     ind_get_bi_bv(1, ind, &bi, &bv);
-    bi_sv st; bi_shift(bi, &st);
-    xb_set("xl_BaseInstance", (int)bi);
     if (bv) xb_set("xl_BaseVertex", (int)bv);
     typedef void (*P)(unsigned, unsigned, const void*);
     RP(glDrawElementsIndirect, P)(mode, type, ind);
     { mrt_draw_call dc = { 7, mode, 0, 0, 0, 0, type, ind }; mrt_extra_draw(&dc); }
     if (bv) xb_set("xl_BaseVertex", 0);
-    xb_set("xl_BaseInstance", 0);
-    bi_restore(&st);
     dx_drawdbg_post();
     if (gl_erchk_on()) {
         unsigned er = RP(glGetError, unsigned (*)(void))();

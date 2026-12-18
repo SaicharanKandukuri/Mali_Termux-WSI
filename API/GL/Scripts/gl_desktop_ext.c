@@ -511,9 +511,15 @@ GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
     mrt_prepare_main();
     img_prepare_draw();
     xs_sync_all();
+    unsigned bi = 0, bv = 0;
+    ind_get_bi_bv(0, ind, &bi, &bv);
+    bi_sv st; bi_shift(bi, &st);
+    xb_set("xl_BaseInstance", (int)bi);
     typedef void (*P)(unsigned, const void*);
     RP(glDrawArraysIndirect, P)(mode, ind);
     { mrt_draw_call dc = { 6, mode, 0, 0, 0, 0, 0, ind }; mrt_extra_draw(&dc); }
+    xb_set("xl_BaseInstance", 0);
+    bi_restore(&st);
     dx_drawdbg_post();
     gl_erchk("DrawArraysIndirect");
 }
@@ -528,9 +534,17 @@ GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
     xs_sync_all();
     gl_erchk("sync-before-DrawElementsIndirect");
     gl_errclr();
+    unsigned bi = 0, bv = 0;
+    ind_get_bi_bv(1, ind, &bi, &bv);
+    bi_sv st; bi_shift(bi, &st);
+    xb_set("xl_BaseInstance", (int)bi);
+    if (bv) xb_set("xl_BaseVertex", (int)bv);
     typedef void (*P)(unsigned, unsigned, const void*);
     RP(glDrawElementsIndirect, P)(mode, type, ind);
     { mrt_draw_call dc = { 7, mode, 0, 0, 0, 0, type, ind }; mrt_extra_draw(&dc); }
+    if (bv) xb_set("xl_BaseVertex", 0);
+    xb_set("xl_BaseInstance", 0);
+    bi_restore(&st);
     dx_drawdbg_post();
     if (gl_erchk_on()) {
         unsigned er = RP(glGetError, unsigned (*)(void))();
@@ -630,9 +644,11 @@ GLC void glDrawElementsBaseVertex(unsigned mode, int count, unsigned type, const
     mrt_prepare_main();
     img_prepare_draw();
     xs_sync_all();
+    xb_set("xl_BaseVertex", bv);
     typedef void (*P)(unsigned, int, unsigned, const void*, int);
     RP(glDrawElementsBaseVertex, P)(mode, count, type, idx, bv);
     { mrt_draw_call dc = { 4, mode, 0, count, 0, bv, type, idx }; mrt_extra_draw(&dc); }
+    xb_set("xl_BaseVertex", 0);
 }
 
 static int dx_dbg_prog, dx_dbg_fb, dx_dbg_vp[4];
@@ -864,6 +880,7 @@ GLC void glDispatchCompute(unsigned nx, unsigned ny, unsigned nz) {
     dx_drawdbg("DispatchCompute", (int)nx, (int)ny, (int)nz);
     gl_errclr();
     img_prepare_draw();
+    xs_sync_all();
     gl_erchk("prep-before-DispatchCompute");
     gl_errclr();
     RP(glDispatchCompute, void (*)(unsigned, unsigned, unsigned))(nx, ny, nz);
@@ -875,6 +892,7 @@ GLC void glDispatchCompute(unsigned nx, unsigned ny, unsigned nz) {
 GLC void glDispatchComputeIndirect(long ind) {
     dx_drawdbg("DispatchComputeIndirect", (int)ind, 0, 0);
     img_prepare_draw();
+    xs_sync_all();
     RP(glDispatchComputeIndirect, void (*)(long))(ind);
 }
 

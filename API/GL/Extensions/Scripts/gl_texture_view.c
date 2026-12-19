@@ -11,6 +11,7 @@
 #endif
 
 #define HASH 1024
+static int tvdbg(void) { static int v = -1; if (v < 0) v = getenv("TV_DEBUG") != NULL; return v; }
 #define MINI(a, b) ((a) < (b) ? (a) : (b))
 
 enum { K_PLAIN, K_TIER0, K_TIER2, K_UNSUP };
@@ -141,6 +142,7 @@ static int target_ok(const tv_hooks *h, GLenum o, GLenum n) {
 
 /* ---------- object table ---------- */
 
+GLuint tv_on_delete(tv_ctx *c, GLuint name);
 static int lvl(int x, int l) { x >>= l; return x ? x : 1; }
 
 static tv_tex *find(tv_ctx *c, GLuint n) {
@@ -173,12 +175,26 @@ void tv_destroy(tv_ctx *c) {
   free(c);
 }
 
-void tv_on_gen(tv_ctx *c, GLuint name) { add(c, name); }
+/* The driver just handed out `name`, so it is a brand-new object: anything tv still remembers
+ * under that name is stale (the old texture was deleted through a path tv did not see, e.g.
+ * shim-internal code calling the real glDeleteTextures). */
+void tv_on_gen(tv_ctx *c, GLuint name) {
+  tv_tex *old = find(c, name);
+  if (old) {
+    if (tvdbg()) fprintf(stderr, "[tv] gen: name %u still registered (target=0x%x st=%d): stale, resetting\n",
+                         name, old->target, old->st != NULL);
+    (void)tv_on_delete(c, name);          /* detach only: never delete the real object, the name is live again */
+  }
+  add(c, name);
+}
 
 void tv_on_bind(tv_ctx *c, GLenum target, GLuint name) {
   if (!name) return;
   tv_tex *t = add(c, name);
-  if (!t->target) t->target = target;
+  if (!t->target) {
+    t->target = target;
+    if (tvdbg()) fprintf(stderr, "[tv] first bind: name=%u target=0x%x\n", name, target);
+  }
 }
 
 /* ---------- tier 2 proxy ---------- */

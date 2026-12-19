@@ -1,6 +1,6 @@
 /*
  * gl_multiview_tessellation_geometry_shader.c
- * Vezi header-ul pentru descrierea modulului. Fara dependente de GL.
+ * See the header for the module description. No GL dependencies.
  */
 #include "gl_multiview_tessellation_geometry_shader.h"
 
@@ -11,7 +11,7 @@
 #include <string.h>
 
 /* ====================================================================== */
-/* Utilitare                                                              */
+/* Utilities                                                              */
 /* ====================================================================== */
 
 static void logf_(char *log, size_t n, const char *fmt, ...)
@@ -33,7 +33,7 @@ static const char *stage_name(mvtg_stage s)
     return ((unsigned)s < MVTG_STAGE_COUNT) ? names[s] : "unknown";
 }
 
-static int stage_is_new(mvtg_stage s) /* TCS/TES/GS: stagiile deblocate */
+static int stage_is_new(mvtg_stage s) /* TCS/TES/GS: unlocked stages */
 {
     return s == MVTG_STAGE_TESS_CONTROL || s == MVTG_STAGE_TESS_EVAL ||
            s == MVTG_STAGE_GEOMETRY;
@@ -65,7 +65,7 @@ const char *mvtg_status_string(mvtg_status s)
 void mvtg_free(void *p) { free(p); }
 
 /* ====================================================================== */
-/* Detectare                                                              */
+/* Detection                                                              */
 /* ====================================================================== */
 
 static struct {
@@ -127,7 +127,7 @@ size_t mvtg_append_extension(char *buf, size_t cap)
 
 int mvtg_viewid_available(mvtg_stage stage)
 {
-    /* OVR_multiview: vertex + fragment. Extensia: + TCS/TES/GS (sec. 7.1). */
+    /* OVR_multiview: vertex + fragment. Extension: + TCS/TES/GS (sec. 7.1). */
     if (stage == MVTG_STAGE_VERTEX || stage == MVTG_STAGE_FRAGMENT)
         return g_ctx.multiview;
     if (stage_is_new(stage))
@@ -145,8 +145,8 @@ int mvtg_view_dependent_output_allowed(mvtg_stage stage, int output_is_gl_positi
 }
 
 /* ====================================================================== */
-/* Lexer minimal: comentariile sunt inlocuite cu spatii (newline pastrat,  */
-/* deci offseturile si numerele de linie raman identice cu originalul).    */
+/* Minimal lexer: comments are replaced with spaces (newlines preserved,   */
+/* so offsets and line numbers stay identical to the original).            */
 /* ====================================================================== */
 
 static char *strip_comments(const char *src, size_t *len_out)
@@ -196,7 +196,7 @@ static void next_token(lexer *lx, token *t)
     for (;;) {
         while (*p && isspace((unsigned char)*p))
             p++;
-        if (*p == '#' && at_line_start(lx, p)) { /* linie de preprocesor */
+        if (*p == '#' && at_line_start(lx, p)) { /* preprocessor line */
             while (*p && !(*p == '\n' && p[-1] != '\\'))
                 p++;
             continue;
@@ -230,9 +230,9 @@ static int tk_punct(const token *t, char c) { return t->type == TK_PUNCT && t->t
 static int tk_ident(const token *t, const char *s) { return t->type == TK_IDENT && !strcmp(t->text, s); }
 
 /*
- * Parcurge sursa (fara comentarii). Gaseste layout(... num_views = N ...) in;
- * si foloseste gl_ViewID_OVR. Regula "in;" : GLSL ES 3.20.05 sec. 4.4.1
- * (num_views e un layout de input fara declarator).
+ * Scans the source (without comments). Finds layout(... num_views = N ...) in;
+ * and usage of gl_ViewID_OVR. "in;" rule: GLSL ES 3.20.05 sec. 4.4.1
+ * (num_views is an input layout qualifier with no declarator).
  */
 static mvtg_status scan_source(const char *clean, unsigned *nv, int *uses_viewid,
                                char *log, size_t logsz)
@@ -357,7 +357,7 @@ mvtg_status mvtg_shader_has_num_views(const char *src, mvtg_stage stage,
 }
 
 /* ====================================================================== */
-/* Traducere (#extension / #define)                                       */
+/* Translation (#extension / #define)                                     */
 /* ====================================================================== */
 
 static const char *skip_blank(const char *s, const char *e)
@@ -378,7 +378,7 @@ static const char *read_word(const char *s, const char *e, char *out, size_t cap
     return s;
 }
 
-/* [s,e) e o linie de preprocesor? Scrie numele directivei, *rest = dupa el. */
+/* Is [s,e) a preprocessor line? Writes directive name, *rest = after it. */
 static int pp_line(const char *s, const char *e, char *dir, size_t cap, const char **rest)
 {
     s = skip_blank(s, e);
@@ -390,7 +390,7 @@ static int pp_line(const char *s, const char *e, char *dir, size_t cap, const ch
     return 1;
 }
 
-/* Parseaza "#extension NAME : BEHAVIOR". *after = dupa BEHAVIOR. */
+/* Parses "#extension NAME : BEHAVIOR". *after = after BEHAVIOR. */
 static int parse_extension(const char *rest, const char *e, char *name, size_t ncap,
                            char *beh, size_t bcap, const char **after)
 {
@@ -531,8 +531,8 @@ mvtg_status mvtg_translate_shader(const char *src, mvtg_stage stage,
                 EMIT_LIT(&o, "#extension GL_OVR_multiview : ");
                 emit(&o, beh, strlen(beh));
             }
-            /* pastreaza restul liniei originale (ex. un comentariu care
-             * incepe aici si continua pe randurile urmatoare) */
+            /* preserve the rest of the original line (e.g. a comment that
+             * starts here and continues onto following lines) */
             emit(&o, src + (after - clean), le - (size_t)(after - clean));
         }
         if (!replaced)
@@ -561,7 +561,7 @@ mvtg_status mvtg_translate_shader(const char *src, mvtg_stage stage,
 }
 
 /* ====================================================================== */
-/* Validare program / draw                                                */
+/* Program / draw validation                                              */
 /* ====================================================================== */
 
 void mvtg_program_info_init(mvtg_program_info *pi)
@@ -625,7 +625,7 @@ mvtg_status mvtg_validate_program(const mvtg_program_info *pi, int mvtg_enabled,
     }
 
     if (!mvtg_enabled) {
-        /* OVR_multiview singur: num_views doar in vertex. */
+        /* OVR_multiview alone: num_views only in vertex. */
         for (s = MVTG_STAGE_TESS_CONTROL; s <= MVTG_STAGE_GEOMETRY; s++) {
             if (pi->stage[s].present && pi->stage[s].declared) {
                 logf_(log, logsz,
@@ -641,10 +641,10 @@ mvtg_status mvtg_validate_program(const mvtg_program_info *pi, int mvtg_enabled,
         if (pi->stage[s].present && pi->stage[s].declared)
             any_declared = 1;
     if (!any_declared)
-        return MVTG_OK; /* program fara multiview */
+        return MVTG_OK; /* program without multiview */
 
-    /* sec. 4.4.1 (modificat): daca oricare declara, fiecare tip prezent
-     * trebuie sa declare, cu aceeasi valoare. */
+    /* sec. 4.4.1 (modified): if any stage declares it, every present stage
+     * must declare it with the same value. */
     for (s = MVTG_STAGE_VERTEX; s <= MVTG_STAGE_GEOMETRY; s++) {
         const mvtg_stage_info *si = &pi->stage[s];
         if (!si->present)
@@ -673,8 +673,8 @@ mvtg_status mvtg_validate_draw(int fbo_is_multiview, const mvtg_program_info *pi
     if (!pi)
         return MVTG_ERR_INVALID_ARGUMENT;
 
-    /* 11.1.3.11: restrictia OVR_multiview "TCS/TES/GS activ + FBO multiview"
-     * ramane doar cand extensia nu e activa. Cu extensia, e eliminata. */
+    /* 11.1.3.11: the OVR_multiview restriction "TCS/TES/GS active + multiview FBO"
+     * remains only when the extension is inactive. With the extension, it is removed. */
     if (fbo_is_multiview && !mvtg_enabled &&
         (pi->stage[MVTG_STAGE_TESS_CONTROL].present ||
          pi->stage[MVTG_STAGE_TESS_EVAL].present ||
@@ -685,7 +685,7 @@ mvtg_status mvtg_validate_draw(int fbo_is_multiview, const mvtg_program_info *pi
         return MVTG_ERR_NUM_VIEWS_STAGE;
     }
 
-    /* Conditie noua in 11.1.3.11: num_views declarat intr-un stagiu, dar
-     * lipsa/diferit in altul (relevant mai ales la programe separabile). */
+    /* New condition in 11.1.3.11: num_views declared in one stage, but
+     * missing/different in another (especially relevant for separable programs). */
     return mvtg_validate_program(pi, mvtg_enabled, log, logsz);
 }

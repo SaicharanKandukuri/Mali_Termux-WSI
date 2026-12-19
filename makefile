@@ -1,4 +1,4 @@
-# Android API 
+# Android API
 TARGET  ?= aarch64-linux-android29
 
 ifeq ($(origin CC),default)
@@ -25,29 +25,25 @@ VK_OUT  := $(BUILD)/libvulkan.so.1
 VK_WL_SRC := $(BUILD)/wayland/linux-dmabuf-protocol.c
 VK_WL_HDR := $(BUILD)/wayland/linux-dmabuf-client.h
 VK_CFLAGS := -I$(BUILD)/wayland
-VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-client 
+VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-client
 
 # BCn texture emulation (compute shaders): C++ part linked into libvulkan.so
 VK_BC_SRC    := $(VK_DIR)/Scripts/vkdt_impl.cpp
 VK_BC_OBJ    := $(BUILD)/vk/vkdt_impl.o
 VK_BC_HDRS   := $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_desktop_texture_c.h
-# SPIR-V output dir, also the runtime default (override at runtime with VKDT_SHADER_DIR)
 VK_BC_DIR    ?= $(abspath $(VK_DIR)/bc_shaders)
 VK_BC_DEFS   := -DVKDT_DEFAULT_SHADER_DIR='"$(VK_BC_DIR)"'
-# no C++ runtime in libvulkan.so: no exceptions/RTTI, and the code uses no STL (see vk_desktop_texture.h)
 VK_CXXFLAGS  := -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti -I$(VK_DIR)/Include -Wno-unused-function
 GLSLC        ?= glslc
 VK_BC_NAMES  := bc1 bc2 bc3 bc4 bc5 bc7 bc6h_uf16 bc6h_sf16
 VK_BC_GLSL   := $(BUILD)/bc_glsl
 VK_BC_SPV    := $(foreach n,$(VK_BC_NAMES),$(VK_BC_DIR)/$(n)_dec.spv $(VK_BC_DIR)/$(n)_enc.spv)
 
-# make XLIB=1  -> Xlib support
 ifeq ($(XLIB),1)
 VK_FLAGS += -DWSI_XLIB
 VK_LIBS  += -lX11 -lX11-xcb
 endif
 
-# make GLIBC=1 TARGET=aarch64-linux-gnu -> glibc guest (libhybris)
 ifeq ($(GLIBC),1)
 VK_FLAGS += -DSHIM_GLIBC
 endif
@@ -79,7 +75,7 @@ GLFW_LIBS   := -lxcb -lxcb-randr -lxcb-xkb -lxkbcommon -lxkbcommon-x11 -lEGL -ld
 GBM_DIR  := API/EGL/GBM
 GBM_SRC  := $(wildcard $(GBM_DIR)/Scripts/*.c)
 GBM_OUT  := $(BUILD)/libgbm.so.1
-GBM_DEFS := 
+GBM_DEFS :=
 
 # ---- DRM ----
 PREFIX     ?= /data/data/com.termux/files/usr
@@ -113,10 +109,8 @@ WL_GEN     := $(BUILD)/wayland
 SCANNER    ?= wayland-scanner
 WP := $(PREFIX)/share/wayland-protocols
 
-# name=xml  ->  $(WL_GEN)/<name>-client.h + <name>-protocol.c
 WL_CLIENT_PROTOS := \
   linux-dmabuf=$(WP)/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml
-#  tearing-control=$(WP)/staging/tearing-control/tearing-control-v1.xml
 
 WL_CLIENT_NAMES := $(foreach p,$(WL_CLIENT_PROTOS),$(word 1,$(subst =, ,$(p))))
 
@@ -135,10 +129,7 @@ EGL_OUT    := $(BUILD)/libEGL.so.1
 EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include -IAPI/Vulkan/Include
 EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lwayland-client -lwayland-server -ldl -lpthread
 
-# ---- SPIRV-Cross (GL_ARB_gl_spirv, API/GL/Scripts/gl_spirv.c) ----
-# Static archives from the system package; the order does not matter (start-group)
-# and --exclude-libs keeps the SPIRV-Cross symbols out of libGL.so.1's exports.
-# Dynamic alternative:  make gl SPV_LIBS=-lspirv-cross-c-shared
+# ---- SPIRV-Cross (GL_ARB_gl_spirv) ----
 SPV_LIBS ?= -Wl,--start-group \
             -lspirv-cross-c -lspirv-cross-glsl -lspirv-cross-hlsl -lspirv-cross-msl \
             -lspirv-cross-cpp -lspirv-cross-reflect -lspirv-cross-core \
@@ -148,25 +139,30 @@ SPV_LIBS ?= -Wl,--start-group \
 
 # ---- GL ----
 GL_DIR        := API/GL
+GL_EXT_DIR    := $(GL_DIR)/Extensions
+GL_EXT_INC    := -I$(GL_EXT_DIR)/Include
+GL_EXT_SRC    := $(wildcard $(GL_EXT_DIR)/Scripts/*.c)
+GL_EXT_OBJ    := $(patsubst $(GL_EXT_DIR)/Scripts/%.c,$(BUILD)/gl_ext/%.o,$(GL_EXT_SRC))
+
 GL_SRC        := $(GL_DIR)/Scripts/glx_shim.c
 GL_SHIM_OBJ   := $(BUILD)/gl/glx_shim.o
-GL_BRIDGE_SRC := $(GL_DIR)/Scripts/gl_dt_bridge.cpp
+GL_BRIDGE_SRC := $(GL_EXT_DIR)/Scripts/gl_dt_bridge.cpp
 GL_BRIDGE_OBJ := $(BUILD)/gl/gl_dt_bridge.o
 GL_GLSLANG_SRC := $(GL_DIR)/Scripts/gl_glslang.cpp
 GL_GLSLANG_OBJ := $(BUILD)/gl/gl_glslang.o
 GL_OUT        := $(BUILD)/libGL.so.1
 GL_DEPS       := $(wildcard $(GL_DIR)/Scripts/*) $(wildcard $(GL_DIR)/Include/*) \
+                 $(wildcard $(GL_EXT_DIR)/Include/*) $(wildcard $(GL_EXT_DIR)/Scripts/*) \
                  $(GLES_DIR)/Scripts/libGLESv2_shim.c $(GLES_DEPS) src/bcdec/bcdec.h
-GL_CFLAGS     := -I$(GL_DIR)/Include -I$(GL_DIR)/Scripts \
+GL_CFLAGS     := -I$(GL_DIR)/Include -I$(GL_DIR)/Scripts $(GL_EXT_INC) \
                  -I$(GLES_DIR)/Scripts -I$(GLES_DIR)/Include -IAPI/EGL/Include \
                  -IAPI/Vulkan/Include -Isrc/bcdec -I$(PREFIX)/include \
                  -Wno-unused-function -Wno-misleading-indentation -DGLX_SHIM_BUILD
-GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include -I$(PREFIX)/include \
+GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include $(GL_EXT_INC) -I$(PREFIX)/include \
                  -Wno-unused-function -Wno-unused-variable
-# SPV_LIBS comes before -lc++: the SPIRV-Cross archives need libc++ symbols
-GL_LIBS       := -lxcb -lxcb-dri3 -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++ 
+GL_LIBS       := -lxcb -lxcb-dri3 -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++
 
-# ---- OpenVG (over GLES) ----
+# ---- OpenVG ----
 VG_DIR      := API/VG
 VG_TOOLS_DIR:= $(VG_DIR)/Tools
 VG_SRC      := $(wildcard $(VG_DIR)/Scripts/*.c)
@@ -175,7 +171,6 @@ VG_OUT      := $(BUILD)/libOpenVG.so.1
 VG_CFLAGS   := -I$(VG_DIR)/include -I$(TESS_DIR)/Include -I$(TESS_DIR)/Source \
                -fvisibility=hidden -Wno-unused-function
 VG_LIBS     := -lGLESv2 -lEGL -lm
-# shim version (override: make vg VG_VERSION_STR=0.2.0)
 VG_VERSION_STR ?= 0.3.0
 VG_CFLAGS   += -DSHVG_VERSION='"$(VG_VERSION_STR)"'
 VG_INFO     := $(BIN)/vginfo
@@ -193,26 +188,22 @@ CL_GEN_SH   := $(BUILD)/cl/gen_cl_exports.sh
 CL_CFLAGS   := -I$(CL_DIR)/Include -I$(BUILD)/cl -IAPI/EGL/Include
 CL_LIBS     := -ldl
 
-
 # ---- DirectX (D3D10 over GLES) ----
 D3D_DIR      := API/DirectX
 D3D_SRC      := $(D3D_DIR)/Scripts/d3dc_so.cpp
-# the Mali driver the library talks to directly (SPHAL); its gl*/egl* exports become d3dc_gl_calls.h
 MALI_GL_LIB  ?= /vendor/lib64/egl/libGLES_mali.so
 D3D_GEN_H    := $(D3D_DIR)/Include/d3dc_gl_calls.h
-D3D_DEPS     := $(wildcard $(D3D_DIR)/Include/*) $(wildcard $(GL_DIR)/Include/*) API/EGL/Include/mali_sphal.h $(D3D_GEN_H)
+D3D_DEPS     := $(wildcard $(D3D_DIR)/Include/*) $(wildcard $(GL_DIR)/Include/*) $(wildcard $(GL_EXT_DIR)/Include/*) API/EGL/Include/mali_sphal.h $(D3D_GEN_H)
 D3D_OUT      := $(BUILD)/libd3dc10.so
 D3D_TEST_SRC := $(D3D_DIR)/Tools/d3dtest.cpp
 D3D_TEST     := $(BIN)/d3dtest
-D3D_CXXFLAGS := -std=c++17 -fvisibility=hidden -I$(D3D_DIR)/Include -I$(GL_DIR)/Include \
+D3D_CXXFLAGS := -std=c++17 -fvisibility=hidden -I$(D3D_DIR)/Include -I$(GL_DIR)/Include $(GL_EXT_INC) \
                 -IAPI/EGL/Include -IInclude -Isrc/bcdec -Isrc/vkd3d/Include -Isrc/mingw-w64/Include \
                 -I$(PREFIX)/include -Wno-unused-function -Wno-unused-variable
-# vkd3d-shader from the system package; SPIRV-Cross: same SPV_LIBS as libGL.
-# No -lEGL / -lGLESv2: GL and EGL are resolved from the Mali driver at run time (d3dc_mali_driver.h)
 VKD3D_LIBS   ?= -lvkd3d-shader
 D3D_LIBS     := -L$(PREFIX)/lib $(VKD3D_LIBS) $(SPV_LIBS) -ldl -lm
 
-.PHONY: all d3d d3dtest vulkan bcshaders glu glut glfw gbm drm dri gles gles1 egl gl cl vg vginfo vgtest protocols clean
+.PHONY: all d3d d3dtest vulkan bcshaders glu glut glfw gbm drm drm-sink dri gles gles1 egl gl cl vg vginfo vgtest protocols clean
 
 all: vulkan gbm drm dri gles gles1 egl gl glu glut glfw cl vg vginfo vgtest protocols
 
@@ -223,11 +214,10 @@ glu:    $(GLU_OUT)
 glut:   $(GLUT_OUT)
 glfw:   $(GLFW_OUT)
 gbm:    $(GBM_OUT)
-drm:    $(DRM_OUT)
 drm:    $(DRM_OUT) drm-sink
 dri:    $(DRI_OUT)
 gles:   $(GLES_OUT)
-gles1: $(GLES_CM_OUT)
+gles1:  $(GLES_CM_OUT)
 egl:    $(EGL_OUT)
 gl:     $(GL_OUT)
 cl:     $(CL_OUT)
@@ -246,7 +236,6 @@ $(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 		$(VK_SRC) $(VK_WL_SRC) $(VK_BC_OBJ) -o $@ $(LDFLAGS) $(VK_LIBS)
 	@if $(NM) -D --undefined-only $@ | grep -q ' vkdtc_'; then \
 		echo "error: unresolved vkdtc_* symbols in $@ (vkdt_impl.o not linked?)"; rm -f $@; exit 1; fi
-	@# libc's own __cxa_atexit/__cxa_finalize are tagged @LIBC and are fine; anything else is the C++ runtime
 	@if $(NM) -D --undefined-only $@ | grep -E ' (_Z|__cxa_|__gxx_)' | grep -v '@LIBC' | grep -q .; then \
 		echo "error: $@ pulls in the C++ runtime (std::string/map/mutex/new in vkdt code?)"; \
 		$(NM) -D --undefined-only $@ | grep -E ' (_Z|__cxa_|__gxx_)' | grep -v '@LIBC'; rm -f $@; exit 1; fi
@@ -254,7 +243,6 @@ $(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@ls $(VK_BC_DIR)/*_dec.spv >/dev/null 2>&1 || \
 		echo "note: BCn emulation stays off until the shaders exist: make bcshaders"
 
-# ---- BCn shaders: dump GLSL from vk_desktop_texture.h, compile to SPIR-V (needs glslc) ----
 $(BUILD)/vkdt_dump: $(VK_DIR)/Include/vk_desktop_texture.h
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -std=c++17 -Wno-pragma-once-outside-header -DVKDT_GLSL_ONLY -DVKDT_DUMP_GLSL_MAIN \
@@ -319,13 +307,12 @@ $(GLES_OUT): $(GLES_SRC) $(GLES_DEPS)
 	cp $(GLES_OUT) $(BUILD)/libGLESv2.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so.3
-  
+
 $(GLES_CM_OUT): $(GLES_CM_SRC) $(GLES_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so $< -o $@ $(LDFLAGS) $(GLES_LIBS)
 	cp $(GLES_CM_OUT) $(BUILD)/libGLESv1_CM.so
 
-# ---- wayland-scanner: client protocols ----
 define WL_CLIENT_RULE
 $$(WL_GEN)/$(1)-client.h: $(2)
 	@mkdir -p $$(@D)
@@ -339,7 +326,6 @@ endef
 $(foreach p,$(WL_CLIENT_PROTOS),\
   $(eval $(call WL_CLIENT_RULE,$(word 1,$(subst =, ,$(p))),$(word 2,$(subst =, ,$(p))))))
 
-# ---- wayland-scanner: wl_drm (server) ----
 $(WL_GEN)/wayland-drm-server-protocol.h: $(DRM_XML)
 	@mkdir -p $(@D)
 	$(SCANNER) server-header $< $@
@@ -361,11 +347,12 @@ $(EGL_OUT): $(EGL_OBJ)
 	$(CC) $(LDFLAGS) -shared -Wl,-soname,libEGL.so.1 $^ -o $@ $(EGL_LIBS)
 	cp $(EGL_OUT) $(BUILD)/libEGL.so
 
+# ---- GL core ----
 $(GL_SHIM_OBJ): $(GL_SRC) $(GL_DEPS)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(GL_CFLAGS) -c $< -o $@
 
-$(GL_BRIDGE_OBJ): $(GL_BRIDGE_SRC) $(GL_DIR)/Include/gl_desktop_texture.h
+$(GL_BRIDGE_OBJ): $(GL_BRIDGE_SRC) $(GL_EXT_DIR)/Include/gl_desktop_texture.h
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(GL_CXXFLAGS) -c $< -o $@
 
@@ -373,7 +360,12 @@ $(GL_GLSLANG_OBJ): $(GL_GLSLANG_SRC)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(GL_CXXFLAGS) -c $< -o $@
 
-$(GL_OUT): $(GL_SHIM_OBJ) $(GL_BRIDGE_OBJ) $(GL_GLSLANG_OBJ) | $(EGL_OUT)
+# ---- GL extensions ----
+$(BUILD)/gl_ext/%.o: $(GL_EXT_DIR)/Scripts/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(GL_CFLAGS) -c $< -o $@
+
+$(GL_OUT): $(GL_SHIM_OBJ) $(GL_EXT_OBJ) $(GL_BRIDGE_OBJ) $(GL_GLSLANG_OBJ) | $(EGL_OUT)
 	@mkdir -p $(BUILD)
 	$(CXX) $(LDFLAGS) -shared -Wl,-soname,libGL.so.1 $^ -o $@ $(GL_LIBS)
 	cp $(GL_OUT) $(BUILD)/libGL.so
@@ -415,8 +407,6 @@ $(CL_OUT): $(CL_SRC) $(CL_LIST_H) $(CL_MAP)
 		$< -o $@ $(LDFLAGS) $(CL_LIBS)
 	cp $(CL_OUT) $(BUILD)/libOpenCL.so
 
-
-# ---- OpenVG: path/paint/stroke translated to GLES, fills via libtess2 ----
 $(BUILD)/vg/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(VG_CFLAGS) -MMD -MP -c $< -o $@
@@ -437,9 +427,6 @@ $(VG_TEST): $(VG_TEST_SRC) $(VG_OUT) $(wildcard $(VG_DIR)/include/VG/*.h)
 	$(CC) $(CFLAGS) -I$(VG_DIR)/include -DSHVG_VERSION='"$(VG_VERSION_STR)"' $< -o $@ \
 		$(LDFLAGS) -Wl,-rpath,'$$ORIGIN/../$(BUILD)' -lOpenVG -lEGL -lGLESv2 -lm
 
-# ---- DirectX ----
-# d3dc_gl_calls.h: every gl*/egl* function the Mali driver exports (nm -D), sorted in the C locale.
-# Generated on the device, not checked in. Used by d3dc_mali::has().
 $(D3D_GEN_H): $(MALI_GL_LIB)
 	@mkdir -p $(@D)
 	@{ printf '%s\n' '// generated by make from: nm -D $(MALI_GL_LIB) - do not edit, do not commit' '#pragma once' \
@@ -455,7 +442,6 @@ $(D3D_OUT): $(D3D_SRC) $(D3D_DEPS)
 	$(CXX) $(CXXFLAGS) $(D3D_CXXFLAGS) -shared -Wl,-soname,libd3dc10.so -Wl,--no-undefined \
 		$< -o $@ $(LDFLAGS) $(D3D_LIBS)
 
-# triangle test: HLSL -> DXBC (vkd3d) -> libd3dc10.so -> readback. Same VKD3D_LIBS as the library.
 $(D3D_TEST): $(D3D_TEST_SRC) $(D3D_OUT) $(D3D_DIR)/Include/d3dc_so.h
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) -std=c++17 -I$(D3D_DIR)/Include -Isrc/vkd3d/Include -I$(PREFIX)/include $< -o $@ \

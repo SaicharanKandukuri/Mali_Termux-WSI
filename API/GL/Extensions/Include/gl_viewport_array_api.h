@@ -204,6 +204,42 @@ static void vpApi_StripExtension(char* s)
     }
 }
 
+
+/* glCompileShader hook. The driver does not know GL_OES_viewport_array, so the app's original source
+ * (#extension ... : require, gl_ViewportIndex) would fail to compile and the app would see
+ * GL_COMPILE_STATUS == FALSE. Here the shader object is compiled from the patched source (GS / FS using
+ * gl_ViewportIndex) or from the source with the extension line neutralized (any other stage), and afterwards
+ * the app's ORIGINAL source text is put back, so glGetShaderSource returns what the app set. The compile
+ * status / info log are the driver's real ones for the patched source (log line numbers include the prelude).
+ * real_compile = the real glCompileShader. Use it INSTEAD of the real call. */
+static void vpApi_CompileShader(GLuint sh, void (*real_compile)(GLuint))
+{
+    GLint ty = 0; char* dup; char* use; const char* ps; const char* orig; size_t L; int usesIdx;
+    if (sh == 0 || sh >= VPAPI_MAXOBJ || !vpApi_src[sh]) { real_compile(sh); return; }
+    orig = vpApi_src[sh];
+    usesIdx = strstr(orig, "gl_ViewportIndex") != NULL;
+    if (!usesIdx && !strstr(orig, VPAPI_EXT_NAME)) { real_compile(sh); return; }   /* nothing of ours */
+
+    L = strlen(orig);
+    dup = (char*)malloc(L + 1);
+    if (!dup) { real_compile(sh); return; }
+    memcpy(dup, orig, L + 1);
+    vpApi_StripExtension(dup);
+
+    VPAPI_R(glGetShaderiv)(sh, GL_SHADER_TYPE, &ty);
+    use = dup;
+    if (usesIdx && (ty == GL_GEOMETRY_SHADER || ty == GL_FRAGMENT_SHADER)) {
+        char* patched = vpEmu_PatchShader(dup, ty == GL_GEOMETRY_SHADER ? VPEMU_STAGE_GEOMETRY : VPEMU_STAGE_FRAGMENT);
+        if (patched) { free(dup); use = patched; dup = NULL; }
+    }
+    ps = use;
+    VPAPI_R(glShaderSource)(sh, 1, &ps, NULL);
+    real_compile(sh);
+    VPAPI_R(glShaderSource)(sh, 1, &orig, NULL);       /* compile result stays, the source text goes back */
+    free(use);
+    (void)dup;
+}
+
 static struct { GLuint orig[16], clone[16]; int n; } vpApi_sw;
 
 static void vpApi_RestoreShaders(GLuint prog)
@@ -465,6 +501,7 @@ static void* vpApi_GetProcAddress(const char* name)
  *
  *   glShaderSource(s,n,str,len)  : vpApi_OnShaderSource(s,n,str,len); then the real call
  *   glDeleteShader(s)            : vpApi_OnDeleteShader(s); then the real call
+ *   glCompileShader(s)           : vpApi_CompileShader(s, real_glCompileShader)   (instead of the real call)
  *   glLinkProgram(p)             : vpApi_LinkProgram(p, real_glLinkProgram)   (instead of the real call)
  *   glUseProgram(p)              : vpApi_OnUseProgram(p); then the real call
  *   glDeleteProgram(p)           : vpApi_OnDeleteProgram(p); then the real call

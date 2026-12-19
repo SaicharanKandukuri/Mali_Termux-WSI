@@ -216,9 +216,31 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef glTexStorage3D
 #undef glRenderbufferStorage
 #undef glReadPixels
+#undef glGenTextures
+#undef glDeleteTextures
+#undef glBindTexture
+#undef glActiveTexture
+#undef glTexParameteri
+#undef glTexParameterf
+#undef glGetTexParameteriv
+#undef glFramebufferTexture2D
+#undef glFramebufferTextureLayer
+#undef glBindImageTexture
+#undef glGetError
 #define glGetString           shim_tramp_glGetString
 #define glGetStringi          shim_tramp_glGetStringi
 #define glGetIntegerv         shim_tramp_glGetIntegerv
+#define glGenTextures         shim_tramp_glGenTextures
+#define glDeleteTextures      shim_tramp_glDeleteTextures
+#define glBindTexture         shim_tramp_glBindTexture
+#define glActiveTexture       shim_tramp_glActiveTexture
+#define glTexParameteri       shim_tramp_glTexParameteri
+#define glTexParameterf       shim_tramp_glTexParameterf
+#define glGetTexParameteriv   shim_tramp_glGetTexParameteriv
+#define glFramebufferTexture2D shim_tramp_glFramebufferTexture2D
+#define glFramebufferTextureLayer shim_tramp_glFramebufferTextureLayer
+#define glBindImageTexture    shim_tramp_glBindImageTexture
+#define glGetError            shim_tramp_glGetError
 #define glTexImage2D          shim_tramp_glTexImage2D
 #define glTexSubImage2D       shim_tramp_glTexSubImage2D
 #define glTexImage3D          shim_tramp_glTexImage3D
@@ -268,6 +290,17 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef glTexStorage3D
 #undef glRenderbufferStorage
 #undef glReadPixels
+#undef glGenTextures
+#undef glDeleteTextures
+#undef glBindTexture
+#undef glActiveTexture
+#undef glTexParameteri
+#undef glTexParameterf
+#undef glGetTexParameteriv
+#undef glFramebufferTexture2D
+#undef glFramebufferTextureLayer
+#undef glBindImageTexture
+#undef glGetError
 #endif
 
 static struct sigaction gl_old_sa[2];
@@ -1552,17 +1585,28 @@ static void restore_unpack(const unpack_state* st) {
     real_glPixelStorei(C_UNPACK_ALIGNMENT, st->align);
 }
 
+static unsigned remap_norm16_ifmt(unsigned f);
+
+/* GL_OES_texture_view / GL_EXT_texture_view emulation (compiled into this libGLESv2 shim). */
+#include "shim_texture_view.inc"
+
 static unsigned remap_norm16_ifmt(unsigned f) {
     unsigned e = emu_ifmt(f);
     return (e && norm16_emulated()) ? e : f;
 }
 
 EXPORT void glTexStorage2D(unsigned tgt, int levels, unsigned ifmt, int w, int h) {
-    if (real_glTexStorage2D) real_glTexStorage2D(tgt, levels, remap_norm16_ifmt(ifmt), w, h);
+    if (real_glTexStorage2D) {
+        real_glTexStorage2D(tgt, levels, remap_norm16_ifmt(ifmt), w, h);
+        tv_after_storage(tgt, ifmt, levels, w, h, 1);
+    }
 }
 
 EXPORT void glTexStorage3D(unsigned tgt, int levels, unsigned ifmt, int w, int h, int d) {
-    if (real_glTexStorage3D) real_glTexStorage3D(tgt, levels, remap_norm16_ifmt(ifmt), w, h, d);
+    if (real_glTexStorage3D) {
+        real_glTexStorage3D(tgt, levels, remap_norm16_ifmt(ifmt), w, h, d);
+        tv_after_storage(tgt, ifmt, levels, w, h, d);
+    }
 }
 
 EXPORT void glRenderbufferStorage(unsigned tgt, unsigned ifmt, int w, int h) {
@@ -1598,6 +1642,7 @@ EXPORT void glTexImage2D(unsigned tgt, int lvl, int ifmt, int w, int h,
 EXPORT void glTexSubImage2D(unsigned tgt, int lvl, int xoff, int yoff, int w, int h,
                             unsigned fmt, unsigned type, const void* px) {
     if (!real_glTexSubImage2D) return;
+    tv_map_write(tgt, &lvl, NULL);
     if ((type == C_USHORT || type == C_SHORT) &&
         (fmt == C_RED || fmt == C_RG || fmt == C_RGB || fmt == C_RGBA) &&
         norm16_emulated()) {
@@ -1648,6 +1693,7 @@ EXPORT void glTexImage3D(unsigned tgt, int lvl, int ifmt, int w, int h, int d,
 EXPORT void glTexSubImage3D(unsigned tgt, int lvl, int xoff, int yoff, int zoff,
                             int w, int h, int d, unsigned fmt, unsigned type, const void* px) {
     if (!real_glTexSubImage3D) return;
+    tv_map_write(tgt, &lvl, &zoff);
     if ((type == C_USHORT || type == C_SHORT) &&
         (fmt == C_RED || fmt == C_RG || fmt == C_RGB || fmt == C_RGBA) &&
         norm16_emulated()) {
@@ -1745,18 +1791,32 @@ EXPORT void glReadPixels(int x, int y, int w, int h, unsigned fmt, unsigned type
     real_glReadPixels(x, y, w, h, fmt, type, data);
 }
 
+static int tv_advertise_exts(void) {
+    if (!tv_ready()) return 0;
+    return real_glCopyImageSubData && real_glCopyImageSubData != tv_no_copy;
+}
+
 EXPORT const unsigned char* glGetString(unsigned name) {
     if (!real_glGetString) return NULL;
-    if (name == C_GL_EXTENSIONS && norm16_needed()) {
+    if (name == C_GL_EXTENSIONS && (norm16_needed() || tv_advertise_exts())) {
         static char* buf;
         if (!buf) {
             const char* base = (const char*)real_glGetString(name);
-            const char* marker = norm16_emulated() ? NORM16_EMU_EXT : NULL;
-            size_t len = (base ? strlen(base) : 0) + strlen(NORM16_EXT) + (marker ? strlen(marker) + 1 : 0) + 2;
+            int n16 = norm16_needed();
+            const char* marker = (n16 && norm16_emulated()) ? NORM16_EMU_EXT : NULL;
+            int tv = tv_advertise_exts();
+            size_t len = (base ? strlen(base) : 0) + 1;
+            if (n16) len += 1 + strlen(NORM16_EXT);
+            if (marker) len += 1 + strlen(marker);
+            for (int i = 0; i < TV_NEXTS; i++)
+                if (tv) len += 1 + strlen(TV_EXTS[i]);
             buf = malloc(len);
             if (!buf) return real_glGetString(name);
-            int off = snprintf(buf, len, "%s%s%s", base ? base : "", (base && *base) ? " " : "", NORM16_EXT);
-            if (marker && off > 0 && (size_t)off < len) snprintf(buf + off, len - (size_t)off, " %s", marker);
+            buf[0] = '\0';
+            if (base && *base) strcpy(buf, base);
+            if (n16) { strcat(buf, base && *base ? " " : ""); strcat(buf, NORM16_EXT); }
+            if (marker) { strcat(buf, " "); strcat(buf, marker); }
+            if (tv) for (int i = 0; i < TV_NEXTS; i++) { strcat(buf, " "); strcat(buf, TV_EXTS[i]); }
         }
         return (const unsigned char*)buf;
     }
@@ -1765,10 +1825,19 @@ EXPORT const unsigned char* glGetString(unsigned name) {
 
 EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
     if (!real_glGetStringi) return NULL;
-    if (name == C_GL_EXTENSIONS && norm16_needed()) {
+    if (name == C_GL_EXTENSIONS) {
         int n = 0; real_glGetIntegerv(C_NUM_EXTENSIONS, &n);
-        if ((int)idx == n) return (const unsigned char*)NORM16_EXT;
-        if ((int)idx == n + 1 && norm16_emulated()) return (const unsigned char*)NORM16_EMU_EXT;
+        unsigned pos = (unsigned)n;
+        if (norm16_needed()) {
+            if (idx == pos) return (const unsigned char*)NORM16_EXT;
+            pos++;
+            if (norm16_emulated()) {
+                if (idx == pos) return (const unsigned char*)NORM16_EMU_EXT;
+                pos++;
+            }
+        }
+        if (tv_advertise_exts() && idx >= pos && idx < pos + TV_NEXTS)
+            return (const unsigned char*)TV_EXTS[idx - pos];
     }
     return real_glGetStringi(name, idx);
 }
@@ -1776,7 +1845,10 @@ EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
 EXPORT void glGetIntegerv(unsigned pname, int* v) {
     if (!real_glGetIntegerv) return;
     real_glGetIntegerv(pname, v);
-    if (pname == C_NUM_EXTENSIONS && v && norm16_needed()) *v += norm16_emulated() ? 2 : 1;
+    if (pname == C_NUM_EXTENSIONS && v) {
+        if (norm16_needed()) *v += norm16_emulated() ? 2 : 1;
+        if (tv_advertise_exts()) *v += TV_NEXTS;
+    }
 }
 
 /* Lets egl_x11_shim.c's eglGetProcAddress return THESE wrappers (extension strings + norm16 emulation)
@@ -1787,14 +1859,29 @@ EXPORT void* shim_gles_get_hook(const char* name) {
         { "glGetString",           (void*)glGetString },
         { "glGetStringi",          (void*)glGetStringi },
         { "glGetIntegerv",         (void*)glGetIntegerv },
+        { "glGenTextures",         (void*)glGenTextures },
+        { "glDeleteTextures",      (void*)glDeleteTextures },
+        { "glBindTexture",         (void*)glBindTexture },
+        { "glActiveTexture",       (void*)glActiveTexture },
+        { "glTexParameteri",       (void*)glTexParameteri },
+        { "glTexParameterf",       (void*)glTexParameterf },
+        { "glGetTexParameteriv",   (void*)glGetTexParameteriv },
+        { "glFramebufferTexture2D", (void*)glFramebufferTexture2D },
+        { "glFramebufferTextureLayer", (void*)glFramebufferTextureLayer },
+        { "glBindImageTexture",    (void*)glBindImageTexture },
+        { "glGetError",            (void*)glGetError },
         { "glTexImage2D",          (void*)glTexImage2D },
         { "glTexSubImage2D",       (void*)glTexSubImage2D },
         { "glTexImage3D",          (void*)glTexImage3D },
         { "glTexSubImage3D",       (void*)glTexSubImage3D },
         { "glTexStorage2D",        (void*)glTexStorage2D },
+        { "glTexStorage2DEXT",     (void*)glTexStorage2D },
         { "glTexStorage3D",        (void*)glTexStorage3D },
+        { "glTexStorage3DEXT",     (void*)glTexStorage3D },
         { "glRenderbufferStorage", (void*)glRenderbufferStorage },
         { "glReadPixels",          (void*)glReadPixels },
+        { "glTextureViewOES",      (void*)glTextureViewOES },
+        { "glTextureViewEXT",      (void*)glTextureViewEXT },
     };
     if (!name) return NULL;
     for (unsigned i = 0; i < sizeof hooks / sizeof hooks[0]; i++)

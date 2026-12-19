@@ -353,7 +353,7 @@ int tv_on_param(tv_ctx *c, GLuint name, GLenum pname, GLint v) {
   tv_tex *t = add(c, name);
   int i = pidx(pname);
   if (i >= 0) { t->p[i] = v; t->dirty = 1; }
-  return t->st && t->st->refs > 1 && i >= 0;   /* deferred to bind time */
+  return t->st && i >= 0 && (t->st->refs > 1 || t->kind != K_PLAIN);   /* deferred to bind time */
 }
 
 int tv_get_param(tv_ctx *c, GLuint name, GLenum pname, GLint *out) {
@@ -366,7 +366,7 @@ int tv_get_param(tv_ctx *c, GLuint name, GLenum pname, GLint *out) {
   case GL_TEXTURE_VIEW_NUM_LAYERS_OES: *out = t->num_layers; return 1;
   case GL_TEXTURE_IMMUTABLE_LEVELS:    *out = t->immutable_levels; return 1;
   case GL_TEXTURE_BASE_LEVEL: case GL_TEXTURE_MAX_LEVEL:   /* view-relative */
-    if (!t->st || t->st->refs == 1) return 0;
+    if (!t->st || (t->st->refs == 1 && t->kind == K_PLAIN)) return 0;
     *out = t->p[pname == GL_TEXTURE_BASE_LEVEL ? P_BASE : P_MAX]; return 1;
   default: return 0;
   }
@@ -443,7 +443,7 @@ int tv_resolve(tv_ctx *c, GLuint name, int for_image, tv_bound *o) {
 
 void tv_mark_written(tv_ctx *c, GLuint name) {
   tv_tex *t = find(c, name);
-  if (!t || !t->st || t->st->refs == 1) return;
+  if (!t || !t->st || (t->st->refs == 1 && t->kind == K_PLAIN)) return;
   tv_store *s = t->st;
   if (t->kind == K_TIER2) { flush(c, s, t); s->dirty_proxy = t; }   /* proxy is newest */
   else { flush(c, s, NULL); s->version++; }

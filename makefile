@@ -96,10 +96,12 @@ DRI_CFLAGS := -D_GNU_SOURCE -I$(DRI_DIR)/Include -I$(PREFIX)/include
 GLES_DIR      := API/GLES
 GLES_SRC      := $(GLES_DIR)/Scripts/libGLESv2_shim.c
 GLES_CM_SRC   := $(GLES_SRC)
-GLES_DEPS     := $(wildcard $(GLES_DIR)/Include/*) $(wildcard API/EGL/Include/*)
+GLES_EXT_OBJ  := $(BUILD)/gl_ext/gl_texture_view.o
+GLES_DEPS     := $(wildcard $(GLES_DIR)/Include/*) $(wildcard API/EGL/Include/*) \
+                 API/GL/Extensions/Include/gl_texture_view.h API/GL/Extensions/Include/shim_texture_view.inc
 GLES_OUT      := $(BUILD)/libGLESv2.so.2
 GLES_CM_OUT   := $(BUILD)/libGLESv1_CM.so.1
-GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include -IAPI/Vulkan/Include
+GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include -IAPI/Vulkan/Include -IAPI/GL/Extensions/Include
 GLES_CM_CFLAGS:= $(GLES_CFLAGS) -DGLES_CM_SHIM
 GLES_LIBS     := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread
 
@@ -301,16 +303,16 @@ $(DRI_OUT): $(DRI_SRC) $(DRI_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DRI_CFLAGS) -shared $(DRI_SRC) -o $@ $(LDFLAGS) -ldl -lpthread -lnativewindow
 
-$(GLES_OUT): $(GLES_SRC) $(GLES_DEPS)
+$(GLES_OUT): $(GLES_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so $< -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so $< $(GLES_EXT_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
 	cp $(GLES_OUT) $(BUILD)/libGLESv2.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so.3
 
-$(GLES_CM_OUT): $(GLES_CM_SRC) $(GLES_DEPS)
+$(GLES_CM_OUT): $(GLES_CM_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so $< -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so $< $(GLES_EXT_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
 	cp $(GLES_CM_OUT) $(BUILD)/libGLESv1_CM.so
 
 define WL_CLIENT_RULE

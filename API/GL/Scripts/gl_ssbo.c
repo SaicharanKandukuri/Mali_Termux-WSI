@@ -1065,6 +1065,12 @@ static void xs_bind_textures(void) {
         }
         if (at != at0) RP(glActiveTexture, F_ui)(at0);
     }
+    /* Vertex SSBOs are sampled via GL_TEXTURE_BUFFER.  Mali 3.1 keeps the
+     * SSBO write cache separate from the texture fetch path, so pending
+     * storage/image writes (shadow tilemaps, draw command buffers, ...) are
+     * not visible to the buffer textures without a fetch barrier after the
+     * bindings are in place. */
+    if (active) RP(glMemoryBarrier, F_ui)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
     xs_apply_bases(glx_cur_prog);
 }
 

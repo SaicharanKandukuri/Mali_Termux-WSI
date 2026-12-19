@@ -622,7 +622,7 @@ static char* glsl_try_spirv_path(const char* src) {
      * This skips source preparation, glslang, optimization and cross on warm
      * starts while the post-translation metadata (image decls, clip distance,
      * dual-source blending) is still rebuilt below as on a cold translate. */
-    static const unsigned CROSS_CACHE_VER = 2;
+    static const unsigned CROSS_CACHE_VER = 4;
     unsigned long long hraw = 1469598103934665603ULL;
     for (const unsigned char* q = (const unsigned char*)src; *q; q++) { hraw ^= *q; hraw *= 1099511628211ULL; }
     hraw ^= (unsigned long long)stage_kind * 1099511628211ULL;
@@ -675,6 +675,8 @@ static char* glsl_try_spirv_path(const char* src) {
         unsigned long long h = 1469598103934665603ULL;
         for (const unsigned char* q = (const unsigned char*)prep; *q; q++) { h ^= *q; h *= 1099511628211ULL; }
         h ^= (unsigned long long)stage_kind + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        /* Bump when the SPIR-V optimization pass list changes. */
+        h ^= 3ULL * 0xbf58476d1ce4e5b9ULL;
         char cache_path[512] = {0};
         if (cache_dir[0])
             snprintf(cache_path, sizeof cache_path, "%s/%016llx_%d.spv", cache_dir, h, stage_kind);

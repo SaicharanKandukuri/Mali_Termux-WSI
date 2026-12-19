@@ -506,13 +506,61 @@ GLC void glDrawElementsInstanced(unsigned mode, int count, unsigned type, const 
     { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
     gl_erchk("DrawElementsInstanced");
 }
+
+/* Mali drops baseInstance from gl_InstanceID when a geometry shader is
+ * attached to the program (indirect draws only expose gl_InstanceID starting
+ * at 0).  Compensate by supplying our xl_BaseInstance uniform for those
+ * programs.  Programs without a geometry shader already receive the offset
+ * in gl_InstanceID from the driver. */
+static int dx_prog_has_gs(unsigned prog) {
+    static signed char cache[8192];
+    static int init;
+    if (!init) { memset(cache, -1, sizeof cache); init = 1; }
+    if (prog >= sizeof cache) return 0;
+    if (cache[prog] >= 0) return cache[prog];
+    typedef void (*P_gpi)(unsigned, unsigned, int*);
+    typedef void (*P_gas)(unsigned, int, int*, unsigned*);
+    typedef void (*P_gsi)(unsigned, unsigned, int*);
+    P_gpi gpi = (P_gpi)dlsym(G_mali, "glGetProgramiv");
+    P_gas gas = (P_gas)dlsym(G_mali, "glGetAttachedShaders");
+    P_gsi gsi = (P_gsi)dlsym(G_mali, "glGetShaderiv");
+    int has = 0;
+    if (gpi && gas && gsi) {
+        int n = 0;
+        gpi(prog, 0x8B85, &n); /* GL_ATTACHED_SHADERS */
+        unsigned sh[8];
+        if (n > 8) n = 8;
+        if (n > 0) {
+            int cnt = 0;
+            gas(prog, n, &cnt, sh);
+            for (int i = 0; i < cnt; i++) {
+                int ty = 0;
+                gsi(sh[i], 0x8B4F, &ty); /* GL_SHADER_TYPE */
+                if (ty == 0x8DD9) { has = 1; break; } /* GL_GEOMETRY_SHADER */
+            }
+        }
+    }
+    cache[prog] = (signed char)has;
+    return has;
+}
+
+
 GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
     dx_drawdbg("DrawArraysIndirect", (int)mode, (int)(size_t)ind, 0);
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
+    unsigned bi = 0, bv = 0;
+    ind_get_bi_bv(0, ind, &bi, &bv);
+    int prog = 0, use_bi = 0;
+    if (bi) {
+        RP(glGetIntegerv, void (*)(unsigned, int*))(0x8B8D, &prog);
+        use_bi = (prog > 0 && dx_prog_has_gs((unsigned)prog));
+        if (use_bi) xb_set("xl_BaseInstance", (int)bi);
+    }
     typedef void (*P)(unsigned, const void*);
     RP(glDrawArraysIndirect, P)(mode, ind);
+    if (use_bi) xb_set("xl_BaseInstance", 0);
     { mrt_draw_call dc = { 6, mode, 0, 0, 0, 0, 0, ind }; mrt_extra_draw(&dc); }
     dx_drawdbg_post();
     gl_erchk("DrawArraysIndirect");
@@ -530,11 +578,18 @@ GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
     gl_errclr();
     unsigned bi = 0, bv = 0;
     ind_get_bi_bv(1, ind, &bi, &bv);
+    int prog = 0, use_bi = 0;
+    if (bi) {
+        RP(glGetIntegerv, void (*)(unsigned, int*))(0x8B8D, &prog);
+        use_bi = (prog > 0 && dx_prog_has_gs((unsigned)prog));
+        if (use_bi) xb_set("xl_BaseInstance", (int)bi);
+    }
     if (bv) xb_set("xl_BaseVertex", (int)bv);
     typedef void (*P)(unsigned, unsigned, const void*);
     RP(glDrawElementsIndirect, P)(mode, type, ind);
     { mrt_draw_call dc = { 7, mode, 0, 0, 0, 0, type, ind }; mrt_extra_draw(&dc); }
     if (bv) xb_set("xl_BaseVertex", 0);
+    if (use_bi) xb_set("xl_BaseInstance", 0);
     dx_drawdbg_post();
     if (gl_erchk_on()) {
         unsigned er = RP(glGetError, unsigned (*)(void))();

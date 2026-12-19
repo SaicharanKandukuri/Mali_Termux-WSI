@@ -2036,6 +2036,559 @@ static void gv_repl_ident(const char* s, size_t n, const char* nm, const char* r
     }
 }
 
+/* ---- Recursive compute work-group virtualization ----
+ * A logical work-group of N > 256 invocations is emulated by P physical
+ * invocations looping K = N / P virtual chunks.  Every barrier() must
+ * synchronize all virtual invocations, including barriers inside uniform
+ * loops/branches, so the main body is parsed into statements and emitted in
+ * phases: each phase runs all K chunks (with per-chunk local storage), then
+ * executes a physical barrier before the next phase. */
+typedef struct gvt_node gvt_node;
+enum { GVT_SIMPLE = 0, GVT_BARRIER, GVT_BLOCK, GVT_IF, GVT_FOR, GVT_WHILE, GVT_DO, GVT_SWITCH };
+struct gvt_node {
+    int kind;
+    size_t a, z;
+    size_t hdr_a, hdr_z;
+    gvt_node** list;
+    int n, cap;
+    gvt_node* body;
+    gvt_node* els;
+    int has_barrier;
+    int is_decl;
+    gv_decl decl;
+    int hoist_idx;
+};
+typedef struct {
+    char name[64], type[96], gname[32];
+    int is_scalar, id;
+} gvt_hoist;
+typedef struct {
+    const char* src;
+    size_t n;
+    gvt_hoist* hs;
+    int nh, cap;
+    int next_id;
+    unsigned K, P, wx, wy, wz;
+} gvt_ctx;
+typedef struct gvt_scope {
+    struct gvt_scope* parent;
+    int* ids;
+    int n, cap;
+} gvt_scope;
+
+static int gvt_is_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int gvt_kw_at(const char* s, size_t n, size_t i, const char* kw) {
+    size_t l = strlen(kw);
+    if (i + l > n || memcmp(s + i, kw, l)) return 0;
+    if (i && gv_idch(s[i - 1])) return 0;
+    if (i + l < n && gv_idch(s[i + l])) return 0;
+    return 1;
+}
+
+/* matching close delimiter, starting at s[i] == open; returns index of close or n */
+static size_t gvt_match_delim(const char* s, size_t n, size_t i, char open, char close) {
+    int d = 0;
+    for (size_t k = i; k < n; ) {
+        if (k + 1 < n && s[k] == '/' && s[k + 1] == '/') { while (k < n && s[k] != '\n') k++; continue; }
+        if (k + 1 < n && s[k] == '/' && s[k + 1] == '*') {
+            k += 2; while (k + 1 < n && !(s[k] == '*' && s[k + 1] == '/')) k++;
+            k = k + 1 < n ? k + 2 : n; continue;
+        }
+        if (s[k] == '"' || s[k] == '\'') {
+            char q = s[k++]; while (k < n && s[k] != q) { if (s[k] == '\\' && k + 1 < n) k += 2; else k++; }
+            if (k < n) k++; continue;
+        }
+        if (s[k] == open) d++;
+        else if (s[k] == close) { d--; if (d == 0) return k; }
+        k++;
+    }
+    return n;
+}
+
+static int gvt_is_barrier_tok(const char* s, size_t a, size_t z) {
+    size_t i = gv_skip_cs(s, z, a);
+    if (!gvt_kw_at(s, z, i, "barrier")) return 0;
+    i += 7;
+    i = gv_skip_cs(s, z, i);
+    if (i >= z || s[i] != '(') return 0;
+    i++; i = gv_skip_cs(s, z, i);
+    if (i >= z || s[i] != ')') return 0;
+    i++; i = gv_skip_cs(s, z, i);
+    if (i >= z || s[i] != ';') return 0;
+    i++; i = gv_skip_cs(s, z, i);
+    return i >= z;
+}
+
+static int gvt_range_has_barrier(const char* s, size_t a, size_t z) {
+    for (size_t i = a; i + 7 <= z; ) {
+        if (i + 1 < z && s[i] == '/' && s[i + 1] == '/') { while (i < z && s[i] != '\n') i++; continue; }
+        if (i + 1 < z && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; while (i + 1 < z && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i = i + 1 < z ? i + 2 : z; continue;
+        }
+        if (s[i] == '"' || s[i] == '\'') {
+            char q = s[i++]; while (i < z && s[i] != q) { if (s[i] == '\\' && i + 1 < z) i += 2; else i++; }
+            if (i < z) i++; continue;
+        }
+        if (gvt_is_ident_start(s[i])) {
+            size_t j = i; while (j < z && gv_idch(s[j])) j++;
+            if (j - i == 7 && !memcmp(s + i, "barrier", 7)) {
+                size_t q = gv_skip_cs(s, z, j);
+                if (q < z && s[q] == '(') {
+                    q++; q = gv_skip_cs(s, z, q);
+                    if (q < z && s[q] == ')') {
+                        q++; q = gv_skip_cs(s, z, q);
+                        if (q < z && s[q] == ';') return 1;
+                    }
+                }
+            }
+            i = j; continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static gvt_node* gvt_node_new(int kind, size_t a, size_t z) {
+    gvt_node* n = calloc(1, sizeof *n);
+    if (!n) return NULL;
+    n->kind = kind; n->a = a; n->z = z; n->hoist_idx = -1;
+    return n;
+}
+
+static void gvt_node_free(gvt_node* n) {
+    if (!n) return;
+    gvt_node_free(n->body);
+    gvt_node_free(n->els);
+    for (int i = 0; i < n->n; i++) gvt_node_free(n->list[i]);
+    free(n->list);
+    free(n);
+}
+
+static void gvt_list_add(gvt_node*** list, int* n, int* cap, gvt_node* nd) {
+    if (*n == *cap) {
+        int nc = *cap ? *cap * 2 : 8;
+        gvt_node** nl = realloc(*list, (size_t)nc * sizeof *nl);
+        if (!nl) return;
+        *list = nl; *cap = nc;
+    }
+    (*list)[(*n)++] = nd;
+}
+
+static gvt_node* gvt_parse_stmt(gvt_ctx* c, size_t* io);
+static void gvt_parse_list(gvt_ctx* c, size_t a, size_t z, gvt_node*** out, int* on) {
+    const char* s = c->src;
+    size_t pos = a;
+    gvt_node** list = NULL; int n = 0, cap = 0;
+    for (;;) {
+        pos = gv_skip_cs(s, z, pos);
+        if (pos >= z) break;
+        size_t before = pos;
+        gvt_node* nd = gvt_parse_stmt(c, &pos);
+        if (!nd || nd->z <= before) { gvt_node_free(nd); break; }
+        gvt_list_add(&list, &n, &cap, nd);
+    }
+    *out = list; *on = n;
+}
+
+static gvt_node* gvt_parse_stmt(gvt_ctx* c, size_t* io) {
+    const char* s = c->src;
+    size_t n = c->n;
+    size_t pos = gv_skip_cs(s, n, *io);
+    if (pos >= n) { *io = n; return gvt_node_new(GVT_SIMPLE, pos, pos); }
+    if (s[pos] == '{') {
+        size_t close = gvt_match_delim(s, n, pos, '{', '}');
+        if (close >= n) close = n - 1;
+        gvt_node* nd = gvt_node_new(GVT_BLOCK, pos, close + 1);
+        if (!nd) { *io = n; return NULL; }
+        gvt_parse_list(c, pos + 1, close, &nd->list, &nd->n);
+        for (int i = 0; i < nd->n; i++) if (nd->list[i]->has_barrier) nd->has_barrier = 1;
+        *io = nd->z;
+        return nd;
+    }
+    if (gvt_kw_at(s, n, pos, "if")) {
+        size_t p = gv_skip_cs(s, n, pos + 2);
+        if (p < n && s[p] == '(') {
+            size_t cl = gvt_match_delim(s, n, p, '(', ')');
+            if (cl < n) {
+                gvt_node* nd = gvt_node_new(GVT_IF, pos, 0);
+                if (!nd) { *io = n; return NULL; }
+                nd->hdr_a = p + 1; nd->hdr_z = cl;
+                size_t q = cl + 1;
+                nd->body = gvt_parse_stmt(c, &q);
+                q = gv_skip_cs(s, n, q);
+                if (gvt_kw_at(s, n, q, "else")) {
+                    q += 4;
+                    nd->els = gvt_parse_stmt(c, &q);
+                }
+                nd->z = nd->els ? nd->els->z : (nd->body ? nd->body->z : q);
+                nd->has_barrier = (nd->body && nd->body->has_barrier) ||
+                                  (nd->els && nd->els->has_barrier);
+                *io = nd->z;
+                return nd;
+            }
+        }
+    }
+    if (gvt_kw_at(s, n, pos, "for") || gvt_kw_at(s, n, pos, "while")) {
+        int is_for = (s[pos] == 'f');
+        size_t p = gv_skip_cs(s, n, pos + (is_for ? 3 : 5));
+        if (p < n && s[p] == '(') {
+            size_t cl = gvt_match_delim(s, n, p, '(', ')');
+            if (cl < n) {
+                gvt_node* nd = gvt_node_new(is_for ? GVT_FOR : GVT_WHILE, pos, 0);
+                if (!nd) { *io = n; return NULL; }
+                nd->hdr_a = p + 1; nd->hdr_z = cl;
+                size_t q = cl + 1;
+                nd->body = gvt_parse_stmt(c, &q);
+                nd->z = nd->body ? nd->body->z : q;
+                nd->has_barrier = nd->body && nd->body->has_barrier;
+                *io = nd->z;
+                return nd;
+            }
+        }
+    }
+    if (gvt_kw_at(s, n, pos, "do")) {
+        size_t q = pos + 2;
+        gvt_node* nd = gvt_node_new(GVT_DO, pos, 0);
+        if (!nd) { *io = n; return NULL; }
+        nd->body = gvt_parse_stmt(c, &q);
+        q = gv_skip_cs(s, n, q);
+        if (gvt_kw_at(s, n, q, "while")) {
+            q = gv_skip_cs(s, n, q + 5);
+            if (q < n && s[q] == '(') {
+                size_t cl = gvt_match_delim(s, n, q, '(', ')');
+                if (cl < n) {
+                    nd->hdr_a = q + 1; nd->hdr_z = cl;
+                    q = gv_skip_cs(s, n, cl + 1);
+                    if (q < n && s[q] == ';') q++;
+                }
+            }
+        }
+        nd->z = q;
+        nd->has_barrier = nd->body && nd->body->has_barrier;
+        *io = nd->z;
+        return nd;
+    }
+    if (gvt_kw_at(s, n, pos, "switch")) {
+        size_t p = gv_skip_cs(s, n, pos + 6);
+        size_t cl = (p < n && s[p] == '(') ? gvt_match_delim(s, n, p, '(', ')') : n;
+        size_t brace = (cl < n) ? gv_skip_cs(s, n, cl + 1) : n;
+        size_t close = (brace < n && s[brace] == '{') ? gvt_match_delim(s, n, brace, '{', '}') : n;
+        gvt_node* nd = gvt_node_new(GVT_SWITCH, pos, close < n ? close + 1 : n);
+        if (!nd) { *io = n; return NULL; }
+        nd->hdr_a = (cl < n && p < cl) ? p + 1 : p;
+        nd->hdr_z = cl < n ? cl : p;
+        nd->has_barrier = gvt_range_has_barrier(s, pos, nd->z);
+        *io = nd->z;
+        return nd;
+    }
+    /* simple statement: up to top-level ';' */
+    size_t i = pos;
+    int par = 0, br = 0, bd = 0;
+    for (; i < n; ) {
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i = i + 1 < n ? i + 2 : n; continue;
+        }
+        if (s[i] == '"' || s[i] == '\'') {
+            char q = s[i++]; while (i < n && s[i] != q) { if (s[i] == '\\' && i + 1 < n) i += 2; else i++; }
+            if (i < n) i++; continue;
+        }
+        char ch = s[i];
+        if (ch == '(') par++;
+        else if (ch == ')' && par) par--;
+        else if (ch == '[') br++;
+        else if (ch == ']' && br) br--;
+        else if (ch == '{') bd++;
+        else if (ch == '}' && bd) bd--;
+        else if (ch == ';' && !par && !br && !bd) { i++; break; }
+        else if (ch == '}' && !par && !br && !bd) { break; }
+        i++;
+    }
+    size_t z = i;
+    int is_bar = gvt_is_barrier_tok(s, pos, z);
+    gvt_node* nd = gvt_node_new(is_bar ? GVT_BARRIER : GVT_SIMPLE, pos, z);
+    if (!nd) { *io = n; return NULL; }
+    if (is_bar) nd->has_barrier = 1;
+    if (!is_bar) {
+        gv_decl d;
+        if (z > pos && gv_try_decl(s, n, pos, &d) && d.semi + 1 == z) {
+            nd->is_decl = 1;
+            nd->decl = d;
+        }
+    }
+    *io = z;
+    return nd;
+}
+
+static int gvt_scope_find(gvt_ctx* c, gvt_scope* sc, const char* name) {
+    for (; sc; sc = sc->parent) {
+        for (int i = sc->n - 1; i >= 0; i--) {
+            int id = sc->ids[i];
+            if (id >= 0 && !strcmp(c->hs[id].name, name)) return id;
+        }
+    }
+    return -1;
+}
+
+static void gvt_scope_add(gvt_scope* sc, int id) {
+    if (sc->n == sc->cap) {
+        int nc = sc->cap ? sc->cap * 2 : 8;
+        int* ni = realloc(sc->ids, (size_t)nc * sizeof *ni);
+        if (!ni) return;
+        sc->ids = ni; sc->cap = nc;
+    }
+    sc->ids[sc->n++] = id;
+}
+
+static int gvt_stmt_header_uses(gvt_ctx* c, gvt_node* st, const char* name) {
+    if (!st || !st->has_barrier) return 0;
+    switch (st->kind) {
+    case GVT_FOR:
+    case GVT_WHILE:
+    case GVT_DO:
+        if (st->hdr_z > st->hdr_a) {
+            size_t hl = st->hdr_z - st->hdr_a;
+            char* seg = malloc(hl + 1);
+            int found = 0;
+            if (seg) {
+                memcpy(seg, c->src + st->hdr_a, hl);
+                seg[hl] = 0;
+                found = gv_seg_has_ident(seg, hl, name);
+                free(seg);
+            }
+            if (found) return 1;
+        }
+        return gvt_stmt_header_uses(c, st->body, name);
+    case GVT_IF:
+        return gvt_stmt_header_uses(c, st->body, name) ||
+               gvt_stmt_header_uses(c, st->els, name);
+    case GVT_BLOCK:
+        for (int i = 0; i < st->n; i++)
+            if (gvt_stmt_header_uses(c, st->list[i], name)) return 1;
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static void gvt_repl_scoped(gvt_ctx* c, gv_buf* out, const char* s,
+                            size_t a, size_t z, gvt_scope* sc, int chunked) {
+    for (size_t i = a; i < z; ) {
+        if (i + 1 < z && s[i] == '/' && s[i + 1] == '/') {
+            size_t j = i; while (j < z && s[j] != '\n') j++;
+            gv_put(out, s + i, j - i); i = j; continue;
+        }
+        if (i + 1 < z && s[i] == '/' && s[i + 1] == '*') {
+            size_t j = i + 2; while (j + 1 < z && !(s[j] == '*' && s[j + 1] == '/')) j++;
+            j = j + 1 < z ? j + 2 : z;
+            gv_put(out, s + i, j - i); i = j; continue;
+        }
+        if (s[i] == '"' || s[i] == '\'') {
+            char q = s[i]; size_t j = i + 1;
+            while (j < z && s[j] != q) { if (s[j] == '\\' && j + 1 < z) j += 2; else j++; }
+            if (j < z) j++;
+            gv_put(out, s + i, j - i); i = j; continue;
+        }
+        if (gvt_is_ident_start(s[i])) {
+            size_t j = i + 1;
+            while (j < z && gv_idch(s[j])) j++;
+            char nm[96];
+            size_t nl = j - i;
+            if (nl < sizeof nm) {
+                memcpy(nm, s + i, nl); nm[nl] = 0;
+                if (!(i > 0 && s[i - 1] == '.')) {
+                    int id = gvt_scope_find(c, sc, nm);
+                    if (id >= 0) {
+                        gvt_hoist* h = &c->hs[id];
+                        gv_str(out, h->gname);
+                        if (!h->is_scalar) gv_str(out, chunked ? "[xs_c]" : "[0u]");
+                        i = j; continue;
+                    }
+                }
+            }
+            gv_put(out, s + i, nl); i = j; continue;
+        }
+        gv_put(out, s + i, 1); i++;
+    }
+}
+
+static void gvt_chunk_open(gvt_ctx* c, gv_buf* out) {
+    char buf[512];
+    snprintf(buf, sizeof buf,
+        "for (uint xs_c = 0u; xs_c < %uu; xs_c++) {\n"
+        "  xs_v_linear = xs_c * %uu + xs_p;\n"
+        "  xs_v_local = uvec3(xs_v_linear %% %uu,\n"
+        "                     (xs_v_linear / %uu) %% %uu,\n"
+        "                     xs_v_linear / (%uu * %uu));\n"
+        "  xs_v_global = gl_WorkGroupID * uvec3(%uu, %uu, %uu) + xs_v_local;\n"
+        "  {\n",
+        c->K, c->P, c->wx, c->wx, c->wy, c->wx, c->wy, c->wx, c->wy, c->wz);
+    gv_str(out, buf);
+}
+
+static void gvt_chunk_close(gv_buf* out) {
+    gv_str(out, "\n  }\n}\n");
+}
+
+static void gvt_emit_block(gvt_ctx* c, gv_buf* out, gvt_scope* parent,
+                           gvt_node** list, int n);
+static void gvt_emit_control(gvt_ctx* c, gv_buf* out, gvt_scope* sc, gvt_node* nd);
+
+static void gvt_emit_hoist_decl(gvt_ctx* c, gv_buf* out, gvt_scope* sc, gvt_node* nd) {
+    if (nd->hoist_idx < 0 || nd->hoist_idx >= c->nh) return;
+    gvt_hoist* h = &c->hs[nd->hoist_idx];
+    if (nd->decl.has_init) {
+        gv_str(out, h->gname);
+        if (!h->is_scalar) gv_str(out, "[xs_c]");
+        gv_str(out, " = ");
+        gvt_repl_scoped(c, out, c->src, nd->decl.init_a, nd->decl.init_z, sc, 1);
+        gv_str(out, ";");
+    }
+    gv_str(out, "\n");
+}
+
+static void gvt_emit_child_body(gvt_ctx* c, gv_buf* out, gvt_scope* sc, gvt_node* child) {
+    if (!child) return;
+    if (child->kind == GVT_BLOCK) {
+        gvt_emit_block(c, out, sc, child->list, child->n);
+    } else {
+        gvt_node* tmp = child;
+        gvt_emit_block(c, out, sc, &tmp, 1);
+    }
+}
+
+static void gvt_emit_control(gvt_ctx* c, gv_buf* out, gvt_scope* sc, gvt_node* nd) {
+    switch (nd->kind) {
+    case GVT_BLOCK:
+        gv_str(out, "{\n");
+        gvt_emit_block(c, out, sc, nd->list, nd->n);
+        gv_str(out, "}\n");
+        break;
+    case GVT_IF:
+        gv_str(out, "if (");
+        gvt_repl_scoped(c, out, c->src, nd->hdr_a, nd->hdr_z, sc, 0);
+        gv_str(out, ") {\n");
+        gvt_emit_child_body(c, out, sc, nd->body);
+        gv_str(out, "}");
+        if (nd->els) {
+            gv_str(out, " else {\n");
+            gvt_emit_child_body(c, out, sc, nd->els);
+            gv_str(out, "}");
+        }
+        gv_str(out, "\n");
+        break;
+    case GVT_FOR:
+        gv_str(out, "for (");
+        gvt_repl_scoped(c, out, c->src, nd->hdr_a, nd->hdr_z, sc, 0);
+        gv_str(out, ") {\n");
+        gvt_emit_child_body(c, out, sc, nd->body);
+        gv_str(out, "}\n");
+        break;
+    case GVT_WHILE:
+        gv_str(out, "while (");
+        gvt_repl_scoped(c, out, c->src, nd->hdr_a, nd->hdr_z, sc, 0);
+        gv_str(out, ") {\n");
+        gvt_emit_child_body(c, out, sc, nd->body);
+        gv_str(out, "}\n");
+        break;
+    case GVT_DO:
+        gv_str(out, "do {\n");
+        gvt_emit_child_body(c, out, sc, nd->body);
+        gv_str(out, "} while (");
+        gvt_repl_scoped(c, out, c->src, nd->hdr_a, nd->hdr_z, sc, 0);
+        gv_str(out, ");\n");
+        break;
+    case GVT_SWITCH:
+        /* Switches containing barriers are not present in the shader corpus;
+         * emit unchanged so the compiler still sees the original construct. */
+        gv_put(out, c->src + nd->a, nd->z - nd->a);
+        gv_str(out, "\n");
+        break;
+    default:
+        break;
+    }
+}
+
+static void gvt_emit_block(gvt_ctx* c, gv_buf* out, gvt_scope* parent,
+                           gvt_node** list, int n) {
+    gvt_scope sc;
+    memset(&sc, 0, sizeof sc);
+    sc.parent = parent;
+
+    int first_new = c->nh;
+    for (int i = 0; i < n; i++) {
+        gvt_node* nd = list[i];
+        if (!nd || nd->kind != GVT_SIMPLE || !nd->is_decl) continue;
+        int id = c->nh;
+        if (id == c->cap) {
+            int nc = c->cap ? c->cap * 2 : 64;
+            gvt_hoist* nh = realloc(c->hs, (size_t)nc * sizeof *nh);
+            if (!nh) continue;
+            c->hs = nh; c->cap = nc;
+        }
+        gvt_hoist* h = &c->hs[c->nh++];
+        memset(h, 0, sizeof *h);
+        snprintf(h->name, sizeof h->name, "%s", nd->decl.name);
+        snprintf(h->type, sizeof h->type, "%s", nd->decl.type);
+        h->id = c->next_id++;
+        h->is_scalar = 0;
+        nd->hoist_idx = id;
+        gvt_scope_add(&sc, id);
+    }
+    /* A hoisted variable referenced in the header of a barrier-containing loop
+     * must be a single uniform scalar shared by all chunks: the loop header runs
+     * once per physical invocation, outside the per-chunk loops. */
+    for (int id = first_new; id < c->nh; id++) {
+        gvt_hoist* h = &c->hs[id];
+        int scalar = 0;
+        for (int i = 0; i < n && !scalar; i++)
+            if (list[i]->has_barrier && gvt_stmt_header_uses(c, list[i], h->name))
+                scalar = 1;
+        h->is_scalar = scalar;
+        snprintf(h->gname, sizeof h->gname, "xs_%c%d", scalar ? 'u' : 'g', h->id);
+    }
+
+    gv_buf phase = {0};
+    int phase_any = 0;
+#define GVT_FLUSH_PHASE() do { \
+        if (phase_any) { \
+            gvt_chunk_open(c, out); \
+            if (phase.p) gv_put(out, phase.p, phase.n); \
+            gvt_chunk_close(out); \
+            free(phase.p); memset(&phase, 0, sizeof phase); \
+            phase_any = 0; \
+        } \
+    } while (0)
+
+    for (int i = 0; i < n; i++) {
+        gvt_node* nd = list[i];
+        if (!nd) continue;
+        if (nd->kind == GVT_BARRIER) {
+            GVT_FLUSH_PHASE();
+            gv_str(out, "barrier();\n");
+        } else if (nd->has_barrier) {
+            GVT_FLUSH_PHASE();
+            gvt_emit_control(c, out, &sc, nd);
+        } else if (nd->kind == GVT_SIMPLE && nd->is_decl && nd->hoist_idx >= 0) {
+            gvt_emit_hoist_decl(c, &phase, &sc, nd);
+            phase_any = 1;
+        } else {
+            gvt_repl_scoped(c, &phase, c->src, nd->a, nd->z, &sc, 1);
+            gv_str(&phase, "\n");
+            phase_any = 1;
+        }
+    }
+    GVT_FLUSH_PHASE();
+#undef GVT_FLUSH_PHASE
+    free(phase.p);
+    free(sc.ids);
+}
+
 static char* gv_virtualize_compute(const char* b, size_t n, size_t* out_n) {
     unsigned orig[3]; gv_span spans[16]; int conflict = 0, bad = 0;
     int ns = gv_parse_local_size(b, n, orig, spans, 16, &conflict, &bad);
@@ -2172,177 +2725,32 @@ static char* gv_virtualize_compute(const char* b, size_t n, size_t* out_n) {
     while (decl_start > 0 && (b2[decl_start - 1] == ' ' || b2[decl_start - 1] == '\t')) decl_start--;
     gv_put(&res, b2, decl_start);
 
-    /* split main body at top-level barrier(); statements */
-    gv_span* bs = NULL; int nb = 0, bcap = 0;
-    int bd = 0;
-    for (size_t i = body_a; i < body_z; ) {
-        if (b2[i] == '/' && i + 1 < b2n && b2[i + 1] == '/') { while (i < body_z && b2[i] != '\n') i++; continue; }
-        if (b2[i] == '/' && i + 1 < b2n && b2[i + 1] == '*') { i += 2; while (i + 1 < body_z && !(b2[i] == '*' && b2[i + 1] == '/')) i++; i += 2; continue; }
-        if (b2[i] == '{') { bd++; i++; continue; }
-        if (b2[i] == '}') { if (bd) bd--; i++; continue; }
-        if ((b2[i] >= 'a' && b2[i] <= 'z') || b2[i] == '_') {
-            size_t j = i; while (j < body_z && gv_idch(b2[j])) j++;
-            if (bd == 0 && j - i == 7 && !memcmp(b2 + i, "barrier", 7)) {
-                size_t q = j; while (q < body_z && s1d_ws(b2[q])) q++;
-                if (q < body_z && b2[q] == '(') {
-                    q++; while (q < body_z && s1d_ws(b2[q])) q++;
-                    if (q < body_z && b2[q] == ')') {
-                        q++; while (q < body_z && s1d_ws(b2[q])) q++;
-                        if (q < body_z && b2[q] == ';') {
-                            q++;
-                            if (nb == bcap) {
-                                int nc = bcap ? bcap * 2 : 16;
-                                gv_span* nbs = realloc(bs, (size_t)nc * sizeof *nbs);
-                                if (!nbs) { free(bs); free(res.p); free(b2); *out_n = 0; return NULL; }
-                                bs = nbs; bcap = nc;
-                            }
-                            bs[nb].a = i; bs[nb].z = q;
-                            nb++;
-                            i = q; continue;
-                        }
-                    }
-                }
-            }
-            i = j; continue;
-        }
-        i++;
-    }
-    int nseg = nb + 1;
-    size_t* seg_a = calloc((size_t)nseg, sizeof *seg_a);
-    size_t* seg_z = calloc((size_t)nseg, sizeof *seg_z);
-    char** seg_txt = calloc((size_t)nseg, sizeof *seg_txt);
-    size_t* seg_len = calloc((size_t)nseg, sizeof *seg_len);
-    if (!seg_a || !seg_z || !seg_txt || !seg_len) {
-        free(seg_a); free(seg_z); free(seg_txt); free(seg_len);
-        free(bs); free(res.p); free(b2); *out_n = 0; return NULL;
-    }
-    for (int seg = 0; seg < nseg; seg++) {
-        seg_a[seg] = (seg == 0) ? body_a : bs[seg - 1].z;
-        seg_z[seg] = (seg == nb) ? body_z : bs[seg].a;
-        seg_len[seg] = seg_z[seg] - seg_a[seg];
-    }
-    enum { GV_MAXD = 48 };
-    gv_decl* decls = calloc((size_t)nseg * GV_MAXD, sizeof(gv_decl));
-    int* ndecl = calloc((size_t)nseg, sizeof(int));
-    gv_hoist ho[96]; int nho = 0;
-    if (decls && ndecl) {
-        for (int seg = 0; seg < nseg; seg++) {
-            ndecl[seg] = 0;
-            gv_find_decls(b2 + seg_a[seg], seg_len[seg], decls + (size_t)seg * GV_MAXD, GV_MAXD, &ndecl[seg]);
-        }
-        for (int seg = 0; seg < nseg; seg++) {
-            gv_decl* ds = decls + (size_t)seg * GV_MAXD;
-            for (int di = 0; di < ndecl[seg]; di++) {
-                int used_later = 0;
-                for (int t = seg + 1; t < nseg && !used_later; t++)
-                    if (gv_seg_has_ident(b2 + seg_a[t], seg_len[t], ds[di].name)) used_later = 1;
-                if (!used_later || nho >= 96) continue;
-                gv_hoist* h = &ho[nho];
-                memcpy(h->type, ds[di].type, sizeof h->type);
-                memcpy(h->name, ds[di].name, sizeof h->name);
-                snprintf(h->gname, sizeof h->gname, "xs_gv_%d", nho);
-                h->seg = seg;
-                nho++;
-            }
-        }
-        /* transform each segment: rewrite hoisted declarations and references */
-        for (int seg = 0; seg < nseg; seg++) {
-            gv_buf cur = {0};
-            gv_put(&cur, b2 + seg_a[seg], seg_len[seg]);
-            /* declaration edits, descending position */
-            int hidx[96], nh = 0;
-            for (int h = 0; h < nho; h++) if (ho[h].seg == seg) hidx[nh++] = h;
-            for (int a = 0; a < nh; a++)
-                for (int b2i = a + 1; b2i < nh; b2i++) {
-                    if (hidx[b2i] > hidx[a]) { int t = hidx[a]; hidx[a] = hidx[b2i]; hidx[b2i] = t; }
-                }
-            /* find matching decl for each hoisted name in this segment */
-            for (int a = 0; a < nh; a++) {
-                int h = hidx[a];
-                gv_decl* ds = decls + (size_t)seg * GV_MAXD;
-                int found = -1;
-                for (int di = 0; di < ndecl[seg]; di++)
-                    if (!strcmp(ds[di].name, ho[h].name)) { found = di; break; }
-                if (found < 0) continue;
-                gv_decl* d = &ds[found];
-                if (d->st >= cur.n || d->semi >= cur.n) continue;
-                gv_buf rep = {0};
-                char gbuf[80];
-                snprintf(gbuf, sizeof gbuf, "%s[xs_c]", ho[h].gname);
-                if (d->has_init) {
-                    gv_put(&rep, gbuf, strlen(gbuf));
-                    gv_put(&rep, " = ", 3);
-                    if (d->init_z > d->init_a)
-                        gv_put(&rep, b2 + seg_a[seg] + d->init_a, d->init_z - d->init_a);
-                    else
-                        gv_put(&rep, "0", 1);
-                    gv_put(&rep, ";", 1);
-                } else {
-                    gv_put(&rep, ";", 1);
-                }
-                size_t oldn = d->semi + 1 - d->st;
-                if (rep.n > oldn) {
-                    gv_buf nxt = {0};
-                    gv_put(&nxt, cur.p, d->st);
-                    gv_put(&nxt, rep.p ? rep.p : "", rep.n);
-                    gv_put(&nxt, cur.p + d->semi + 1, cur.n - (d->semi + 1));
-                    free(cur.p); cur = nxt;
-                } else {
-                    memcpy(cur.p + d->st, rep.p ? rep.p : "", rep.n);
-                    if (rep.n < oldn) {
-                        memmove(cur.p + d->st + rep.n, cur.p + d->semi + 1, cur.n - (d->semi + 1));
-                        cur.n -= oldn - rep.n;
-                    }
-                    cur.p[cur.n] = 0;
-                }
-                free(rep.p);
-            }
-            /* token replacements for hoisted names declared in seg<=this */
-            for (int h = 0; h < nho; h++) {
-                if (ho[h].seg > seg) continue;
-                char gbuf[80];
-                snprintf(gbuf, sizeof gbuf, "%s[xs_c]", ho[h].gname);
-                gv_buf nxt = {0};
-                gv_repl_ident(cur.p ? cur.p : "", cur.n, ho[h].name, gbuf, &nxt);
-                free(cur.p); cur = nxt;
-            }
-            seg_txt[seg] = cur.p ? cur.p : strdup("");
-            seg_len[seg] = cur.n;
-        }
-    }
+    gvt_ctx c;
+    memset(&c, 0, sizeof c);
+    c.src = b2; c.n = b2n;
+    c.K = K; c.P = P; c.wx = wx; c.wy = wy; c.wz = wz;
+    gvt_node** list = NULL; int ln = 0;
+    gvt_parse_list(&c, body_a, body_z, &list, &ln);
+
     gv_buf wrap = {0};
-    char buf[512], pre[256];
-    snprintf(pre, sizeof pre,
-        "void main() {\n"
-        "  uint xs_p = gl_LocalInvocationID.x;\n");
-    snprintf(buf, sizeof buf,
-        "  for (uint xs_c = 0u; xs_c < %uu; xs_c++) {\n"
-        "    xs_v_linear = xs_c * %uu + xs_p;\n"
-        "    xs_v_local = uvec3(xs_v_linear %% %uu,\n"
-        "                       (xs_v_linear / %uu) %% %uu,\n"
-        "                       xs_v_linear / (%uu * %uu));\n"
-        "    xs_v_global = gl_WorkGroupID * uvec3(%uu, %uu, %uu) + xs_v_local;\n",
-        K, P, wx, wx, wy, wx, wy, wx, wy, wz);
-    for (int h = 0; h < nho; h++) {
-        char gd[160];
-        snprintf(gd, sizeof gd, "%s %s[%uu];\n", ho[h].type, ho[h].gname, K);
+    gv_str(&wrap, "void main() {\n  uint xs_p = gl_LocalInvocationID.x;\n");
+    gvt_emit_block(&c, &wrap, NULL, list, ln);
+    gv_str(&wrap, "}\n");
+
+    for (int hi = 0; hi < c.nh; hi++) {
+        char gd[192];
+        gvt_hoist* h = &c.hs[hi];
+        if (h->is_scalar)
+            snprintf(gd, sizeof gd, "%s %s;\n", h->type, h->gname);
+        else
+            snprintf(gd, sizeof gd, "%s %s[%uu];\n", h->type, h->gname, K);
         gv_str(&res, gd);
     }
-    gv_str(&wrap, pre);
-    for (int seg = 0; seg < nseg; seg++) {
-        gv_str(&wrap, buf);
-        gv_str(&wrap, "    {\n");
-        if (seg_txt[seg]) gv_put(&wrap, seg_txt[seg], seg_len[seg]);
-        else gv_put(&wrap, b2 + seg_a[seg], seg_len[seg]);
-        gv_str(&wrap, "\n    }\n  }\n");
-        if (seg < nseg - 1) gv_str(&wrap, "  barrier();\n");
-    }
-    gv_str(&wrap, "}\n");
     gv_put(&res, wrap.p ? wrap.p : "", wrap.n);
     free(wrap.p);
-    for (int seg = 0; seg < nseg; seg++) free(seg_txt[seg]);
-    free(seg_txt); free(seg_len); free(seg_a); free(seg_z); free(bs);
-    free(decls); free(ndecl);
+    for (int li = 0; li < ln; li++) gvt_node_free(list[li]);
+    free(list);
+    free(c.hs);
     gv_put(&res, b2 + body_z + 1, b2n - (body_z + 1));
     free(b2);
     *out_n = res.n;

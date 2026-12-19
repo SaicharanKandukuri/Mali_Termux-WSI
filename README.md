@@ -86,6 +86,7 @@ To run this WSI shim and achieve hardware acceleration, your device and environm
 - [Roadmap](#roadmap)
 - [Notes from Arm engineers](#notes-from-arm-engineers)
 - [Third-party code](#third-party-code)
+- [Architecture](#architecture)
 
 | Library | Path | Output | Summary |
 |---|---|---|---|
@@ -1915,3 +1916,252 @@ VA-API applications (mpv, ffmpeg, ...) use the phone's hardware decoder.
   For build instructions, see [vkd3d build](#build-vkd3d-shader-from-source).
 - `src/mingw-w64` – mingw-w64 headers (`dxgiformat.h`), used for DXGI format
   values. See the license notices in the headers.
+
+## Architecture
+
+Follow a frame from the application to the display. The desktop GL column
+shows the compatibility paths available to applications such as Blender.
+Native GLES and Vulkan bypass desktop GL translation. GPU layout and
+scheduling vary by Mali generation.
+
+```text
++============================================================================+
+|                                                                            |
+|                       M A L I   T E R M U X   W S I                        |
+|                                                                            |
+|               Desktop graphics on Android's native Mali GPU                |
+|                                                                            |
++============================================================================+
+                                      |
+             +------------------------+-------------------------+
+             |                        |                         |
+             v                        v                         v
+    +-----------------+      +-----------------+       +-----------------+
+    |     Blender     |      |    Minecraft    |       |     Firefox     |
+    |      EEVEE      |      |      Games      |       |     KDE / Qt    |
+    +-----------------+      +-----------------+       +-----------------+
+             +------------------------+-------------------------+
+                                      |
+                                      v
++============================================================================+
+|                           APPLICATION INTERFACES                           |
+|                                                                            |
+|    OpenGL    GLX    EGL    GLES    Vulkan    WGL    GLFW    GLU    GLUT    |
++============================================================================+
+             |                          |                        |
+             v                          v                        v
++-------------------------+   +-------------------+  +-----------------------+
+|        DESKTOP GL       |   |    NATIVE GLES    |  |         VULKAN        |
+|        libGL.so.1       |   |   libGLESv2.so.2  |  |     libvulkan.so.1    |
+|                         |   |                   |  |                       |
+|  Desktop API emulation  |   |   API forwarding  |  |   Vendor HAL loader   |
+|       GLX over EGL      |   |  Symbol dispatch  |  |    Surface creation   |
+|    Extension handling   |   | GLES entry points |  |   Swapchain handling  |
+|      State tracking     |   |   Direct X11 WSI  |  |    External memory    |
++-------------------------+   +-------------------+  +-----------------------+
+             |                          |                        |
+             v                          v                        v
++---------------------------------+     |            +-----------------------+
+|        SHADER TRANSLATION       |     |            |    VULKAN DISPATCH    |
+|                                 |     |            |                       |
+|           Desktop GLSL          |     |            |  AArch64 trampolines  |
+|                |                |     |            |     Device queues     |
+|                v                |     |            |    Synchronization    |
+|             glslang             |     |            |   Queue presentation  |
+|                |                |     |            +-----------------------+
+|                v                |     |                        |
+|              SPIR-V             |     |                        |
+|                |                |     |                        |
+|                v                |     |                        |
+|      SPIRV-Tools optimizer      |     |                        |
+|                |                |     |                        |
+|                v                |     |                        |
+|           SPIRV-Cross           |     |                        |
+|                |                |     |                        |
+|                v                |     |                        |
+|          GLSL ES / ESSL         |     |                        |
+|                                 |     |                        |
+|   Direct GLSL translation path  |     |                        |
+|  Shader cache and driver fixes  |     |                        |
++---------------------------------+     |                        |
+                 |                      +------------+           |
+                 v                                   |           |
++------------------------------------------------+   |           |
+|             DESKTOP COMPATIBILITY              |   |           |
+|                                                |   |           |
+|                COMPUTE SHADERS                 |   |           |
+|  +------------------------------------------+  |   |           |
+|  | Workgroup virtualization                 |  |   |           |
+|  | 1024 logical invocations -> 4 x 256      |  |   |           |
+|  | Recursive barrier-aware rewriting        |  |   |           |
+|  | Virtual invocation IDs                   |  |   |           |
+|  | Per-invocation local storage             |  |   |           |
+|  +------------------------------------------+  |   |           |
+|                                                |   |           |
+|              MEMORY AND RESOURCES              |   |           |
+|  +------------------------------------------+  |   |           |
+|  | Vertex SSBO reads -> buffer textures     |  |   |           |
+|  | 256-entry cache with LRU eviction        |  |   |           |
+|  | Binding and buffer offset tracking       |  |   |           |
+|  | Image bindings and atomics               |  |   |           |
+|  +------------------------------------------+  |   |           |
+|                                                |   |           |
+|               GRAPHICS PIPELINE                |   |           |
+|  +------------------------------------------+  |   |           |
+|  | Multiple render target emulation         |  |   |           |
+|  | Masked replay across viewports           |  |   |           |
+|  | Geometry shader transformations          |  |   |           |
+|  | Base vertex and base instance            |  |   |           |
+|  | Indirect draws and instancing            |  |   |           |
+|  | Clip control and coordinate conversion   |  |   |           |
+|  | Direct State Access emulation            |  |   |           |
+|  | Legacy fixed-function support            |  |   |           |
+|  +------------------------------------------+  |   |           |
+|                                                |   |           |
+|              TEXTURES AND FORMATS              |   |           |
+|  +------------------------------------------+  |   |           |
+|  | 1D textures -> single-row 2D textures    |  |   |           |
+|  | S3TC / RGTC / BPTC texture handling      |  |   |           |
+|  | GPU decoding and CPU fallback            |  |   |           |
+|  | Format and channel conversion            |  |   |           |
+|  +------------------------------------------+  |   |           |
+|                                                |   |           |
+|               DRIVER WORKAROUNDS               |   |           |
+|  +------------------------------------------+  |   |           |
+|  | GLSL type and precision corrections      |  |   |           |
+|  | Mali compiler bitmask workarounds        |  |   |           |
+|  | Shader compilation retries               |  |   |           |
+|  | Device-specific fixes                    |  |   |           |
+|  +------------------------------------------+  |   |           |
++------------------------------------------------+   |           |
+                        |                  +---------+           |
+                        v                  v                     |
++-------------------------------------------------+              |
+|                EGL / GLES BRIDGE                |              |
+|                                                 |              |
+|   Context management       Surface management   |              |
+|  Framebuffer handling     Native buffer import  |              |
+|  GLX translation          Extension resolution  |              |
+|  AArch64 trampolines      Dynamic symbol lookup |              |
++-------------------------------------------------+              |
+                        |                                        |
+                        +-------------+--------------------------+
+                                      |
+                                      v
++============================================================================+
+|                        ANDROID NATIVE DRIVER ACCESS                        |
+|                                                                            |
+|          Bionic linker  /  SP-HAL namespace  /  Vendor libraries           |
++============================================================================+
+                   |                                      |
+                   v                                      v
+    +-----------------------------+        +-----------------------------+
+    |     Arm Mali EGL / GLES     |        |       Arm Mali Vulkan       |
+    |                             |        |                             |
+    |     Native ESSL compiler    |        |    Native SPIR-V compiler   |
+    |     Register allocation     |        |     Pipeline compilation    |
+    |    Instruction scheduling   |        |       Command buffers       |
+    |    GPU resource handling    |        |       Queue submission      |
+    +-----------------------------+        +-----------------------------+
+                   +------------------+-------------------+
+                                      |
+                                      v
++============================================================================+
+|                            ANDROID LINUX KERNEL                            |
+|                                                                            |
+|         Mali kbase driver  /  GPU scheduling  /  Memory management         |
++============================================================================+
+                                      |
+                                      v
++============================================================================+
+|                 ARM MALI GPU  /  Simplified hardware view                  |
+|                                                                            |
+|    +------------------------------------------------------------------+    |
+|    |              Job Manager or Command Stream Frontend              |    |
+|    +------------------------------------------------------------------+    |
+|                                     |                                      |
+|             +-----------------------+-----------------------+              |
+|             v                       v                       v              |
+|   +-------------------+   +-------------------+   +-------------------+    |
+|   |   Shader Core 0   |   |   Shader Core 1   |   |   Shader Core N   |    |
+|   |                   |   |                   |   |                   |    |
+|   | Execution engines |   | Execution engines |   | Execution engines |    |
+|   |    Texture unit   |   |    Texture unit   |   |    Texture unit   |    |
+|   |    Load / store   |   |    Load / store   |   |    Load / store   |    |
+|   |   Rasterization   |   |   Rasterization   |   |   Rasterization   |    |
+|   |   Depth / blend   |   |   Depth / blend   |   |   Depth / blend   |    |
+|   |    Tile storage   |   |    Tile storage   |   |    Tile storage   |    |
+|   +-------------------+   +-------------------+   +-------------------+    |
+|             |                       |                       |              |
+|             +-----------------------+-----------------------+              |
+|                                     |                                      |
+|   +-------------------+   +-------------------+   +-------------------+    |
+|   |       Tiler       |   |  Shared L2 cache  |   |        MMU        |    |
+|   +-------------------+   +-------------------+   +-------------------+    |
++============================================================================+
+                                      |
+                                      v
++============================================================================+
+|                           UNIFIED SYSTEM MEMORY                            |
+|                                                                            |
+|    Geometry    Textures    SSBOs    UBOs    Shadow maps    Framebuffers    |
+|                                                                            |
+|                  AHardwareBuffer  /  dma-buf  /  EGLImage                  |
++============================================================================+
+                                      |
+                                      v
++============================================================================+
+|                         WINDOW SYSTEM INTEGRATION                          |
+|                                                                            |
+|                   GPU flip / swizzle / resolve as needed                   |
+|                                     |                                      |
+|               Shared buffer handles for windowed fast paths                |
+|             +-----------------------+-----------------------+              |
+|             v                       v                       v              |
+|   +-------------------+   +-------------------+   +-------------------+    |
+|   |     X11 / XCB     |   |      WAYLAND      |   |      HEADLESS     |    |
+|   |                   |   |                   |   |                   |    |
+|   |    DRI3 import    |   |    linux-dmabuf   |   |      Pbuffers     |    |
+|   |       Pixmap      |   |     wl_buffer     |   |    Surfaceless    |    |
+|   |      Present      |   |   Surface commit  |   |   Offscreen FBO   |    |
+|   |     IdleNotify    |   |   Buffer release  |   |    Image output   |    |
+|   +-------------------+   +-------------------+   +-------------------+    |
+|             +-----------+-----------+                                      |
+|                         |                                                  |
+|                         v                                                  |
+|             Zero CPU-copy fast path                                        |
+|             CPU copy fallback                                              |
++============================================================================+
+                          |
+                          v
+           +-----------------------------+
+           |     Android display path    |
+           |     SurfaceFlinger / HWC    |
+           +-----------------------------+
+                          |
+                          v
+                   +-------------+
+                   |   DISPLAY   |
+                   +-------------+
+
++============================================================================+
+|                           ADDITIONAL API BRIDGES                           |
+|                                                                            |
+|    OpenCL    ----->  Native Mali OpenCL driver                             |
+|    OpenVG    ----->  GLES shader-based vector rendering                    |
+|    D3D10     ----->  DXBC -> SPIR-V -> GLSL ES (experimental C API)        |
+|    GBM       ----->  Android Hardware Buffers                              |
+|    DRM/KMS   ----->  Userspace display emulation                           |
+|    VA-API    ----->  Android MediaCodec                                    |
+|                                                                            |
++============================================================================+
+```
+
+**Zero-copy presentation** means the display server can read the shared
+buffer without a CPU copy of the pixels. The GL path can still use a GPU
+pass on swap. When sharing is unavailable, Vulkan can fall back to CPU
+copies. Headless rendering skips the display server entirely.
+
+The diagram groups the main paths. Shader workarounds depend on the program
+and driver. See [OpenGL](#opengl), [EGL](#egl) and [Vulkan](#vulkan) for
+the supported features and limitations.

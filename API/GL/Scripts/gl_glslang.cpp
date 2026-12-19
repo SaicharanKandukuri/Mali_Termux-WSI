@@ -20,9 +20,70 @@ extern "C" int shader_spirv_optimize(const unsigned* words, size_t count,
     if (!words || count < 5) return 1;
     spvtools::Optimizer optimizer(SPV_ENV_OPENGL_4_5);
     optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
-    optimizer.RegisterPerformancePasses();
+    /* Same pass order as RegisterPerformancePasses(), except for --merge-blocks.
+     * --merge-blocks folds loop header/body/continue into a single-block loop,
+     * which some SPIRV-Cross builds lower with the loop increment before the
+     * body.  That miscompiles visibility counts/draw commands (it broke EEVEE
+     * shadow culling with multiple casters).  Keep the standard loop blocks. */
+    static const char* const kPerformancePasses[] = {
+        "--wrap-opkill",
+        "--eliminate-dead-branches",
+        "--merge-return",
+        "--inline-entry-points-exhaustive",
+        "--eliminate-dead-functions",
+        "--eliminate-dead-code-aggressive",
+        "--private-to-local",
+        "--eliminate-local-single-block",
+        "--eliminate-local-single-store",
+        "--eliminate-dead-code-aggressive",
+        "--scalar-replacement=0",
+        "--convert-local-access-chains",
+        "--eliminate-local-single-block",
+        "--eliminate-local-single-store",
+        "--eliminate-dead-code-aggressive",
+        "--ssa-rewrite",
+        "--eliminate-dead-code-aggressive",
+        "--ccp",
+        "--eliminate-dead-code-aggressive",
+        "--loop-unroll",
+        "--eliminate-dead-branches",
+        "--redundancy-elimination",
+        "--combine-access-chains",
+        "--simplify-instructions",
+        "--scalar-replacement=0",
+        "--convert-local-access-chains",
+        "--eliminate-local-single-block",
+        "--eliminate-local-single-store",
+        "--eliminate-dead-code-aggressive",
+        "--ssa-rewrite",
+        "--eliminate-dead-code-aggressive",
+        "--vector-dce",
+        "--eliminate-dead-inserts",
+        "--eliminate-dead-branches",
+        "--simplify-instructions",
+        "--if-conversion",
+        "--copy-propagate-arrays",
+        "--reduce-load-size",
+        "--eliminate-dead-code-aggressive",
+        "--redundancy-elimination",
+        "--eliminate-dead-branches",
+        "--simplify-instructions",
+    };
+    int reg_ok = 1;
+    for (const char* flag : kPerformancePasses) {
+        if (!optimizer.RegisterPassFromFlag(flag)) { reg_ok = 0; break; }
+    }
     std::vector<uint32_t> optimized;
-    if (!optimizer.Run((const uint32_t*)words, count, &optimized) || optimized.empty()) return 2;
+    if (!reg_ok) {
+        spvtools::Optimizer fallback(SPV_ENV_OPENGL_4_5);
+        fallback.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+        fallback.RegisterPerformancePasses();
+        std::vector<uint32_t> fallback_out;
+        if (!fallback.Run((const uint32_t*)words, count, &fallback_out) || fallback_out.empty()) return 2;
+        optimized = std::move(fallback_out);
+    } else {
+        if (!optimizer.Run((const uint32_t*)words, count, &optimized) || optimized.empty()) return 2;
+    }
     unsigned* w = (unsigned*)malloc(optimized.size() * sizeof(unsigned));
     if (!w) return 3;
     memcpy(w, optimized.data(), optimized.size() * sizeof(unsigned));

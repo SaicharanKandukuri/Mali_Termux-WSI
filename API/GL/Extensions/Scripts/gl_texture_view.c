@@ -57,7 +57,7 @@ struct tv_tex {
   tv_tex *next;
 };
 
-struct tv_ctx { tv_hooks h; tv_tex *tab[HASH]; };
+struct tv_ctx { tv_hooks h; tv_tex *tab[HASH]; uint64_t epoch; };
 
 /* ---------- format tables (spec tables 8.X.2) ---------- */
 
@@ -225,6 +225,7 @@ static void flush(tv_ctx *c, tv_store *s, tv_tex *except) {
     s->version++;
     d->proxy_ver = s->version;
     s->dirty_proxy = NULL;
+    c->epoch++;
   }
 }
 
@@ -271,11 +272,12 @@ GLuint tv_on_delete(tv_ctx *c, GLuint name) {
 
 /* ---------- TextureViewOES ---------- */
 
-GLenum tv_texture_view(tv_ctx *c, GLuint tex, GLenum target, GLuint orig, GLenum ifmt,
+static GLenum tv_texture_view_impl(tv_ctx *c, GLuint tex, GLenum target, GLuint orig, GLenum ifmt,
                        GLuint minlevel, GLuint numlevels, GLuint minlayer, GLuint numlayers) {
   const tv_hooks *h = &c->h;
   if (!tex) return GL_INVALID_VALUE;
-  tv_tex *v = find(c, tex);
+  /* lenient_names: tolerate a glGenTextures that was not routed through tv_on_gen */
+  tv_tex *v = h->lenient_names ? add(c, tex) : find(c, tex);
   if (!v || v->target || v->st) return GL_INVALID_OPERATION;
   tv_tex *o = find(c, orig);
   if (!o) return GL_INVALID_VALUE;
@@ -342,6 +344,23 @@ GLenum tv_texture_view(tv_ctx *c, GLuint tex, GLenum target, GLuint orig, GLenum
   return 0;
 }
 
+/* TV_DEBUG=1 in the environment: explain every error returned by TextureView on stderr. */
+GLenum tv_texture_view(tv_ctx *c, GLuint tex, GLenum target, GLuint orig, GLenum ifmt,
+                       GLuint minlevel, GLuint numlevels, GLuint minlayer, GLuint numlayers) {
+  GLenum e = tv_texture_view_impl(c, tex, target, orig, ifmt, minlevel, numlevels, minlayer, numlayers);
+  if (e && getenv("TV_DEBUG")) {
+    tv_tex *v = find(c, tex), *o = find(c, orig);
+    fprintf(stderr, "[tv] TextureView -> 0x%x  tex=%u(%s%s%s) target=0x%x ifmt=0x%x lvl=%u+%u lay=%u+%u\n"
+            "[tv]   orig=%u(%s) st=%d imm=%d tgt=0x%x fmt=0x%x levels=%d layers=%d size=%dx%d\n",
+            e, tex, v ? "known" : "UNKNOWN name", v && v->target ? ",already-bound" : "", v && v->st ? ",has-storage" : "",
+            target, ifmt, minlevel, numlevels, minlayer, numlayers,
+            orig, o ? "known" : "UNKNOWN name", o && o->st, o ? o->immutable : 0, o ? o->target : 0,
+            o ? o->app_fmt : 0, o ? o->num_levels : 0, o ? o->num_layers : 0,
+            o && o->st ? o->st->w : 0, o && o->st ? o->st->h : 0);
+  }
+  return e;
+}
+
 /* ---------- params ---------- */
 
 static int pidx(GLenum pn) {
@@ -400,6 +419,7 @@ int tv_resolve(tv_ctx *c, GLuint name, int for_image, tv_bound *o) {
   o->level_off = t->min_level; o->layer_off = t->min_layer;
   o->num_levels = t->num_levels; o->num_layers = t->num_layers;
   o->srgb_mode = t->srgb;
+  o->shared = s->refs > 1;
 
   if (s->refs == 1 && t->kind == K_PLAIN) { s->bound = NULL; return 1; }  /* untouched fast path */
 
@@ -445,6 +465,29 @@ void tv_mark_written(tv_ctx *c, GLuint name) {
   tv_tex *t = find(c, name);
   if (!t || !t->st || (t->st->refs == 1 && t->kind == K_PLAIN)) return;
   tv_store *s = t->st;
+  c->epoch++;
   if (t->kind == K_TIER2) { flush(c, s, t); s->dirty_proxy = t; }   /* proxy is newest */
   else { flush(c, s, NULL); s->version++; }
+}
+
+void tv_mark_store_written(tv_ctx *c, GLuint name) {
+  tv_tex *t = find(c, name);
+  if (!t || !t->st || (t->st->refs == 1 && t->kind == K_PLAIN)) return;
+  tv_store *s = t->st;
+  c->epoch++;
+  flush(c, s, NULL);                      /* a proxy holding newer data must land first */
+  s->version++;                           /* every proxy (including t's own) is now stale */
+}
+
+uint64_t tv_epoch(tv_ctx *c) { return c->epoch; }
+
+void tv_sync(tv_ctx *c, GLuint name) {
+  tv_tex *t = find(c, name);
+  if (!t || !t->st || (t->st->refs == 1 && t->kind == K_PLAIN)) return;
+  tv_store *s = t->st;
+  flush(c, s, t->kind == K_TIER2 ? t : NULL);
+  if (t->kind == K_TIER2 && t->proxy && s->dirty_proxy != t && t->proxy_ver != s->version) {
+    copy_range(c, t, 1);
+    t->proxy_ver = s->version;
+  }
 }

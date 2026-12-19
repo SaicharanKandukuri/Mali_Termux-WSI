@@ -80,6 +80,7 @@ static int tv_ready(void) {
     h.has_buffer      = has_ext_name("GL_EXT_texture_buffer") || has_ext_name("GL_OES_texture_buffer");
     /* No shader rewriting: layer-clamped and sRGB-flipped views are served by Tier 2 proxies. */
     h.avoid_shader_variants = 1;
+    h.lenient_names = 1;          /* survive a glGenTextures that bypasses glGenTextures() below */
     g_tv = tv_create(&h);
     return tv_state = g_tv ? 1 : -1, tv_state > 0;
 }
@@ -174,7 +175,12 @@ EXPORT unsigned glGetError(void) {
 EXPORT void glTexParameteri(unsigned tgt, unsigned pn, int v) {
     if (tv_ready()) {
         unsigned n = tv_cur(tgt);
-        if (n && tv_on_param(g_tv, n, pn, v)) return;       /* deferred to bind/draw time */
+        if (n && tv_on_param(g_tv, n, pn, v)) {
+            tv_bound b;                                      /* apply now: the texture is bound on this unit,
+                                                              * and apps rarely rebind after glTexParameter */
+            tv_resolve(g_tv, n, 0, &b);
+            return;
+        }
     }
     if (real_glTexParameteri) real_glTexParameteri(tgt, pn, v);
 }
@@ -182,7 +188,11 @@ EXPORT void glTexParameterf(unsigned tgt, unsigned pn, float v) {
     if (tv_ready()) {
         unsigned n = tv_cur(tgt);
         /* LOD params are fractional; they are recorded truncated, so only enum-like params go through tv */
-        if (n && pn != 0x813A && pn != 0x813B && tv_on_param(g_tv, n, pn, (int)v)) return;
+        if (n && pn != 0x813A && pn != 0x813B && tv_on_param(g_tv, n, pn, (int)v)) {
+            tv_bound b;
+            tv_resolve(g_tv, n, 0, &b);
+            return;
+        }
     }
     if (real_glTexParameterf) real_glTexParameterf(tgt, pn, v);
 }
@@ -240,7 +250,10 @@ EXPORT void glBindImageTexture(unsigned unit, unsigned tex, int level, unsigned 
              * only happens for tier 1 views over array stores: add the offset in the shader. */
             real_glBindImageTexture(unit, b.real, level + b.level_off,
                                     layered, layered ? 0 : layer + b.layer_off, access, fmt);
-            if (access != 0x88B8 /* READ_ONLY */) tv_mark_written(g_tv, tex);
+            if (access != 0x88B8 /* READ_ONLY */) {
+                /* tier 1 writes land in the STORE; marking the proxy dirty would write stale data back */
+                if (b.tier == 1) tv_mark_store_written(g_tv, tex); else tv_mark_written(g_tv, tex);
+            }
             return;
         }
     }

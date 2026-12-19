@@ -45,6 +45,9 @@ typedef struct tv_hooks {
   /* 1 = never ask the shader for help: views that would need a layerOffset or an sRGB
    * conversion in the shader are served by a Tier 2 proxy instead (no shader changes). */
   unsigned avoid_shader_variants : 1;
+  /* 1 = a texture name unknown to tv (glGenTextures not tracked) is accepted as a fresh name
+   * in TextureView instead of INVALID_OPERATION. Recommended for shims. */
+  unsigned lenient_names : 1;
 } tv_hooks;
 
 typedef struct tv_ctx tv_ctx;
@@ -58,6 +61,7 @@ typedef struct tv_bound {
   int layer_off;      /* add to layer in the same calls; also the shader layerOffset uniform */
   int num_levels, num_layers;   /* view extent (layerCount uniform for textureSize().z) */
   int srgb_mode;      /* TV_SRGB_* */
+  int shared;         /* store is used by more than one texture object */
 } tv_bound;
 
 tv_ctx *tv_create(const tv_hooks *h);
@@ -83,7 +87,17 @@ int  tv_on_param(tv_ctx *c, GLuint name, GLenum pname, GLint v);
 /* GetTexParameter for TEXTURE_VIEW_* and TEXTURE_IMMUTABLE_LEVELS; returns 1 if handled. */
 int  tv_get_param(tv_ctx *c, GLuint name, GLenum pname, GLint *out);
 
-/* Call after any write (TexSubImage, FBO draw, image store, compute) to this texture. */
+/* Call after any write (TexSubImage, FBO draw) that went through this texture's resolved
+ * object (store for plain/tier0, proxy for tier 2). */
 void tv_mark_written(tv_ctx *c, GLuint name);
+/* Same, but for writes that landed in the STORE even though `name` is a tier-2 view
+ * (image stores/compute through a tier-1 binding). Never marks the proxy dirty. */
+void tv_mark_store_written(tv_ctx *c, GLuint name);
+
+/* Draw-time revalidation. tv_epoch() changes whenever a write may have made some proxy or
+ * store stale. tv_sync() only moves DATA (write-back / forward copy): it never binds
+ * textures or touches GL state, so it is safe to call right before a draw. */
+uint64_t tv_epoch(tv_ctx *c);
+void     tv_sync(tv_ctx *c, GLuint name);
 
 #endif

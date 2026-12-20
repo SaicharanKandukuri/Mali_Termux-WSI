@@ -55,7 +55,8 @@ typedef enum {
     MVTG_ERR_NUM_VIEWS_MISMATCH,    /* mismatched values across stages       */
     MVTG_ERR_NUM_VIEWS_MISSING,     /* a present stage omits num_views       */
     MVTG_ERR_EXTENSION_DISABLED,    /* feature used without #extension       */
-    MVTG_ERR_EXTENSION_UNSUPPORTED  /* #extension ... : require, unsupported */
+    MVTG_ERR_EXTENSION_UNSUPPORTED, /* #extension ... : require, unsupported */
+    MVTG_ERR_EMULATION_UNSUPPORTED  /* shader cannot be emulated (GS+gl_Layer)  */
 } mvtg_status;
 
 const char *mvtg_status_string(mvtg_status s);
@@ -67,14 +68,33 @@ const char *mvtg_status_string(mvtg_status s);
 /* Returns 1 if `name` appears as a whole token in the space-separated list. */
 int mvtg_ext_list_has(const char *list, const char *name);
 
-/* Stores support from the context's extension list (glGetString
- * (GL_EXTENSIONS) or the shim's internal list). Supported only if ALL of
- * these are present: GL_OVR_multiview, GL_OVR_multiview2,
- * GL_EXT_geometry_shader, GL_EXT_tessellation_shader. Returns 1 if
- * supported. */
+typedef enum {
+    MVTG_MODE_OFF = 0,   /* extension not offered; `require` is a clean error   */
+    MVTG_MODE_NATIVE,    /* driver exposes the extension itself: pass through   */
+    MVTG_MODE_EMULATED   /* prerequisites present, driver lacks/blacklisted:    */
+                         /* the shim must emulate (GS + gl_Layer); this module  */
+                         /* only reports the mode                                */
+} mvtg_mode;
+
+/* Decides the mode once per context from the extension list, GL_RENDERER and
+ * GL_VERSION (renderer/version may be NULL). Prerequisites: GL_OVR_multiview,
+ * GL_OVR_multiview2, GL_EXT_geometry_shader, GL_EXT_tessellation_shader.
+ *   auto (default): NATIVE only if the driver itself lists
+ *     GL_EXT_multiview_tessellation_geometry_shader and the GPU/driver is not
+ *     on the denylist (Mali-G52 + r32p1); EMULATED if only the prerequisites
+ *     are present; OFF otherwise.
+ * Environment override MALI_MVTG_MODE = auto | native | emulate | off
+ * (native/emulate still need the prerequisites). Returns mvtg_is_supported(). */
+int mvtg_init_ex(const char *gl_extensions, const char *renderer, const char *version);
+
+/* Same as mvtg_init_ex(gl_extensions, NULL, NULL). */
 int mvtg_init(const char *gl_extensions);
 
-/* Result of the last mvtg_init (0 before init). */
+mvtg_mode mvtg_get_mode(void);
+const char *mvtg_mode_string(mvtg_mode m);
+
+/* 1 only in MVTG_MODE_NATIVE (the extension is advertised and passed through
+ * to the driver). EMULATED returns 0 until the shim implements emulation. */
 int mvtg_is_supported(void);
 
 /* Appends " GL_EXT_multiview_tessellation_geometry_shader" to an extension
@@ -166,6 +186,99 @@ mvtg_status mvtg_validate_program(const mvtg_program_info *pi, int mvtg_enabled,
  * OVR_multiview code (unchanged). */
 mvtg_status mvtg_validate_draw(int fbo_is_multiview, const mvtg_program_info *pi,
                                int mvtg_enabled, char *log, size_t logsz);
+
+
+/* ---------------------------------------------------------------------- */
+/* Emulation (MVTG_MODE_EMULATED): GS + gl_Layer                           */
+/* ---------------------------------------------------------------------- */
+
+#define MVTG_BASE_UNIFORM "_mvtg_base"
+
+/* Rewrites ONE stage of a program that the shim emulates (multiview FBO
+ * replaced by a layered FBO, one GS invocation per view). Call it for every
+ * attached stage of such a program, never for programs that run on native
+ * OVR_multiview (VS+FS only).
+ *   VS : `layout(num_views = N) in;` is removed; GL_OVR_multiview(2) and the
+ *        mvtg #extension lines are blanked. gl_ViewID_OVR in a VS cannot be
+ *        emulated -> MVTG_ERR_EMULATION_UNSUPPORTED.
+ *   TCS/TES: num_views / gl_ViewID_OVR -> MVTG_ERR_EMULATION_UNSUPPORTED
+ *        (a trailing GS cannot make earlier stages view dependent).
+ *   GS : `num_views` -> `invocations`, gl_ViewID_OVR -> uint(gl_InvocationID),
+ *        EmitVertex() -> _mvtg_emit() (sets gl_Layer = _mvtg_base +
+ *        gl_InvocationID first). One line is inserted before the first token
+ *        (line numbers do not change). The shim sets the int uniform
+ *        MVTG_BASE_UNIFORM to the framebuffer's baseViewIndex before draws.
+ *        A GS that declares its own `invocations` is
+ *        MVTG_ERR_EMULATION_UNSUPPORTED.
+ *   FS : gl_ViewID_OVR -> MVTG_ERR_EMULATION_UNSUPPORTED; otherwise unchanged
+ *        except for the mvtg #extension line.
+ * *num_views receives the declared value (0 if none); `num_views` may be NULL.
+ * Comments are preserved; removed text is replaced by blanks. *out is
+ * allocated with malloc; free with mvtg_free(). */
+mvtg_status mvtg_emulate_shader(const char *src, mvtg_stage stage, char **out,
+                                unsigned *num_views, char *log, size_t logsz);
+
+/* Workaround for the Mali r32p1 state bug that applies to ordinary apps:
+ * removes `#extension GL_OVR_multiview(2)` lines from a shader that neither
+ * declares num_views nor uses gl_ViewID_OVR (the directive is then idle).
+ * A shader that does use them is returned unchanged. */
+mvtg_status mvtg_strip_idle_multiview_ext(const char *src, char **out,
+                                          char *log, size_t logsz);
+
+/* ---------------------------------------------------------------------- */
+/* Warmup (Mali r32p1: tess + OVR_multiview2 VS draws nothing if the        */
+/* process's first draw was GL_POINTS)                                      */
+/* ---------------------------------------------------------------------- */
+
+#ifndef MVTG_APIENTRY
+#define MVTG_APIENTRY
+#endif
+
+/* GLES entry points of the DRIVER (not of the shim's own exports). Types are
+ * binary compatible with GLenum/GLuint/GLint/GLsizei/GLboolean/GLchar. */
+typedef struct {
+    unsigned (MVTG_APIENTRY *CreateShader)(unsigned type);
+    void (MVTG_APIENTRY *ShaderSource)(unsigned s, int n, const char *const *str, const int *len);
+    void (MVTG_APIENTRY *CompileShader)(unsigned s);
+    void (MVTG_APIENTRY *DeleteShader)(unsigned s);
+    unsigned (MVTG_APIENTRY *CreateProgram)(void);
+    void (MVTG_APIENTRY *AttachShader)(unsigned p, unsigned s);
+    void (MVTG_APIENTRY *LinkProgram)(unsigned p);
+    void (MVTG_APIENTRY *UseProgram)(unsigned p);
+    void (MVTG_APIENTRY *DeleteProgram)(unsigned p);
+    void (MVTG_APIENTRY *GenTextures)(int n, unsigned *t);
+    void (MVTG_APIENTRY *DeleteTextures)(int n, const unsigned *t);
+    void (MVTG_APIENTRY *BindTexture)(unsigned target, unsigned t);
+    void (MVTG_APIENTRY *TexStorage2D)(unsigned target, int levels, unsigned fmt, int w, int h);
+    void (MVTG_APIENTRY *GenFramebuffers)(int n, unsigned *f);
+    void (MVTG_APIENTRY *DeleteFramebuffers)(int n, const unsigned *f);
+    void (MVTG_APIENTRY *BindFramebuffer)(unsigned target, unsigned f);
+    void (MVTG_APIENTRY *FramebufferTexture2D)(unsigned target, unsigned att, unsigned tex_target,
+                                               unsigned tex, int level);
+    void (MVTG_APIENTRY *Viewport)(int x, int y, int w, int h);
+    void (MVTG_APIENTRY *DrawArrays)(unsigned mode, int first, int count);
+    void (MVTG_APIENTRY *Finish)(void);
+    void (MVTG_APIENTRY *GetIntegerv)(unsigned pname, int *v);
+    void (MVTG_APIENTRY *Enable)(unsigned cap);
+    void (MVTG_APIENTRY *Disable)(unsigned cap);
+    unsigned char (MVTG_APIENTRY *IsEnabled)(unsigned cap);
+    unsigned (MVTG_APIENTRY *GetError)(void);
+} mvtg_gles_api;
+
+/* 1 if the current driver needs the warmup (denylisted GPU/driver).
+ * MALI_MVTG_WARMUP=0|1 overrides. Valid after mvtg_init/mvtg_init_ex. */
+int mvtg_driver_needs_warmup(void);
+
+/* Draws one GL_TRIANGLES triangle into a private 1x1 texture, once per
+ * process, only if mvtg_driver_needs_warmup(). Saves and restores program,
+ * framebuffer bindings, TEXTURE_2D binding, viewport, scissor test and
+ * rasterizer discard. The caller's pending glError (if any) is consumed by
+ * the draw's error check and returned in *saved_error so the shim can
+ * re-raise it (may be NULL). Returns 1 if the warmup ran in this call. */
+int mvtg_warmup_once(const mvtg_gles_api *api, unsigned *saved_error);
+
+/* Forgets that the warmup ran (tests). */
+void mvtg_warmup_reset(void);
 
 #ifdef __cplusplus
 }

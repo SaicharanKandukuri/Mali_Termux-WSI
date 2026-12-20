@@ -43,6 +43,53 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+// DtString: std::string, or - with DT_MINI_STRING - a tiny malloc-based replacement that only covers what the
+// shader-source assembly below needs. libGLESv2 (shim_bcn.cpp) defines DT_MINI_STRING so that it does not import
+// anything from libc++ at load time. Without the macro this is exactly std::string / std::to_string.
+#ifdef DT_MINI_STRING
+class DtString {
+public:
+    DtString() : p_(nullptr), n_(0), cap_(0) {}
+    DtString(const char* s) : p_(nullptr), n_(0), cap_(0) { append(s, std::strlen(s)); }
+    DtString(const DtString& o) : p_(nullptr), n_(0), cap_(0) { append(o.p_, o.n_); }
+    DtString(DtString&& o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) { o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+    DtString& operator=(const DtString& o) { if (this != &o) { n_ = 0; append(o.p_, o.n_); } return *this; }
+    DtString& operator=(DtString&& o) noexcept {
+        if (this != &o) { std::free(p_); p_ = o.p_; n_ = o.n_; cap_ = o.cap_; o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+        return *this;
+    }
+    ~DtString() { std::free(p_); }
+    DtString& operator+=(const char* s) { return append(s, std::strlen(s)); }
+    DtString& operator+=(const DtString& o) { return append(o.p_, o.n_); }
+    const char* c_str() const { return p_ ? p_ : ""; }
+private:
+    DtString& append(const char* s, std::size_t n) {
+        if (!n) return *this;
+        if (n_ + n + 1 > cap_) {
+            std::size_t c = cap_ ? cap_ : 64;
+            while (c < n_ + n + 1) c *= 2;
+            char* q = static_cast<char*>(std::realloc(p_, c));
+            if (!q) std::abort();
+            p_ = q; cap_ = c;
+        }
+        std::memcpy(p_ + n_, s, n);
+        n_ += n; p_[n_] = 0;
+        return *this;
+    }
+    char* p_; std::size_t n_, cap_;
+};
+inline DtString operator+(DtString a, const char* b)          { a += b; return a; }
+inline DtString operator+(const char* a, const DtString& b)   { DtString r(a); r += b; return r; }
+inline DtString operator+(DtString a, const DtString& b)      { a += b; return a; }
+inline DtString dtToString(int v) { char b[16]; std::snprintf(b, sizeof b, "%d", v); return DtString(b); }
+#else
+using DtString = std::string;
+inline std::string dtToString(int v) { return std::to_string(v); }
+#endif
 #include <vector>
 
 #if defined(DXT1_GL_HEADER)
@@ -229,8 +276,8 @@ static const uint8_t kBc7Anchor3b[64] = {
     15, 15, 15, 15, 3, 15, 15, 8,
 };
 
-inline std::string bc7GlslTables() {
-    std::string s;
+inline DtString bc7GlslTables() {
+    DtString s;
     char buf[32];
     auto emitU = [&](const char* name, const uint32_t* t) {
         s += "const uint "; s += name; s += "[64] = uint[64](";
@@ -1089,7 +1136,7 @@ static const Bc6Mode kBc6Modes[14] = {
     { 15, 0, 1, 16, 4, 4, 4, "R0.9.0 G0.9.0 B0.9.0 R1.3.0 R0.10.15 G1.3.0 G0.10.15 B1.3.0 B0.10.15" },
 };
 
-inline std::string bc6hGlslTables() {
+inline DtString bc6hGlslTables() {
     const int kStride = 24;
     int fields[14 * kStride];
     int cnt[14], code[14], two[14], tr[14], prec[14], dlt[14 * 3], map[32];
@@ -1123,10 +1170,10 @@ inline std::string bc6hGlslTables() {
         if (md.code >= 2) map[md.code] = m;
     }
 
-    std::string s;
+    DtString s;
     char buf[16];
     auto emit = [&](const char* name, const int* t, int n) {
-        s += "const int "; s += name; s += "["; s += std::to_string(n); s += "] = int["; s += std::to_string(n); s += "](";
+        s += "const int "; s += name; s += "["; s += dtToString(n); s += "] = int["; s += dtToString(n); s += "](";
         for (int i = 0; i < n; i++) { std::snprintf(buf, sizeof(buf), "%d%s", t[i], i < n - 1 ? "," : ""); s += buf; }
         s += ");\n";
     };
@@ -1696,12 +1743,12 @@ private:
     GLuint buildFormatProgram(DtFormat f, bool encoder) const {
         static const char* names[] = { "FMT_BC1", "FMT_BC2", "FMT_BC3", "FMT_BC4", "FMT_BC5", "FMT_BC7",
                                        "FMT_BC6H_UF16", "FMT_BC6H_SF16" };
-        std::string defs = std::string("#define ") + names[f] + " 1\n" +
+        DtString defs = DtString("#define ") + names[f] + " 1\n" +
                            "#define BLOCK_WORDS " + (dtBlockBytes(f) == 8 ? "2" : "4") + "\n";
-        std::string tables;
+        DtString tables;
         const char* body;
         if (f == DT_BC7) {
-            defs += "#define BC7_TOPN " + std::to_string(BC7_TOPN) + "\n";
+            defs += "#define BC7_TOPN " + dtToString(BC7_TOPN) + "\n";
             tables = dt_detail::bc7GlslTables();
             body = encoder ? dt_detail::kBc7Encoder : dt_detail::kBc7Decoder;
         } else if (dtIsFloatFormat(f)) {

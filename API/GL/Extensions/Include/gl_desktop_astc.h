@@ -972,7 +972,7 @@ public:
     bool encodeImageL(GLuint rgbaTex, int w, int h, GLuint outBuf, bool twoChannels) {
         GLuint& prog = twoChannels ? m_progLA : m_progL;
         if (!prog) {
-            const std::string defs = "#define ASTC_ITERS " + std::to_string(ASTC_ITERS) + "\n" +
+            const DtString defs = "#define ASTC_ITERS " + dtToString(ASTC_ITERS) + "\n" +
                                      (twoChannels ? "#define ASTC_LA 1\n" : "");
             const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kAstcEncoderL };
             prog = m_c.buildComputeProgram(srcs, 3, twoChannels ? "astc_encode_la" : "astc_encode_l");
@@ -993,7 +993,7 @@ public:
     // BC4 blocks (SSBO) -> ASTC CEM 0 blocks (SSBO) directly. Same output convention as the L encoder (swizzle R,0,0,1).
     bool transcodeBc4Direct(GLuint bcBuf, int w, int h, GLuint outBuf) {
         if (!m_progBc4) {
-            const std::string defs = "#define ASTC_ITERS " + std::to_string(ASTC_ITERS) + "\n";
+            const DtString defs = "#define ASTC_ITERS " + dtToString(ASTC_ITERS) + "\n";
             const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kBc4ToAstc };
             m_progBc4 = m_c.buildComputeProgram(srcs, 3, "bc4_to_astc");
         }
@@ -1014,7 +1014,7 @@ public:
     // whichever is closer. Same output convention as the LA encoder (swizzle R,A,0,1).
     bool transcodeBc5Direct(GLuint bcBuf, int w, int h, GLuint outBuf) {
         if (!m_progBc5) {
-            const std::string defs = "#define ASTC_ITERS " + std::to_string(ASTC_ITERS) + "\n";
+            const DtString defs = "#define ASTC_ITERS " + dtToString(ASTC_ITERS) + "\n";
             const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kBc5ToAstc };
             m_progBc5 = m_c.buildComputeProgram(srcs, 3, "bc5_to_astc");
         }
@@ -1125,7 +1125,7 @@ private:
 
     GLuint program() {
         if (!m_prog) {
-            const std::string defs = "#define ASTC_ITERS " + std::to_string(ASTC_ITERS) + "\n";
+            const DtString defs = "#define ASTC_ITERS " + dtToString(ASTC_ITERS) + "\n";
             const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kAstcEncoder };
             m_prog = m_c.buildComputeProgram(srcs, 3, "astc_encode");
         }

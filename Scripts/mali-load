@@ -1,0 +1,30 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# mali-load — run an app with Mali_Termux-WSI libraries
+# Usage: mali-load [--debug] <command> [args...]
+
+MALI_LOADERS="${MALI_LOADERS:-$HOME/Mali_Termux-WSI}"
+BUILD="$MALI_LOADERS/build"
+
+if [ ! -d "$BUILD" ]; then
+    echo "mali-load: build directory not found: $BUILD" >&2
+    echo "  set MALI_LOADERS or build the project first (make)" >&2
+    exit 1
+fi
+
+export MALI_LOADERS
+export BUILD
+export LIBVA_DRIVERS_PATH="$BUILD"
+export LD_LIBRARY_PATH="$BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_PRELOAD="$BUILD/libdrm.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
+
+if [ "$1" = "--debug" ]; then
+    shift
+    export EGL_DEBUG=1 GL_DEBUG=1 VULKAN_DEBUG=1
+fi
+
+if [ $# -eq 0 ]; then
+    echo "Usage: mali-load [--debug] <command> [args...]"
+    exit 0
+fi
+
+exec "$@"

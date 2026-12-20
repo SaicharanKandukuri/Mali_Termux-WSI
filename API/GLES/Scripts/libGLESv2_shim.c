@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <poll.h>
 #include "shim_dl.h"
+#include "../Include/shim_bcn.h"   /* BCn -> ASTC transcoding (shim_bcn.cpp) */
 
 typedef unsigned int EGLBoolean;
 typedef void* EGLDisplay;
@@ -216,6 +217,8 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef glTexStorage3D
 #undef glRenderbufferStorage
 #undef glReadPixels
+#undef glCompressedTexImage2D
+#undef glCompressedTexSubImage2D
 #undef glGenTextures
 #undef glDeleteTextures
 #undef glBindTexture
@@ -249,6 +252,8 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #define glTexStorage3D        shim_tramp_glTexStorage3D
 #define glRenderbufferStorage shim_tramp_glRenderbufferStorage
 #define glReadPixels          shim_tramp_glReadPixels
+#define glCompressedTexImage2D    shim_tramp_glCompressedTexImage2D
+#define glCompressedTexSubImage2D shim_tramp_glCompressedTexSubImage2D
 #endif
 
 /* AArch64 branch trampolines with optional call tracing and NULL-target guard */
@@ -290,6 +295,8 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef glTexStorage3D
 #undef glRenderbufferStorage
 #undef glReadPixels
+#undef glCompressedTexImage2D
+#undef glCompressedTexSubImage2D
 #undef glGenTextures
 #undef glDeleteTextures
 #undef glBindTexture
@@ -357,6 +364,8 @@ static unsigned (*real_glGetError)(void);
 static void     (*real_glPixelStorei)(unsigned, int);
 static void     (*real_glTexImage2D)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*);
 static void     (*real_glTexSubImage2D)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*);
+static void     (*real_glCompressedTexImage2D)(unsigned, int, unsigned, int, int, int, int, const void*);
+static void     (*real_glCompressedTexSubImage2D)(unsigned, int, int, int, int, int, unsigned, int, const void*);
 static void     (*real_glTexImage3D)(unsigned, int, int, int, int, int, int, unsigned, unsigned, const void*);
 static void     (*real_glTexSubImage3D)(unsigned, int, int, int, int, int, int, int, unsigned, unsigned, const void*);
 static void     (*real_glTexStorage2D)(unsigned, int, unsigned, int, int);
@@ -1129,6 +1138,8 @@ static void gles_shim_init(void) {
     *(void**)&real_glPixelStorei         = dlsym(G_mali, "glPixelStorei");
     *(void**)&real_glTexImage2D          = dlsym(G_mali, "glTexImage2D");
     *(void**)&real_glTexSubImage2D       = dlsym(G_mali, "glTexSubImage2D");
+    *(void**)&real_glCompressedTexImage2D    = dlsym(G_mali, "glCompressedTexImage2D");
+    *(void**)&real_glCompressedTexSubImage2D = dlsym(G_mali, "glCompressedTexSubImage2D");
     *(void**)&real_glTexImage3D          = dlsym(G_mali, "glTexImage3D");
     *(void**)&real_glTexSubImage3D       = dlsym(G_mali, "glTexSubImage3D");
     *(void**)&real_glTexStorage2D        = dlsym(G_mali, "glTexStorage2D");
@@ -1585,6 +1596,35 @@ static void restore_unpack(const unpack_state* st) {
     real_glPixelStorei(C_UNPACK_ALIGNMENT, st->align);
 }
 
+/* ---- BCn emulation: BC1-BC5 / BC7 -> ASTC 4x4, transcoded on the GPU (shim_bcn.cpp) ------------
+ * Env: SHIM_BCN=0 disables it; SHIM_BCN_BPTC=0 hides BC7 / GL_EXT_texture_compression_bptc.
+ * Needs GLES >= 3.1 (compute) and GL_KHR_texture_compression_astc_ldr. Skipped if the driver
+ * already exposes S3TC. 0 = off, 1 = active; undecided (no context yet) is not cached. */
+#define C_NUM_COMPRESSED_FMTS 0x86A2
+#define C_COMPRESSED_FMTS     0x86A3
+
+static int bcn_state(void) {
+    static int st = -1;
+    if (st >= 0) return st;
+    if (!real_glGetStringi || !real_glGetIntegerv || !real_glGetString) return 0;
+    if (!m_eglGetCurrentContext || !m_eglGetCurrentContext()) return 0;   /* too early: do not cache */
+
+    const char* env = getenv("SHIM_BCN");
+    if (env && env[0] == '0') return st = 0;
+
+    int maj = 0, min = 0;
+    const char* ver = (const char*)real_glGetString(C_VERSION);
+    const char* p = ver ? strstr(ver, "OpenGL ES ") : NULL;
+    if (!p || sscanf(p + 10, "%d.%d", &maj, &min) != 2 || maj * 10 + min < 31) return st = 0;
+    if (!has_ext_name("GL_KHR_texture_compression_astc_ldr")) return st = 0;
+    if (has_ext_name("GL_EXT_texture_compression_s3tc")) return st = 0;   /* native support */
+
+    if (bcn_init(glp) != 0) return st = 0;
+    if (gles_debug_enabled()) fprintf(stderr, "[gles-shim] BCn -> ASTC transcoding enabled\n");
+    return st = 1;
+}
+static int bcn_active(void) { return bcn_state() == 1; }
+
 static unsigned remap_norm16_ifmt(unsigned f);
 
 /* GL_OES_texture_view / GL_EXT_texture_view emulation (compiled into this libGLESv2 shim). */
@@ -1597,7 +1637,10 @@ static unsigned remap_norm16_ifmt(unsigned f) {
 
 EXPORT void glTexStorage2D(unsigned tgt, int levels, unsigned ifmt, int w, int h) {
     if (real_glTexStorage2D) {
+        unsigned bc_ifmt = ifmt;
+        if (bcn_active() && bcn_supported_ifmt(ifmt)) ifmt = bcn_astc_ifmt(ifmt);   /* BC -> ASTC 4x4 */
         real_glTexStorage2D(tgt, levels, remap_norm16_ifmt(ifmt), w, h);
+        if (ifmt != bc_ifmt) bcn_apply_swizzle(tgt, bc_ifmt);
         tv_after_storage(tgt, ifmt, levels, w, h, 1);
     }
 }
@@ -1663,6 +1706,24 @@ EXPORT void glTexSubImage2D(unsigned tgt, int lvl, int xoff, int yoff, int w, in
         return;
     }
     real_glTexSubImage2D(tgt, lvl, xoff, yoff, w, h, fmt, type, px);
+}
+
+EXPORT void glCompressedTexImage2D(unsigned tgt, int lvl, unsigned ifmt, int w, int h, int b,
+                                   int size, const void* data) {
+    if (bcn_active() && bcn_supported_ifmt(ifmt)) {
+        tv_map_write(tgt, &lvl, NULL);
+        if (bcn_compressed_tex_image2d(tgt, lvl, ifmt, w, h, b, size, data)) return;
+    }
+    if (real_glCompressedTexImage2D) real_glCompressedTexImage2D(tgt, lvl, ifmt, w, h, b, size, data);
+}
+
+EXPORT void glCompressedTexSubImage2D(unsigned tgt, int lvl, int x, int y, int w, int h,
+                                      unsigned ifmt, int size, const void* data) {
+    if (bcn_active() && bcn_supported_ifmt(ifmt)) {
+        tv_map_write(tgt, &lvl, NULL);
+        if (bcn_compressed_tex_subimage2d(tgt, lvl, x, y, w, h, ifmt, size, data)) return;
+    }
+    if (real_glCompressedTexSubImage2D) real_glCompressedTexSubImage2D(tgt, lvl, x, y, w, h, ifmt, size, data);
 }
 
 EXPORT void glTexImage3D(unsigned tgt, int lvl, int ifmt, int w, int h, int d,
@@ -1798,7 +1859,7 @@ static int tv_advertise_exts(void) {
 
 EXPORT const unsigned char* glGetString(unsigned name) {
     if (!real_glGetString) return NULL;
-    if (name == C_GL_EXTENSIONS && (norm16_needed() || tv_advertise_exts())) {
+    if (name == C_GL_EXTENSIONS && (norm16_needed() || tv_advertise_exts() || bcn_active())) {
         static char* buf;
         if (!buf) {
             const char* base = (const char*)real_glGetString(name);
@@ -1810,6 +1871,8 @@ EXPORT const unsigned char* glGetString(unsigned name) {
             if (marker) len += 1 + strlen(marker);
             for (int i = 0; i < TV_NEXTS; i++)
                 if (tv) len += 1 + strlen(TV_EXTS[i]);
+            int bcn = bcn_active();
+            if (bcn) for (int i = 0; i < bcn_ext_count(); i++) len += 1 + strlen(bcn_ext_name(i));
             buf = malloc(len);
             if (!buf) return real_glGetString(name);
             buf[0] = '\0';
@@ -1817,6 +1880,7 @@ EXPORT const unsigned char* glGetString(unsigned name) {
             if (n16) { strcat(buf, base && *base ? " " : ""); strcat(buf, NORM16_EXT); }
             if (marker) { strcat(buf, " "); strcat(buf, marker); }
             if (tv) for (int i = 0; i < TV_NEXTS; i++) { strcat(buf, " "); strcat(buf, TV_EXTS[i]); }
+            if (bcn) for (int i = 0; i < bcn_ext_count(); i++) { strcat(buf, " "); strcat(buf, bcn_ext_name(i)); }
         }
         return (const unsigned char*)buf;
     }
@@ -1836,8 +1900,12 @@ EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
                 pos++;
             }
         }
-        if (tv_advertise_exts() && idx >= pos && idx < pos + TV_NEXTS)
-            return (const unsigned char*)TV_EXTS[idx - pos];
+        if (tv_advertise_exts()) {
+            if (idx >= pos && idx < pos + TV_NEXTS) return (const unsigned char*)TV_EXTS[idx - pos];
+            pos += TV_NEXTS;
+        }
+        if (bcn_active() && idx >= pos && idx < pos + (unsigned)bcn_ext_count())
+            return (const unsigned char*)bcn_ext_name((int)(idx - pos));
     }
     return real_glGetStringi(name, idx);
 }
@@ -1848,6 +1916,13 @@ EXPORT void glGetIntegerv(unsigned pname, int* v) {
     if (pname == C_NUM_EXTENSIONS && v) {
         if (norm16_needed()) *v += norm16_emulated() ? 2 : 1;
         if (tv_advertise_exts()) *v += TV_NEXTS;
+        if (bcn_active()) *v += bcn_ext_count();
+    } else if (pname == C_NUM_COMPRESSED_FMTS && v && bcn_active()) {
+        *v += bcn_formats(NULL, 0);
+    } else if (pname == C_COMPRESSED_FMTS && v && bcn_active()) {
+        int n = 0;
+        real_glGetIntegerv(C_NUM_COMPRESSED_FMTS, &n);      /* driver's own formats are already in v[0..n) */
+        bcn_formats((unsigned*)v + n, 64);
     }
 }
 
@@ -1872,6 +1947,8 @@ EXPORT void* shim_gles_get_hook(const char* name) {
         { "glGetError",            (void*)glGetError },
         { "glTexImage2D",          (void*)glTexImage2D },
         { "glTexSubImage2D",       (void*)glTexSubImage2D },
+        { "glCompressedTexImage2D",    (void*)glCompressedTexImage2D },
+        { "glCompressedTexSubImage2D", (void*)glCompressedTexSubImage2D },
         { "glTexImage3D",          (void*)glTexImage3D },
         { "glTexSubImage3D",       (void*)glTexSubImage3D },
         { "glTexStorage2D",        (void*)glTexStorage2D },

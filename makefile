@@ -16,6 +16,7 @@ BIN      := bin
 LDFLAGS  += --target=$(TARGET) -L$(BUILD)
 MALI_CL_LIB ?= /vendor/lib64/egl/libGLES_mali.so
 NM          ?= nm
+BIN      ?= $PREFIX/bin
 
 # ---- Vulkan ----
 VK_DIR  := API/Vulkan
@@ -104,6 +105,21 @@ GLES_CM_OUT   := $(BUILD)/libGLESv1_CM.so.1
 GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include -IAPI/Vulkan/Include -IAPI/GL/Extensions/Include
 GLES_CM_CFLAGS:= $(GLES_CFLAGS) -DGLES_CM_SHIM
 GLES_LIBS     := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread
+
+# BCn -> ASTC 4x4 transcoding (compute shaders), C++ part linked into libGLESv2.so / libGLESv1_CM.so
+GLES_BCN_SRC      := $(GLES_DIR)/Scripts/shim_bcn.cpp
+GLES_BCN_OBJ      := $(BUILD)/gles/shim_bcn.o
+GLES_BCN_HDRS     := $(GLES_DIR)/Include/shim_bcn.h \
+                     API/GL/Extensions/Include/gl_desktop_texture.h \
+                     API/GL/Extensions/Include/gl_desktop_astc.h
+# No libc++/libc++abi at load time: std::string/vector are instantiated in this object (EXTERN_TEMPLATE off),
+# no exceptions/RTTI/guard variables, allocation + abort hooks are defined in shim_bcn.cpp.
+GLES_BCN_CXXFLAGS := -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+                     -D_LIBCPP_DISABLE_EXTERN_TEMPLATE \
+                     -I$(GLES_DIR)/Include -IAPI/GL/Extensions/Include -I$(PREFIX)/include \
+                     -Wno-unused-function -Wno-unused-variable
+# imported symbols that must NOT remain in the GLES libraries (bionic's __cxa_atexit/__cxa_finalize are fine)
+GLES_RT_PATTERN   := ' (bcn_|_ZNSt|_ZNKSt|_ZSt|_Znw|_Zna|_Zdl|__cxa_|__gxx_|_Unwind_)'
 
 # ---- EGL ----
 EGL_DIR    := API/EGL
@@ -205,7 +221,12 @@ D3D_CXXFLAGS := -std=c++17 -fvisibility=hidden -I$(D3D_DIR)/Include -I$(GL_DIR)/
 VKD3D_LIBS   ?= -lvkd3d-shader
 D3D_LIBS     := -L$(PREFIX)/lib $(VKD3D_LIBS) $(SPV_LIBS) -ldl -lm
 
-.PHONY: all d3d d3dtest vulkan bcshaders glu glut glfw gbm drm drm-sink dri gles gles1 egl gl cl vg vginfo vgtest protocols clean
+# ---- install ----
+INSTALL_DIR ?= $(PREFIX)/lib/mali-wsi
+SCRIPTS_DIR := Scripts
+MALI_LOAD   := $(SCRIPTS_DIR)/mali-load
+
+.PHONY: all d3d d3dtest vulkan bcshaders glu glut glfw gbm drm drm-sink dri gles gles1 egl gl cl vg vginfo vgtest protocols install clean
 
 all: vulkan gbm drm dri gles gles1 egl gl glu glut glfw cl vg vginfo vgtest protocols
 
@@ -303,16 +324,30 @@ $(DRI_OUT): $(DRI_SRC) $(DRI_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DRI_CFLAGS) -shared $(DRI_SRC) -o $@ $(LDFLAGS) -ldl -lpthread -lnativewindow
 
-$(GLES_OUT): $(GLES_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ)
+$(GLES_BCN_OBJ): $(GLES_BCN_SRC) $(GLES_BCN_HDRS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(GLES_BCN_CXXFLAGS) -c $< -o $@
+
+$(GLES_OUT): $(GLES_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ) $(GLES_BCN_OBJ)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so $< $(GLES_EXT_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CFLAGS) -shared -Wl,-soname,libGLESv2.so $< $(GLES_EXT_OBJ) $(GLES_BCN_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
+	@if $(NM) -D --undefined-only $@ | grep -E $(GLES_RT_PATTERN) | grep -v -E '__cxa_(atexit|finalize)|@LIBC' | grep -q .; then \
+		echo "error: $@ imports bcn_*/C++ runtime symbols (libc++ would be needed at load time):"; \
+		$(NM) -D --undefined-only $@ | grep -E $(GLES_RT_PATTERN) | grep -v -E '__cxa_(atexit|finalize)|@LIBC'; rm -f $@; exit 1; fi
+	@if $(NM) -D --defined-only $@ | grep -E ' [TWi] (_Znwm|_Znam|_ZdlPv|_ZdaPv|_ZdlPvm|_ZdaPvm)$$' | grep -q .; then \
+		echo "error: $@ exports operator new/delete (would interpose the host's allocator)"; rm -f $@; exit 1; fi
 	cp $(GLES_OUT) $(BUILD)/libGLESv2.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so
 	cp $(GLES_OUT) $(BUILD)/libGLESv3.so.3
 
-$(GLES_CM_OUT): $(GLES_CM_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ)
+$(GLES_CM_OUT): $(GLES_CM_SRC) $(GLES_DEPS) $(GLES_EXT_OBJ) $(GLES_BCN_OBJ)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so $< $(GLES_EXT_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
+	$(CC) $(CFLAGS) $(GLES_CM_CFLAGS) -shared -Wl,-soname,libGLESv1_CM.so $< $(GLES_EXT_OBJ) $(GLES_BCN_OBJ) -o $@ $(LDFLAGS) $(GLES_LIBS)
+	@if $(NM) -D --undefined-only $@ | grep -E $(GLES_RT_PATTERN) | grep -v -E '__cxa_(atexit|finalize)|@LIBC' | grep -q .; then \
+		echo "error: $@ imports bcn_*/C++ runtime symbols (libc++ would be needed at load time):"; \
+		$(NM) -D --undefined-only $@ | grep -E $(GLES_RT_PATTERN) | grep -v -E '__cxa_(atexit|finalize)|@LIBC'; rm -f $@; exit 1; fi
+	@if $(NM) -D --defined-only $@ | grep -E ' [TWi] (_Znwm|_Znam|_ZdlPv|_ZdaPv|_ZdlPvm|_ZdaPvm)$$' | grep -q .; then \
+		echo "error: $@ exports operator new/delete (would interpose the host's allocator)"; rm -f $@; exit 1; fi
 	cp $(GLES_CM_OUT) $(BUILD)/libGLESv1_CM.so
 
 define WL_CLIENT_RULE
@@ -448,6 +483,28 @@ $(D3D_TEST): $(D3D_TEST_SRC) $(D3D_OUT) $(D3D_DIR)/Include/d3dc_so.h
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) -std=c++17 -I$(D3D_DIR)/Include -Isrc/vkd3d/Include -I$(PREFIX)/include $< -o $@ \
 		$(LDFLAGS) -Wl,-rpath,'$$ORIGIN/../$(BUILD)' -ld3dc10 -L$(PREFIX)/lib $(VKD3D_LIBS) -ldl
+
+install: all
+	@mkdir -p $(INSTALL_DIR)
+	@echo "Installing libraries to $(INSTALL_DIR)..."
+	@for f in $(BUILD)/*.so $(BUILD)/*.so.*; do \
+		[ -e "$$f" ] || continue; \
+		install -m 644 "$$f" "$(INSTALL_DIR)/"; \
+	done
+	@install -m 755 $(MALI_LOAD) $(BIN)/mali-load
+	@echo "Installed mali-load to $(BIN)/mali-load"
+	@echo "Libraries in $(INSTALL_DIR)"
+	@echo "Add to your shell:  export MALI_LOADERS=$(INSTALL_DIR)"
+
+install-script:
+	@mkdir -p $(BIN)
+	install -m 755 $(MALI_LOAD) $(BIN)/mali-load
+	@echo "Installed mali-load to $(BIN)/mali-load"
+
+uninstall:
+	@rm -rf $(INSTALL_DIR)
+	@rm -f $(BIN)/mali-load
+	@echo "Uninstalled"
 
 clean:
 	rm -rf $(BUILD) $(BIN)

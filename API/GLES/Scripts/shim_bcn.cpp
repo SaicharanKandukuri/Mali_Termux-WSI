@@ -5,7 +5,9 @@
 //
 // Assumptions / limits (v1):
 //   - 2D only (TEXTURE_2D and cube-map faces). 3D / 2D-array BC uploads are not handled.
-//   - BC1..BC5 and BC7 (incl. sRGB variants). BC6H and signed RGTC are not handled.
+//   - BC1..BC5 and BC7 (incl. sRGB variants), and BC6H (UF16/SF16) when the driver has
+//     GL_KHR_texture_compression_astc_hdr (transcoded to ASTC HDR; SF16 negatives clamp to 0).
+//     Signed RGTC is not handled.
 //   - One GL share group: scratch buffers and compute programs are created in the first context that
 //     uploads BC data and are reused by every context.
 //   - The transcoder does not touch the GL error flag on the success path.
@@ -58,11 +60,19 @@ BCN_HIDDEN __attribute__((used, noreturn)) void bcn_vabort_std(const char*, ...)
 BCN_HIDDEN __attribute__((used, noreturn)) void bcn_vabort_std(const char*, ...) { std::abort(); }
 }
 
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS 0x821D
+#endif
+#ifndef GL_EXTENSIONS
+#define GL_EXTENSIONS 0x1F03
+#endif
+
 namespace {
 
 // ---- GL entry points not present in DtGL ------------------------------------------------------
 struct Ex {
     void (DT_APIENTRY *GetIntegerv)(GLenum, GLint*) = nullptr;
+    const GLubyte* (DT_APIENTRY *GetStringi)(GLenum, GLuint) = nullptr;
     void (DT_APIENTRY *GetIntegeri_v)(GLenum, GLuint, GLint*) = nullptr;
     void (DT_APIENTRY *GetInteger64i_v)(GLenum, GLuint, GLint64*) = nullptr;
     void (DT_APIENTRY *BindBufferRange)(GLenum, GLuint, GLuint, GLintptr, GLsizeiptr) = nullptr;
@@ -73,21 +83,23 @@ struct Ex {
 
 enum Swz { SWZ_NONE = 0, SWZ_BC4, SWZ_BC5, SWZ_ALPHA1 };
 
-struct Fmt { unsigned bc; DtFormat dt; bool srgb; Swz swz; bool bptc; };
+struct Fmt { unsigned bc; DtFormat dt; bool srgb; Swz swz; bool bptc; bool hdr; };
 
 const Fmt kFmts[] = {
-    { 0x83F0, DT_BC1, false, SWZ_ALPHA1, false },   // COMPRESSED_RGB_S3TC_DXT1_EXT
-    { 0x83F1, DT_BC1, false, SWZ_NONE,   false },   // COMPRESSED_RGBA_S3TC_DXT1_EXT
-    { 0x83F2, DT_BC2, false, SWZ_NONE,   false },   // ..._DXT3_EXT
-    { 0x83F3, DT_BC3, false, SWZ_NONE,   false },   // ..._DXT5_EXT
-    { 0x8C4C, DT_BC1, true,  SWZ_ALPHA1, false },   // COMPRESSED_SRGB_S3TC_DXT1_EXT
-    { 0x8C4D, DT_BC1, true,  SWZ_NONE,   false },   // COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
-    { 0x8C4E, DT_BC2, true,  SWZ_NONE,   false },
-    { 0x8C4F, DT_BC3, true,  SWZ_NONE,   false },
-    { 0x8DBB, DT_BC4, false, SWZ_BC4,    false },   // COMPRESSED_RED_RGTC1
-    { 0x8DBD, DT_BC5, false, SWZ_BC5,    false },   // COMPRESSED_RG_RGTC2
-    { 0x8E8C, DT_BC7, false, SWZ_NONE,   true  },   // COMPRESSED_RGBA_BPTC_UNORM
-    { 0x8E8D, DT_BC7, true,  SWZ_NONE,   true  },   // COMPRESSED_SRGB_ALPHA_BPTC_UNORM
+    { 0x83F0, DT_BC1, false, SWZ_ALPHA1, false, false },   // COMPRESSED_RGB_S3TC_DXT1_EXT
+    { 0x83F1, DT_BC1, false, SWZ_NONE,   false, false },   // COMPRESSED_RGBA_S3TC_DXT1_EXT
+    { 0x83F2, DT_BC2, false, SWZ_NONE,   false, false },   // ..._DXT3_EXT
+    { 0x83F3, DT_BC3, false, SWZ_NONE,   false, false },   // ..._DXT5_EXT
+    { 0x8C4C, DT_BC1, true,  SWZ_ALPHA1, false, false },   // COMPRESSED_SRGB_S3TC_DXT1_EXT
+    { 0x8C4D, DT_BC1, true,  SWZ_NONE,   false, false },   // COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
+    { 0x8C4E, DT_BC2, true,  SWZ_NONE,   false, false },
+    { 0x8C4F, DT_BC3, true,  SWZ_NONE,   false, false },
+    { 0x8DBB, DT_BC4, false, SWZ_BC4,    false, false },   // COMPRESSED_RED_RGTC1
+    { 0x8DBD, DT_BC5, false, SWZ_BC5,    false, false },   // COMPRESSED_RG_RGTC2
+    { 0x8E8C, DT_BC7, false, SWZ_NONE,   true,  false },   // COMPRESSED_RGBA_BPTC_UNORM
+    { 0x8E8D, DT_BC7, true,  SWZ_NONE,   true,  false },   // COMPRESSED_SRGB_ALPHA_BPTC_UNORM
+    { 0x8E8E, DT_BC6H_SF16, false, SWZ_NONE, true, true },   // COMPRESSED_RGB_BPTC_SIGNED_FLOAT   (needs ASTC HDR)
+    { 0x8E8F, DT_BC6H_UF16, false, SWZ_NONE, true, true },   // COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT (needs ASTC HDR)
 };
 
 pthread_mutex_t    g_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -98,12 +110,13 @@ DesktopToAstc*      g_conv  = nullptr;
 GLuint              g_in = 0, g_out = 0;
 size_t              g_inCap = 0, g_outCap = 0;
 bool                g_bptc = true;
+bool                g_hdr  = false;   // driver has GL_KHR_texture_compression_astc_hdr
 
 bool bptcEnabled() { return g_bptc; }
 
 const Fmt* findFmt(unsigned bc) {
     for (const Fmt& f : kFmts)
-        if (f.bc == bc && (g_bptc || !f.bptc)) return &f;
+        if (f.bc == bc && (g_bptc || !f.bptc) && (g_hdr || !f.hdr)) return &f;
     return nullptr;
 }
 
@@ -222,10 +235,13 @@ int upload(bool sub, GLenum tgt, int lvl, int x, int y, int w, int h, int border
         return 0;
     }
 
+    // Put the app's state back BEFORE the real upload: creating the codec's scratch image (first use, or a new
+    // size) leaves GL_TEXTURE_2D bound to that immutable texture, and the upload below must hit the app's texture.
+    restore(s);
     gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, g_out);        // the ASTC blocks are the pixel source
     if (sub) gl.CompressedTexSubImage2D(tgt, lvl, x, y, w, h, astc, GLsizei(abyte), nullptr);
     else     g_ex.CompressedTexImage2D(tgt, lvl, astc, w, h, border, GLsizei(abyte), nullptr);
-    restore(s);
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(s.unpack));
 
     if (!sub) bcn_apply_swizzle(tgt, bcIfmt);
     return 1;
@@ -257,6 +273,7 @@ int bcn_init(void* (*getProc)(const char*)) {
 #define EXL(field, name) g_ex.field = reinterpret_cast<decltype(g_ex.field)>(getProc(name)); if (!g_ex.field) ok = false;
     bool ok = true;
     EXL(GetIntegerv, "glGetIntegerv")
+    EXL(GetStringi, "glGetStringi")
     EXL(GetIntegeri_v, "glGetIntegeri_v")
     EXL(GetInteger64i_v, "glGetInteger64i_v")
     EXL(BindBufferRange, "glBindBufferRange")
@@ -265,6 +282,17 @@ int bcn_init(void* (*getProc)(const char*)) {
     EXL(CompressedTexImage2D, "glCompressedTexImage2D")
 #undef EXL
     if (!ok) { std::fprintf(stderr, "[bcn] missing GL entry points\n"); delete codec; return -1; }
+
+    // BC6H needs ASTC HDR blocks to be sampleable. SHIM_BCN_HDR=0 turns it off.
+    const char* he = std::getenv("SHIM_BCN_HDR");
+    if (!(he && he[0] == '0')) {
+        GLint n = 0;
+        g_ex.GetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n && !g_hdr; i++) {
+            const char* x = reinterpret_cast<const char*>(g_ex.GetStringi(GL_EXTENSIONS, GLuint(i)));
+            if (x && std::strcmp(x, "GL_KHR_texture_compression_astc_hdr") == 0) g_hdr = true;
+        }
+    }
 
     g_codec = codec;
     g_conv  = new DesktopToAstc(*g_codec);

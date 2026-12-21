@@ -1590,6 +1590,12 @@ public:
         return m_enc[f] && m_dec[f];
     }
 
+    // Decoder only (all the BCn -> ASTC transcoders need): skips compiling the encoder, which is large for BC6H / BC7.
+    bool ensureDecoder(DtFormat f) {
+        if (!m_dec[f]) m_dec[f] = buildFormatProgram(f, false);
+        return m_dec[f] != 0;
+    }
+
     static int blocksX(int w) { return (w + 3) / 4; }
     static int blocksY(int h) { return (h + 3) / 4; }
     static size_t compressedSize(DtFormat f, int w, int h) {
@@ -1673,7 +1679,7 @@ public:
 
     // dstTex: immutable RGBA8 or RGBA16F.
     void decode(DtFormat f, GLuint inBuffer, int w, int h, GLuint dstTex) {
-        if (!ensure(f)) return;
+        if (!ensureDecoder(f)) return;
         const int bx = blocksX(w), by = blocksY(h);
         gl.UseProgram(m_dec[f]);
         gl.Uniform2i(0, bx, by);

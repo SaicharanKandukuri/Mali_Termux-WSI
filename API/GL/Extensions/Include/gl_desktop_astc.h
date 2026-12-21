@@ -1,5 +1,5 @@
 // gl_desktop_astc.h
-// BCn (BC1..BC5, BC7) -> ASTC 4x4 (LDR) on the GPU, on-the-fly, with compute shaders.
+// BCn (BC1..BC5, BC7 -> ASTC LDR; BC6H -> ASTC HDR) 4x4 on the GPU, on-the-fly, with compute shaders.
 //
 // This is the direction that is useful on Mali: the driver cannot sample BCn, but it samples
 // (and renders to, via compute) ASTC. Companion of gl_desktop_texture.h (included here).
@@ -34,7 +34,11 @@
 //   Only bit-exact ISE ranges are used (no trits/quints), which keeps the bitstream simple.
 //
 // Limits:
-//   - BC6H (HDR) is not supported (LDR ASTC output only).
+//   - BC6H (HDR): decoded to RGBA16F, then encoded to ASTC HDR (CEM 11, "major component = 3" direct mode, one
+//     partition, 3-bit weights). The texture is still GL_COMPRESSED_RGBA_ASTC_4x4 but sampling HDR blocks needs
+//     GL_KHR_texture_compression_astc_hdr (check it before using DT_BC6H_*). Endpoints live in ASTC's logarithmic (LNS)
+//     domain at 8/8/7 bits (R/G/B): about 9% steps per endpoint level, ~3-5% typical error, more on blocks that span
+//     several decades. Negative values (SF16) are clamped to 0, alpha is 1 (as in BC6H), Inf/NaN -> max finite half.
 //   - BC4/BC5 go through whatever channel layout DesktopTexCodec::decode writes (RGBA8).
 //   - Not a full ASTC encoder: no partitions, no dual plane, no block-size choice. Expect
 //     quality in the BC1..BC7 ballpark for UI/albedo content, below astcenc -medium.
@@ -903,6 +907,214 @@ void main() {
 }
 )GLSL";
 
+// ----------------------------------------------------------------------------
+// RGBA16F image -> ASTC 4x4 HDR blocks (CEM 11, majcomp = 3: R0,R1,G0,G1 = 8 bits, B0,B1 = 7 bits, alpha = 1.0)
+//   Endpoint values are 16-bit LNS (5-bit exponent + 11-bit mantissa code) = value << 8 (R,G) / << 9 (B); the decoder
+//   interpolates them as integers ((c0 * (64 - w) + c1 * w + 32) >> 6) and converts with lns_to_sf16(). So the whole
+//   fit (PCA, weights, least squares) is done on LNS values. Block mode 0x53 (4x4 grid, 3-bit weights), CEM at bit 13,
+//   endpoints from bit 17, weights from the top: the same layout as the LDR RGB path (CEM 8).
+//   Flat blocks -> HDR void-extent block (exact FP16 colour).
+// ----------------------------------------------------------------------------
+static const char* kAstcEncoderHdr = R"GLSL(
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(location = 0) uniform ivec2 u_imageSizeInBlocks;
+layout(rgba16f, binding = 0) readonly uniform highp image2D u_inputImage;
+layout(std430, binding = 0) writeonly buffer AstcBuffer { uint blocks[]; };
+
+// ASTC unquantized 3-bit weights (0..64) / 64
+const float kW3[8] = float[8](0.0, 0.140625, 0.28125, 0.421875, 0.578125, 0.71875, 0.859375, 1.0);
+// largest endpoint codes that still decode to a finite half (exponent code <= 30)
+const float kMaxRG = 247.0;   // 247 * 256 = 63232 < 31 * 2048
+const float kMaxB  = 123.0;   // 123 * 512 = 62976
+
+vec3 g_p[16];     // pixels in the LNS domain
+uint g_h[48];     // half bits (r, g, b) of the 16 pixels
+int  g_idx[16];   // weight indices
+uint g_o[4];      // output block
+
+void setBits(int pos, int n, uint v) {
+    v &= (1u << uint(n)) - 1u;
+    int w = pos >> 5;
+    int s = pos & 31;
+    g_o[w] |= v << uint(s);
+    if (s + n > 32) g_o[w + 1] |= v >> uint(32 - s);
+}
+
+// float -> half bits; negative / NaN -> 0, +Inf / too large -> 0x7BFF (max finite)
+uint toHalf(float x) {
+    x = (x > 0.0) ? min(x, 65504.0) : 0.0;
+    return packHalf2x16(vec2(x, 0.0)) & 0xFFFFu;
+}
+
+// exact inverse of ASTC's lns_to_sf16 for every finite non-negative half
+float halfToLns(uint h) {
+    uint e = h >> 10;
+    uint m = h & 1023u;
+    uint t = m << 3;
+    uint mc;
+    if (t < 1536u)      mc = (t + 2u) / 3u;
+    else if (t < 5632u) mc = 2u * m + 128u;
+    else                mc = (t + 2052u) / 5u;
+    return float((e << 11) | mc);
+}
+
+vec3 quantEnd(vec3 v) {
+    return vec3(clamp(floor(v.r / 256.0 + 0.5), 0.0, kMaxRG),
+                clamp(floor(v.g / 256.0 + 0.5), 0.0, kMaxRG),
+                clamp(floor(v.b / 512.0 + 0.5), 0.0, kMaxB));
+}
+vec3 dequantEnd(vec3 q) { return vec3(q.r * 256.0, q.g * 256.0, q.b * 512.0); }
+
+// nearest weight for every pixel, returns the squared error (LNS domain)
+float assign(vec3 e0, vec3 e1) {
+    vec3 d = e1 - e0;
+    float dd = dot(d, d);
+    float err = 0.0;
+    for (int i = 0; i < 16; i++) {
+        int bi = 0;
+        if (dd > 0.0) {
+            float t = clamp(dot(g_p[i] - e0, d) / dd, 0.0, 1.0);
+            float bd = 1e9;
+            for (int k = 0; k < 8; k++) {
+                float dk = abs(t - kW3[k]);
+                if (dk < bd) { bd = dk; bi = k; }
+            }
+        }
+        g_idx[i] = bi;
+        vec3 r = e0 + d * kW3[bi] - g_p[i];
+        err += dot(r, r);
+    }
+    return err;
+}
+
+// least squares endpoints for the current weights
+bool refine(out vec3 e0, out vec3 e1) {
+    float a = 0.0, b = 0.0, c = 0.0;
+    vec3 sa = vec3(0.0);
+    vec3 sb = vec3(0.0);
+    for (int i = 0; i < 16; i++) {
+        float w = kW3[g_idx[i]];
+        float iw = 1.0 - w;
+        a += iw * iw; b += iw * w; c += w * w;
+        sa += iw * g_p[i];
+        sb += w * g_p[i];
+    }
+    e0 = vec3(0.0);
+    e1 = vec3(0.0);
+    float det = a * c - b * b;
+    if (abs(det) < 1e-4) return false;
+    e0 = (c * sa - b * sb) / det;
+    e1 = (a * sb - b * sa) / det;
+    return true;
+}
+
+void main() {
+    ivec2 bc = ivec2(gl_GlobalInvocationID.xy);
+    if (bc.x >= u_imageSizeInBlocks.x || bc.y >= u_imageSizeInBlocks.y) return;
+
+    ivec2 imgMax = imageSize(u_inputImage) - ivec2(1);
+    ivec2 bp = bc * 4;
+    bool solid = true;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            vec4 c = imageLoad(u_inputImage, min(bp + ivec2(x, y), imgMax));
+            int i = y * 4 + x;
+            uint hr = toHalf(c.r);
+            uint hg = toHalf(c.g);
+            uint hb = toHalf(c.b);
+            g_h[i * 3 + 0] = hr;
+            g_h[i * 3 + 1] = hg;
+            g_h[i * 3 + 2] = hb;
+            g_p[i] = vec3(halfToLns(hr), halfToLns(hg), halfToLns(hb));
+            if (hr != g_h[0] || hg != g_h[1] || hb != g_h[2]) solid = false;
+        }
+    }
+
+    for (int i = 0; i < 4; i++) g_o[i] = 0u;
+
+    if (solid) {
+        // HDR void-extent block (bit 9 = 1): one FP16 RGBA colour for the whole block
+        g_o[0] = 0xFFFFFFFCu;
+        g_o[1] = 0xFFFFFFFFu;
+        g_o[2] = g_h[0] | (g_h[1] << 16);
+        g_o[3] = g_h[2] | (0x3C00u << 16);
+    } else {
+        vec3 mean = vec3(0.0);
+        for (int i = 0; i < 16; i++) mean += g_p[i];
+        mean /= 16.0;
+        mat3 cov = mat3(0.0);
+        for (int i = 0; i < 16; i++) {
+            vec3 d = g_p[i] - mean;
+            cov += mat3(d * d.x, d * d.y, d * d.z);
+        }
+
+        // principal axis: power iteration, started from the column with the largest variance
+        int bj = 0;
+        float bm = cov[0][0];
+        for (int j = 1; j < 3; j++) { if (cov[j][j] > bm) { bm = cov[j][j]; bj = j; } }
+        vec3 v = cov[bj];
+        for (int it = 0; it < 6; it++) {
+            float l = length(v);
+            if (l < 1e-6) break;
+            v = cov * (v / l);
+        }
+        float lv = length(v);
+        v = (lv > 1e-6) ? v / lv : vec3(0.57735027);
+
+        float tmin = 1e9, tmax = -1e9;
+        for (int i = 0; i < 16; i++) {
+            float t = dot(g_p[i] - mean, v);
+            tmin = min(tmin, t);
+            tmax = max(tmax, t);
+        }
+        vec3 q0 = quantEnd(mean + v * tmin);
+        vec3 q1 = quantEnd(mean + v * tmax);
+
+        float bestErr = 1e30;
+        vec3 b0 = q0;
+        vec3 b1 = q1;
+        int bestIdx[16];
+        for (int i = 0; i < 16; i++) bestIdx[i] = 0;
+        for (int it = 0; it < ASTC_ITERS; it++) {
+            float err = assign(dequantEnd(q0), dequantEnd(q1));
+            if (err < bestErr) {
+                bestErr = err; b0 = q0; b1 = q1;
+                for (int i = 0; i < 16; i++) bestIdx[i] = g_idx[i];
+            } else break;
+            vec3 n0, n1;
+            if (!refine(n0, n1)) break;
+            q0 = quantEnd(n0);
+            q1 = quantEnd(n1);
+        }
+
+        setBits(0, 11, 0x53u);            // 4x4 weight grid, 3-bit weights, single plane
+        // bits 11..12: partitions - 1 = 0
+        setBits(13, 4, 11u);              // CEM 11: HDR RGB direct
+        // majcomp = 3 (top bit of v4 and v5): R and G endpoints are 8-bit LNS codes, B is 7-bit
+        setBits(17 + 8 * 0, 8, uint(b0.r));
+        setBits(17 + 8 * 1, 8, uint(b1.r));
+        setBits(17 + 8 * 2, 8, uint(b0.g));
+        setBits(17 + 8 * 3, 8, uint(b1.g));
+        setBits(17 + 8 * 4, 8, 0x80u | uint(b0.b));
+        setBits(17 + 8 * 5, 8, 0x80u | uint(b1.b));
+        // weights are stored bit-reversed from the top of the block
+        for (int k = 0; k < 16; k++) {
+            uint rev = 0u;
+            for (int j = 0; j < 3; j++) rev |= ((uint(bestIdx[k]) >> uint(j)) & 1u) << uint(2 - j);
+            setBits(128 - (k + 1) * 3, 3, rev);
+        }
+    }
+
+    int base = (bc.y * u_imageSizeInBlocks.x + bc.x) * 4;
+    blocks[base + 0] = g_o[0];
+    blocks[base + 1] = g_o[1];
+    blocks[base + 2] = g_o[2];
+    blocks[base + 3] = g_o[3];
+}
+)GLSL";
+
 } // namespace dt_detail
 
 // ----------------------------------------------------------------------------
@@ -922,6 +1134,7 @@ public:
         if (m_progLA) { m_c.gl.DeleteProgram(m_progLA); m_progLA = 0; }
         if (m_progBc4) { m_c.gl.DeleteProgram(m_progBc4); m_progBc4 = 0; }
         if (m_progBc5) { m_c.gl.DeleteProgram(m_progBc5); m_progBc5 = 0; }
+        if (m_progHdr) { m_c.gl.DeleteProgram(m_progHdr); m_progHdr = 0; }
         releaseTemp();
     }
 
@@ -961,6 +1174,26 @@ public:
         gl.UseProgram(m_prog);
         gl.Uniform2i(0, bx, by);
         gl.BindImageTexture(0, rgbaTex, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+        gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, outBuf);
+        gl.DispatchCompute(GLuint((bx + 7) / 8), GLuint((by + 7) / 8), 1);
+        gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
+                         DT_GL_PIXEL_BUFFER_BARRIER_BIT);
+        return true;
+    }
+
+    // RGBA16F image (immutable texture) -> ASTC HDR blocks (CEM 11). Used for BC6H. Sampling needs GL_KHR_texture_compression_astc_hdr.
+    bool encodeImageHdr(GLuint rgba16fTex, int w, int h, GLuint outBuf) {
+        if (!m_progHdr) {
+            const DtString defs = "#define ASTC_ITERS " + dtToString(ASTC_ITERS) + "\n";
+            const char* srcs[3] = { DXT1_GLSL_VERSION, defs.c_str(), dt_detail::kAstcEncoderHdr };
+            m_progHdr = m_c.buildComputeProgram(srcs, 3, "astc_encode_hdr");
+        }
+        if (!m_progHdr) return false;
+        const int bx = DesktopTexCodec::blocksX(w), by = DesktopTexCodec::blocksY(h);
+        DtGL& gl = m_c.gl;
+        gl.UseProgram(m_progHdr);
+        gl.Uniform2i(0, bx, by);
+        gl.BindImageTexture(0, rgba16fTex, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
         gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, outBuf);
         gl.DispatchCompute(GLuint((bx + 7) / 8), GLuint((by + 7) / 8), 1);
         gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
@@ -1031,13 +1264,16 @@ public:
         return true;
     }
 
-    // BCn blocks (SSBO) -> ASTC blocks (SSBO). src: DT_BC1..DT_BC5, DT_BC7.
+    // BCn blocks (SSBO) -> ASTC blocks (SSBO). src: DT_BC1..DT_BC5, DT_BC7, and DT_BC6H_UF16 / DT_BC6H_SF16 (HDR ASTC).
     // With DT_ASTC_BC45_LA the output of BC4/BC5 is luminance / luminance+alpha (see the header): the texture that
     // receives it needs the swizzle (R,0,0,1) for BC4 and (R,A,0,1) for BC5.
     bool transcode(DtFormat src, GLuint bcBuf, int w, int h, GLuint outBuf) {
-        if (dtIsFloatFormat(src)) {
-            std::fprintf(stderr, "[astc] BC6H (HDR) is not supported by the LDR ASTC encoder\n");
-            return false;
+        if (dtIsFloatFormat(src)) {                // BC6H: decode to RGBA16F, encode as ASTC HDR
+            if (!m_c.ensureDecoder(src)) return false;
+            GLuint tmpF = acquireTempF(w, h);
+            if (!tmpF) return false;
+            m_c.decode(src, bcBuf, w, h, tmpF);    // ends with an image-access barrier
+            return encodeImageHdr(tmpF, w, h, outBuf);
         }
 #if DT_ASTC_BC45_LA && DT_ASTC_BC4_DIRECT
         if (src == DT_BC4) return transcodeBc4Direct(bcBuf, w, h, outBuf);
@@ -1045,7 +1281,7 @@ public:
 #if DT_ASTC_BC45_LA && DT_ASTC_BC5_DIRECT
         if (src == DT_BC5) return transcodeBc5Direct(bcBuf, w, h, outBuf);
 #endif
-        if (!m_c.ensure(src)) return false;
+        if (!m_c.ensureDecoder(src)) return false;
         GLuint tmp = acquireTemp(w, h);
         if (!tmp) return false;
         m_c.decode(src, bcBuf, w, h, tmp);        // ends with an image-access barrier
@@ -1116,9 +1352,9 @@ public:
 
 private:
     DesktopTexCodec& m_c;
-    GLuint m_prog = 0, m_progL = 0, m_progLA = 0, m_progBc4 = 0, m_progBc5 = 0;
-    GLuint m_tmp = 0;
-    int    m_tmpW = 0, m_tmpH = 0;
+    GLuint m_prog = 0, m_progL = 0, m_progLA = 0, m_progBc4 = 0, m_progBc5 = 0, m_progHdr = 0;
+    GLuint m_tmp = 0, m_tmpF = 0;
+    int    m_tmpW = 0, m_tmpH = 0, m_tmpFW = 0, m_tmpFH = 0;
     GLenum m_texFormat = DT_GL_COMPRESSED_RGBA_ASTC_4x4;
 
     void drainErrors() const { for (int i = 0; i < 8 && m_c.gl.GetError() != GL_NO_ERROR; i++) {} }
@@ -1140,7 +1376,16 @@ private:
         m_tmpW = w; m_tmpH = h;
         return m_tmp;
     }
+    // Reused RGBA16F scratch image for decoded BC6H data.
+    GLuint acquireTempF(int w, int h) {
+        if (m_tmpF && m_tmpFW == w && m_tmpFH == h) return m_tmpF;
+        if (m_tmpF) { m_c.gl.DeleteTextures(1, &m_tmpF); m_tmpF = 0; }
+        m_tmpF = m_c.createTexture2D(w, h, GL_RGBA16F);
+        m_tmpFW = w; m_tmpFH = h;
+        return m_tmpF;
+    }
     void releaseTemp() {
-        if (m_tmp) { m_c.gl.DeleteTextures(1, &m_tmp); m_tmp = 0; }
+        if (m_tmp)  { m_c.gl.DeleteTextures(1, &m_tmp);  m_tmp = 0; }
+        if (m_tmpF) { m_c.gl.DeleteTextures(1, &m_tmpF); m_tmpF = 0; }
     }
 };

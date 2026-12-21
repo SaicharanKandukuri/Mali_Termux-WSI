@@ -97,12 +97,12 @@ DRI_CFLAGS := -D_GNU_SOURCE -I$(DRI_DIR)/Include -I$(PREFIX)/include
 GLES_DIR      := API/GLES
 GLES_SRC      := $(GLES_DIR)/Scripts/libGLESv2_shim.c
 GLES_CM_SRC   := $(GLES_SRC)
-GLES_EXT_OBJ  := $(BUILD)/gl_ext/gl_texture_view.o
+GLES_EXT_OBJ  := $(BUILD)/gl_ext/gl_texture_view.o $(BUILD)/gl_ext/zf_impl.o
 GLES_DEPS     := $(wildcard $(GLES_DIR)/Include/*) $(wildcard API/EGL/Include/*) \
-                 API/GL/Extensions/Include/gl_texture_view.h API/GL/Extensions/Include/shim_texture_view.inc
+                 API/GL/Extensions/Include/gl_texture_view.h API/GL/Extensions/Include/shim_texture_view.inc API/GL/Extensions/Scripts/zf_glue.inc
 GLES_OUT      := $(BUILD)/libGLESv2.so.2
 GLES_CM_OUT   := $(BUILD)/libGLESv1_CM.so.1
-GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include -IAPI/Vulkan/Include -IAPI/GL/Extensions/Include
+GLES_CFLAGS   := -I$(GLES_DIR)/Include -IAPI/EGL/Include -IAPI/Vulkan/Include -IAPI/GL/Extensions/Include -IAPI/GL/Extensions/Scripts
 GLES_CM_CFLAGS:= $(GLES_CFLAGS) -DGLES_CM_SHIM
 GLES_LIBS     := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread
 

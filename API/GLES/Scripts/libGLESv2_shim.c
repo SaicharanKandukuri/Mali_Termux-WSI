@@ -254,6 +254,36 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #define glReadPixels          shim_tramp_glReadPixels
 #define glCompressedTexImage2D    shim_tramp_glCompressedTexImage2D
 #define glCompressedTexSubImage2D shim_tramp_glCompressedTexSubImage2D
+#ifndef GLES_CM_SHIM
+#undef glCompileShader
+#undef glLinkProgram
+#undef glProgramBinary
+#undef glUseProgram
+#undef glEnable
+#undef glDisable
+#undef glIsEnabled
+#undef glBlendFunc
+#undef glBlendFuncSeparate
+#undef glBlendEquation
+#undef glBlendEquationSeparate
+#undef glBlendColor
+#define glCompileShader shim_tramp_glCompileShader
+#define glLinkProgram shim_tramp_glLinkProgram
+#define glProgramBinary shim_tramp_glProgramBinary
+#define glUseProgram shim_tramp_glUseProgram
+#define glEnable shim_tramp_glEnable
+#define glDisable shim_tramp_glDisable
+#define glIsEnabled shim_tramp_glIsEnabled
+#define glBlendFunc shim_tramp_glBlendFunc
+#define glBlendFuncSeparate shim_tramp_glBlendFuncSeparate
+#define glBlendEquation shim_tramp_glBlendEquation
+#define glBlendEquationSeparate shim_tramp_glBlendEquationSeparate
+#define glBlendColor shim_tramp_glBlendColor
+#undef glFrontFace
+#define glFrontFace shim_tramp_glFrontFace
+#undef glClipControlEXT
+#define glClipControlEXT shim_tramp_glClipControlEXT
+#endif
 #endif
 
 /* AArch64 branch trampolines with optional call tracing and NULL-target guard */
@@ -308,6 +338,22 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef glFramebufferTextureLayer
 #undef glBindImageTexture
 #undef glGetError
+#ifndef GLES_CM_SHIM
+#undef glCompileShader
+#undef glLinkProgram
+#undef glProgramBinary
+#undef glUseProgram
+#undef glEnable
+#undef glDisable
+#undef glIsEnabled
+#undef glBlendFunc
+#undef glBlendFuncSeparate
+#undef glBlendEquation
+#undef glBlendEquationSeparate
+#undef glBlendColor
+#undef glFrontFace
+#undef glClipControlEXT
+#endif
 #endif
 
 static struct sigaction gl_old_sa[2];
@@ -1857,9 +1903,12 @@ static int tv_advertise_exts(void) {
     return real_glCopyImageSubData && real_glCopyImageSubData != tv_no_copy;
 }
 
+#include "zf_blend.inc"
+#include "zf_glue.inc"
+
 EXPORT const unsigned char* glGetString(unsigned name) {
     if (!real_glGetString) return NULL;
-    if (name == C_GL_EXTENSIONS && (norm16_needed() || tv_advertise_exts() || bcn_active())) {
+    if (name == C_GL_EXTENSIONS && (norm16_needed() || tv_advertise_exts() || bcn_active() || zf_count())) {
         static char* buf;
         if (!buf) {
             const char* base = (const char*)real_glGetString(name);
@@ -1873,6 +1922,7 @@ EXPORT const unsigned char* glGetString(unsigned name) {
                 if (tv) len += 1 + strlen(TV_EXTS[i]);
             int bcn = bcn_active();
             if (bcn) for (int i = 0; i < bcn_ext_count(); i++) len += 1 + strlen(bcn_ext_name(i));
+            for (int i = 0; i < zf_count(); i++) len += 1 + strlen(zf_name(i));
             buf = malloc(len);
             if (!buf) return real_glGetString(name);
             buf[0] = '\0';
@@ -1881,6 +1931,7 @@ EXPORT const unsigned char* glGetString(unsigned name) {
             if (marker) { strcat(buf, " "); strcat(buf, marker); }
             if (tv) for (int i = 0; i < TV_NEXTS; i++) { strcat(buf, " "); strcat(buf, TV_EXTS[i]); }
             if (bcn) for (int i = 0; i < bcn_ext_count(); i++) { strcat(buf, " "); strcat(buf, bcn_ext_name(i)); }
+            for (int i = 0; i < zf_count(); i++) { strcat(buf, " "); strcat(buf, zf_name(i)); }
         }
         return (const unsigned char*)buf;
     }
@@ -1904,19 +1955,27 @@ EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
             if (idx >= pos && idx < pos + TV_NEXTS) return (const unsigned char*)TV_EXTS[idx - pos];
             pos += TV_NEXTS;
         }
-        if (bcn_active() && idx >= pos && idx < pos + (unsigned)bcn_ext_count())
-            return (const unsigned char*)bcn_ext_name((int)(idx - pos));
+        if (bcn_active()) {
+            if (idx >= pos && idx < pos + (unsigned)bcn_ext_count())
+                return (const unsigned char*)bcn_ext_name((int)(idx - pos));
+            pos += (unsigned)bcn_ext_count();
+        }
+        if (idx >= pos && idx < pos + (unsigned)zf_count())
+            return (const unsigned char*)zf_name((int)(idx - pos));
     }
     return real_glGetStringi(name, idx);
 }
 
 EXPORT void glGetIntegerv(unsigned pname, int* v) {
     if (!real_glGetIntegerv) return;
+    if (pname == 0x88FC /* MAX_DUAL_SOURCE_DRAW_BUFFERS */ && v && zf_blend_ok()) { *v = 1; return; }
+    if (v && zf_get(pname, v)) return;
     real_glGetIntegerv(pname, v);
     if (pname == C_NUM_EXTENSIONS && v) {
         if (norm16_needed()) *v += norm16_emulated() ? 2 : 1;
         if (tv_advertise_exts()) *v += TV_NEXTS;
         if (bcn_active()) *v += bcn_ext_count();
+        *v += zf_count();
     } else if (pname == C_NUM_COMPRESSED_FMTS && v && bcn_active()) {
         *v += bcn_formats(NULL, 0);
     } else if (pname == C_COMPRESSED_FMTS && v && bcn_active()) {
@@ -1963,6 +2022,6 @@ EXPORT void* shim_gles_get_hook(const char* name) {
     if (!name) return NULL;
     for (unsigned i = 0; i < sizeof hooks / sizeof hooks[0]; i++)
         if (!strcmp(name, hooks[i].n)) return hooks[i].f;
-    return NULL;
+    return zf_hook(name);
 }
 #endif /* GLX_SHIM_BUILD */

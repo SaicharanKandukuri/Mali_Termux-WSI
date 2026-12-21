@@ -66,6 +66,9 @@ BCN_HIDDEN __attribute__((used, noreturn)) void bcn_vabort_std(const char*, ...)
 #ifndef GL_EXTENSIONS
 #define GL_EXTENSIONS 0x1F03
 #endif
+#ifndef GL_R32UI
+#define GL_R32UI 0x8236
+#endif
 
 namespace {
 
@@ -156,7 +159,10 @@ void restore(const Saved& s) {
         else
             gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, i, GLuint(s.bufId[i]));
     }
-    gl.BindImageTexture(0, GLuint(s.img[0]), s.img[1], GLboolean(s.img[2] != 0), s.img[3], GLenum(s.img[4]), GLenum(s.img[5]));
+    if (s.img[0])
+        gl.BindImageTexture(0, GLuint(s.img[0]), s.img[1], GLboolean(s.img[2] != 0), s.img[3], GLenum(s.img[4]), GLenum(s.img[5]));
+    else   // unbound: restore the spec default instead of trusting the queried values (some drivers report 0 for the format -> INVALID_VALUE)
+        gl.BindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
     gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, GLuint(s.ssbo));
     gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(s.unpack));
     gl.BindBuffer(GL_COPY_READ_BUFFER, GLuint(s.copyR));

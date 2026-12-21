@@ -1055,6 +1055,7 @@ static void xs_bind_textures(void) {
                     RP(glBindTexture, F_uiui)(XS_BUF_TEX, e->tex);
                 }
                 RP(glTexBuffer, void (*)(unsigned, unsigned, unsigned))(XS_BUF_TEX, XS_R32UI, buf);
+                if (shim_p_on()) shim_p_texbuf++;
                 e->attached = 1;
                 xs_slot_cur_tex[i] = e->tex;
             } else if (xs_slot_cur_tex[i] != e->tex) {
@@ -1070,7 +1071,12 @@ static void xs_bind_textures(void) {
      * storage/image writes (shadow tilemaps, draw command buffers, ...) are
      * not visible to the buffer textures without a fetch barrier after the
      * bindings are in place. */
-    if (active) RP(glMemoryBarrier, F_ui)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
+    static int xs_no_membar = -1;
+    if (xs_no_membar < 0) {
+        const char* e = getenv("SHIM_NO_SSBO_BARRIER");
+        xs_no_membar = e && e[0] && e[0] != '0';
+    }
+    if (active && !xs_no_membar) RP(glMemoryBarrier, F_ui)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
     xs_apply_bases(glx_cur_prog);
 }
 

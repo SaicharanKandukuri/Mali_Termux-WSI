@@ -5809,10 +5809,12 @@ GLC void glDeleteProgram(unsigned p) {
     RP(glDeleteProgram, F_ui)(p);
 }
 GLC void glUseProgram(unsigned p) {
+    if (shim_p_on()) shim_p_use++;
     xs_vp_install();
     if (p && p < 4096 && p == glx_cur_prog && xs_prog_done[p]) return;
     cc_prog = p; ad_install(); dl_install();
     glx_cur_prog = p;
+    if (shim_p_on()) shim_p_use_native++;
     RP(glUseProgram, F_ui)(p); dsb_on_use(p); cc_apply();
     if (p) ud_apply(p);
     xs_bind_uniforms(p);
@@ -6754,7 +6756,16 @@ static int ind_get_bi_bv(int elements, const void* ind, unsigned* bi, unsigned* 
 
 static void dx_drawdbg(const char* fn, int a, int b, int c);
 static void dx_drawdbg_post(void);
+static int xs_fast_draw(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("SHIM_FAST_DRAW");
+        v = e && e[0] == '1';
+    }
+    return v;
+}
 GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, int inst, unsigned bi) {
+    if (xs_fast_draw()) { RP(glDrawArraysInstanced, P_dai0)(mode, first, count, inst); return; }
     dx_drawdbg("DrawArraysInstancedBaseInstance", (int)mode, count, inst);
     mrt_prepare_main();
     img_prepare_draw();
@@ -6770,6 +6781,7 @@ GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, 
 
 GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                              int inst, unsigned bi) {
+    if (xs_fast_draw()) { RP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst); return; }
     dx_drawdbg("DrawElementsInstancedBaseInstance", (int)mode, count, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
@@ -6783,6 +6795,7 @@ GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned 
 }
 GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                                        int inst, int bv, unsigned bi) {
+    if (xs_fast_draw()) { RP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv); return; }
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
@@ -7654,9 +7667,10 @@ static void xs_vp_end(xs_vp_plan* P) {
                        (int)xs_vp_state[0][2], (int)xs_vp_state[0][3]);
 }
 
-#define XS_DRAW_HOOK(name, proto, params, args) \
+#define XS_DRAW_HOOK(name, id, proto, params, args) \
     static proto xs_vp_orig_##name; \
     static void xs_vp_hook_##name params { \
+        if (shim_p_on()) { shim_p_draw++; shim_p_draw_t[id]++; } \
         xs_vp_plan P; \
         int np = xs_vp_begin(&P); \
         if (np == 0) { xs_vp_orig_##name args; return; } \
@@ -7679,16 +7693,16 @@ typedef void (*XS_deibv_t)(unsigned, int, unsigned, const void*, int, int);
 typedef void (*XS_dre_t)(unsigned, unsigned, unsigned, int, unsigned, const void*);
 typedef void (*XS_drebv_t)(unsigned, unsigned, unsigned, int, unsigned, const void*, int);
 
-XS_DRAW_HOOK(glDrawArrays, XS_da_t, (unsigned mode, int first, int count), (mode, first, count))
-XS_DRAW_HOOK(glDrawArraysInstanced, XS_dai_t, (unsigned mode, int first, int count, int inst), (mode, first, count, inst))
-XS_DRAW_HOOK(glDrawArraysIndirect, XS_daind_t, (unsigned mode, const void* ind), (mode, ind))
-XS_DRAW_HOOK(glDrawElements, XS_de_t, (unsigned mode, int count, unsigned type, const void* ind), (mode, count, type, ind))
-XS_DRAW_HOOK(glDrawElementsInstanced, XS_dei_t, (unsigned mode, int count, unsigned type, const void* ind, int inst), (mode, count, type, ind, inst))
-XS_DRAW_HOOK(glDrawElementsIndirect, XS_deind_t, (unsigned mode, unsigned type, const void* ind), (mode, type, ind))
-XS_DRAW_HOOK(glDrawElementsBaseVertex, XS_drei_t, (unsigned mode, int count, unsigned type, const void* ind, int bv), (mode, count, type, ind, bv))
-XS_DRAW_HOOK(glDrawElementsInstancedBaseVertex, XS_deibv_t, (unsigned mode, int count, unsigned type, const void* ind, int inst, int bv), (mode, count, type, ind, inst, bv))
-XS_DRAW_HOOK(glDrawRangeElements, XS_dre_t, (unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void* ind), (mode, start, end, count, type, ind))
-XS_DRAW_HOOK(glDrawRangeElementsBaseVertex, XS_drebv_t, (unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void* ind, int bv), (mode, start, end, count, type, ind, bv))
+XS_DRAW_HOOK(glDrawArrays, 0, XS_da_t, (unsigned mode, int first, int count), (mode, first, count))
+XS_DRAW_HOOK(glDrawArraysInstanced, 1, XS_dai_t, (unsigned mode, int first, int count, int inst), (mode, first, count, inst))
+XS_DRAW_HOOK(glDrawArraysIndirect, 2, XS_daind_t, (unsigned mode, const void* ind), (mode, ind))
+XS_DRAW_HOOK(glDrawElements, 3, XS_de_t, (unsigned mode, int count, unsigned type, const void* ind), (mode, count, type, ind))
+XS_DRAW_HOOK(glDrawElementsInstanced, 4, XS_dei_t, (unsigned mode, int count, unsigned type, const void* ind, int inst), (mode, count, type, ind, inst))
+XS_DRAW_HOOK(glDrawElementsIndirect, 5, XS_deind_t, (unsigned mode, unsigned type, const void* ind), (mode, type, ind))
+XS_DRAW_HOOK(glDrawElementsBaseVertex, 6, XS_drei_t, (unsigned mode, int count, unsigned type, const void* ind, int bv), (mode, count, type, ind, bv))
+XS_DRAW_HOOK(glDrawElementsInstancedBaseVertex, 7, XS_deibv_t, (unsigned mode, int count, unsigned type, const void* ind, int inst, int bv), (mode, count, type, ind, inst, bv))
+XS_DRAW_HOOK(glDrawRangeElements, 8, XS_dre_t, (unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void* ind), (mode, start, end, count, type, ind))
+XS_DRAW_HOOK(glDrawRangeElementsBaseVertex, 9, XS_drebv_t, (unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void* ind, int bv), (mode, start, end, count, type, ind, bv))
 
 static void xs_vp_install(void) {
     static int done;

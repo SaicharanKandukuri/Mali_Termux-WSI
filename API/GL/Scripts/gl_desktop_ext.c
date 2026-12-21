@@ -1046,7 +1046,23 @@ static int dx_rgb_subimage(unsigned t, int l, int xo, int yo, int w, int h, cons
 }
 
 GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsigned f, unsigned ty, const void* p) {
+    if (shim_p_on()) { shim_p_texsub++; if (w > 0 && h > 0) shim_p_texsub_bytes += (unsigned long)w * (unsigned long)h * 4ul; }
     ml_texture("tsub2d", t, l, w, h, f);
+    if (ml_on()) {
+        static void (*mgi)(unsigned, int*);
+        if (!mgi) mgi = (void (*)(unsigned, int*))dlsym(G_mali, "glGetIntegerv");
+        int bid = 0;
+        if (mgi && t == 0x0DE1) mgi(0x8069, &bid);
+        fprintf(stderr, "[mem] tsub2d_id tex=%d %dx%d fmt=0x%x\n", bid, w, h, f);
+        static int dump = -1;
+        if (dump < 0) { const char* e = getenv("SHIM_TEXDUMP"); dump = e && e[0] == '1'; }
+        if (dump && t == 0x0DE1 && w == 32 && h == 32 && f == 0x1908 && ty == 0x1401 && p) {
+            char fn[160];
+            snprintf(fn, sizeof fn, "/data/data/com.termux/files/home/texdump_%d.raw", bid);
+            FILE* fp = fopen(fn, "wb");
+            if (fp) { fwrite(p, 1, (size_t)w * (size_t)h * 4u, fp); fclose(fp); }
+        }
+    }
     if (ts_get_limit() > 0 && ts_n > 0 && f == 0x1908 && ty == 0x1401 && p) {
         typedef void (*TS_GI)(unsigned, int*);
         static TS_GI gi;

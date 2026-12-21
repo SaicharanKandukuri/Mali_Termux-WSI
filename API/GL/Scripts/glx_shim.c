@@ -25,8 +25,54 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "../../Vulkan/Include/shim_dl.h"
+
+static unsigned long shim_p_draw, shim_p_draw_t[12], shim_p_use, shim_p_use_native, shim_p_clear, shim_p_texbuf, shim_p_bindfb, shim_p_bindfb_dup, shim_p_texsub, shim_p_texsub_bytes;
+static double shim_p_t0, shim_p_last_enter, shim_p_frame_ms, shim_p_swap_ms;
+static unsigned long shim_p_frames;
+static int shim_p_on(void);
+static double shim_p_now_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+}
+static int shim_p_on(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("SHIM_PROF"); v = e && e[0] == '1'; }
+    return v;
+}
+static void shim_p_swap_begin(double* enter) {
+    if (!shim_p_on()) { *enter = 0; return; }
+    double now = shim_p_now_ms();
+    if (!shim_p_t0) { shim_p_t0 = now; shim_p_last_enter = now; }
+    if (shim_p_last_enter > 0) shim_p_frame_ms += now - shim_p_last_enter;
+    shim_p_last_enter = now;
+    *enter = now;
+}
+static void shim_p_swap_end(double enter) {
+    if (!shim_p_on() || enter <= 0) return;
+    double now = shim_p_now_ms();
+    shim_p_swap_ms += now - enter;
+    shim_p_frames++;
+    if (now - shim_p_t0 >= 1000.0) {
+        double secs = (now - shim_p_t0) / 1000.0;
+        double n = shim_p_frames ? (double)shim_p_frames : 1.0;
+        fprintf(stderr, "[prof] fps=%.1f frame=%.2fms swap=%.2fms draw=%.1f [%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f] use=%.1f/%.1f clear=%.1f bindfb=%.1f/dup%.1f texbuf=%.1f texsub=%.1f/%.1fKB/frame\n",
+                shim_p_frames / secs, shim_p_frame_ms / n, shim_p_swap_ms / n,
+                shim_p_draw / n,
+                shim_p_draw_t[0]/n, shim_p_draw_t[1]/n, shim_p_draw_t[2]/n, shim_p_draw_t[3]/n,
+                shim_p_draw_t[4]/n, shim_p_draw_t[5]/n, shim_p_draw_t[6]/n, shim_p_draw_t[7]/n,
+                shim_p_draw_t[8]/n, shim_p_draw_t[9]/n, shim_p_draw_t[10]/n, shim_p_draw_t[11]/n,
+                shim_p_use / n, shim_p_use_native / n, shim_p_clear / n, shim_p_bindfb / n, shim_p_bindfb_dup / n,
+                shim_p_texbuf / n, shim_p_texsub / n, shim_p_texsub_bytes / 1024.0 / n);
+        shim_p_draw = shim_p_use = shim_p_use_native = shim_p_clear = shim_p_texbuf = shim_p_bindfb = shim_p_bindfb_dup = 0;
+        shim_p_texsub = shim_p_texsub_bytes = 0;
+        for (int i = 0; i < 12; i++) shim_p_draw_t[i] = 0;
+        shim_p_frames = 0; shim_p_frame_ms = shim_p_swap_ms = 0;
+        shim_p_t0 = now; shim_p_last_enter = now;
+    }
+}
 
 /* Functions overridden by gl_compat.c / gl_es_emul.c / gl_desktop_ext.c (wrapper with display list recording / GL_FRONT_AND_BACK)
    that Mali already exports: their trampolines get an alternative name, pointer p_<name> remains. */
@@ -414,6 +460,7 @@ static void glx_cbuiv_hook(unsigned buf, int db, const unsigned* v) {
 }
 static void (*glx_real_clear)(unsigned);
 static void glx_clear_hook(unsigned mask) {
+    if (shim_p_on()) shim_p_clear++;
     mrt_gl_clear_hook_impl(mask, glx_real_clear);
 }
 static void glx_deltex_hook(int n, const unsigned* texs) {
@@ -1009,11 +1056,23 @@ static int glx_rt_load(void) {
     return RT.ok > 0;
 }
 
+static unsigned glx_p_fb_draw = ~0u, glx_p_fb_read = ~0u;
 /* Redirect framebuffer 0 -> app FBO while a pixmap is current */
 GLC void glBindFramebuffer(unsigned t, unsigned fb) {
+    if (shim_p_on()) shim_p_bindfb++;
     if (!glx_rt_load()) return;
     glx_rt* r = (glx_rt*)T_glx.rt;
     if (!fb && r) fb = r->app_fbo;
+    if (shim_p_on()) {
+        int dup = 0;
+        if (t == 0x8D40) { dup = (fb == glx_p_fb_draw && fb == glx_p_fb_read); glx_p_fb_draw = glx_p_fb_read = fb; }
+        else if (t == 0x8CA9) { dup = (fb == glx_p_fb_draw); glx_p_fb_draw = fb; }
+        else if (t == 0x8CA8) { dup = (fb == glx_p_fb_read); glx_p_fb_read = fb; }
+        if (dup) shim_p_bindfb_dup++;
+        static int flog = -1;
+        if (flog < 0) { const char* e = getenv("SHIM_FBLOG"); flog = e && e[0] == '1'; }
+        if (flog) fprintf(stderr, "[fb] t=0x%x fb=%u dup=%d\n", t, fb, dup);
+    }
     RT.bindFbo(t, fb);
 }
 
@@ -1360,10 +1419,13 @@ GLX_EXPORT int glXMakeCurrent(void* dpy, glx_xid draw, void* ctx) {
 static void dl_swap(void);
 
 GLX_EXPORT void glXSwapBuffers(void* dpy, glx_xid draw) {
+    double p_enter;
+    shim_p_swap_begin(&p_enter);
     void* ed = glx_display(dpy);
     void* s = glx_surface_find(draw);
-    if (glx_is_pixmap(draw)) { if (T_glx.draw == draw) glx_pixmap_sync_current(); return; }
+    if (glx_is_pixmap(draw)) { if (T_glx.draw == draw) glx_pixmap_sync_current(); shim_p_swap_end(p_enter); return; }
     if (ed && s) { dl_swap(); eglSwapBuffers(ed, s); }
+    shim_p_swap_end(p_enter);
 }
 
 GLX_EXPORT void* glXGetCurrentContext(void)          { return T_glx.ctx; }

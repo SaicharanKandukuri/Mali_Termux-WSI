@@ -63,6 +63,15 @@ static void xs_note_gpu_write(void) {
     for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++)
         if (xs_cur_buf[i]) glx_shadow_invalidate_gpu(xs_cur_buf[i]);
 }
+/* CPU uploads/maps can invalidate Mali's fetch view of buffers used through
+ * the vertex-SSBO texture-buffer path (seen with streamed VBO/SSBO updates in
+ * Blender's 3.3 splash scene). Mark the epoch on every tracked CPU buffer
+ * write so xs_bind_textures issues the fetch barrier lazily at the next draw
+ * that samples an emulated vertex SSBO. */
+static void xs_note_cpu_write(unsigned buf) {
+    (void)buf;
+    xs_gpu_write_epoch++;
+}
 
 /* Active texture shadow (shared with glBindTextures/img helpers). */
 static unsigned xs_active_tex = 0x84C0;

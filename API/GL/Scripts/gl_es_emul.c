@@ -6983,6 +6983,7 @@ static unsigned glx_shadow_bound_id(unsigned target) {
 }
 static void glx_shadow_buffer_data_id(unsigned id, long sz, const void* data, unsigned usage) {
     if (!id) return;
+    xs_note_cpu_write(id);
     glx_bsh_ent* e = glx_bsh_alloc(id);
     if (!e) return;
     if (e->immutable) return;           /* GL errors; do not touch metadata */
@@ -7017,6 +7018,7 @@ static void glx_shadow_buffer_sub_data_id(unsigned id, long off, long sz, const 
     if (!id) return;
     glx_buf_touch(id);
     if (!data || off < 0 || sz <= 0) return;
+    xs_note_cpu_write(id);
     glx_bsh_ent* e = glx_bsh_get(id);
     if (!e || !e->valid) return;
     if ((unsigned long)off + (unsigned long)sz > e->size) { e->valid = 0; return; }
@@ -7030,6 +7032,7 @@ static void glx_shadow_buffer_sub_data(unsigned target, long off, long sz, const
 static void glx_shadow_buffer_mapped_id(unsigned id, int write) {
     if (!id) return;
     glx_buf_touch(id);
+    if (write) xs_note_cpu_write(id);
     glx_bsh_ent* e = glx_bsh_get(id);
     if (!e) return;
     e->mapped++;
@@ -7061,6 +7064,7 @@ static void glx_shadow_named_sub_data(unsigned id, long off, long sz, const void
 static void glx_shadow_named_storage(unsigned id, long sz, const void* data, unsigned flags) {
     (void)flags;
     glx_buf_touch(id);
+    xs_note_cpu_write(id);
     glx_buf_note_immutable(id);
     glx_buf_fresh_clear(id);
     glx_bsh_ent* e = glx_bsh_alloc(id);
@@ -7091,6 +7095,7 @@ static void glx_shadow_named_unmapped(unsigned id) {
 static void glx_shadow_named_invalidate(unsigned id) {
     if (!id) return;
     glx_buf_touch(id);
+    xs_note_cpu_write(id);
     glx_bsh_ent* e = glx_bsh_get(id);
     if (e) e->valid = 0;
 }

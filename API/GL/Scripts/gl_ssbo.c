@@ -1189,7 +1189,21 @@ static void xs_bind_textures(void) {
         glx_ctx* cctx = T_glx.ctx ? (glx_ctx*)T_glx.ctx : NULL;
         static unsigned long noctx_epoch;
         unsigned long* seen = cctx ? &cctx->shim_fetch_epoch : &noctx_epoch;
-        if (active && !xs_no_membar && *seen != xs_gpu_write_epoch) {
+        int mrt_db1 = 0, mrt_db2 = 0;
+        if (active && !xs_no_membar) {
+            RP(glGetIntegerv, F_geti)(0x8826, &mrt_db1); /* GL_DRAW_BUFFER1 */
+            RP(glGetIntegerv, F_geti)(0x8827, &mrt_db2); /* GL_DRAW_BUFFER2 */
+        }
+        /* Multi-target FBOs with exactly two color attachments (Blender's
+         * viewport overlay/secondary passes) can consume render-target
+         * writes on the next pass while vertex-SSBO buffer textures are
+         * active.  Mali does not flush that fetch/color cache across these
+         * draws without an explicit fetch barrier (unlike plain FBO binds or
+         * a single end-of-pass barrier).  Keep this targeted to two-target
+         * MRT draws; three-target G-buffer passes and single-target passes
+         * rely on the epoch check above. */
+        if (active && !xs_no_membar &&
+            ((mrt_db1 != 0 && mrt_db2 == 0) || *seen != xs_gpu_write_epoch)) {
             RP(glMemoryBarrier, F_ui)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
             if (shim_p_on()) shim_p_membar++;
             *seen = xs_gpu_write_epoch;

@@ -38,6 +38,14 @@
 #include <vulkan/vulkan.h>
 #include "shim_dl.h"
 
+/* shim_egl3d.c */
+int   shim3d_enabled(void);
+int   shim3d_advertised(void);
+void* shim3d_create(void* (*resolve)(const char*), void* d, void* c, void* b, const int* a, int* err);
+int   shim3d_destroy(void* d, void* img);
+int   shim3d_sync(void* d, void* img, int to_3d);
+void  shim3d_drop(void* d, void* ctx);
+
 #define EXPORT __attribute__((visibility("default")))
 #define SURF_MAGIC 0x58313153u
 
@@ -2773,6 +2781,83 @@ static void* vg_parent_image(void* d, void* c, void* b,
     return img;
 }
                       
+/* EGL_KHR_image_pixmap for X11: the image IS the pixmap's dma-buf (no copy).
+ * DRI3 exports it; multi-planar pixmaps are refused. */
+static void* x11_pixmap_image(void* d, xcb_pixmap_t pix) {
+    static void* (*create)(void*, void*, unsigned, void*, const int*);
+    if (!create) *(void**)&create = rsym("eglCreateImageKHR");
+
+    int fd = -1, w = 0, h = 0, stride = 0, offset = 0, depth = 0, bpp = 0;
+    uint64_t mod = 0x00ffffffffffffffULL;          /* DRM_FORMAT_MOD_INVALID */
+
+    xcb_dri3_query_version_reply_t* v = xcb_dri3_query_version_reply(
+        G.xc, xcb_dri3_query_version(G.xc, 1, 2), NULL);
+    int has12 = v && (v->major_version > 1 || v->minor_version >= 2);
+    free(v);
+
+    if (has12) {                                   /* reports the modifier */
+        xcb_dri3_buffers_from_pixmap_reply_t* r = xcb_dri3_buffers_from_pixmap_reply(
+            G.xc, xcb_dri3_buffers_from_pixmap(G.xc, pix), NULL);
+        if (r) {
+            int* fds = xcb_dri3_buffers_from_pixmap_reply_fds(G.xc, r);
+            if (r->nfd == 1) {
+                fd = fds[0];
+                stride = (int)xcb_dri3_buffers_from_pixmap_strides(r)[0];
+                offset = (int)xcb_dri3_buffers_from_pixmap_offsets(r)[0];
+                w = r->width; h = r->height; depth = r->depth; bpp = r->bpp;
+                mod = r->modifier;
+            } else {
+                for (int i = 0; i < r->nfd; i++) close(fds[i]);
+            }
+            free(r);
+        }
+    } else {
+        xcb_dri3_buffer_from_pixmap_reply_t* r = xcb_dri3_buffer_from_pixmap_reply(
+            G.xc, xcb_dri3_buffer_from_pixmap(G.xc, pix), NULL);
+        if (r) {
+            fd = xcb_dri3_buffer_from_pixmap_reply_fds(G.xc, r)[0];
+            stride = r->stride; w = r->width; h = r->height;
+            depth = r->depth; bpp = r->bpp;
+            free(r);
+        }
+    }
+
+    int fourcc = 0;
+    if (bpp == 32 && depth == 24)      fourcc = 0x34325258;  /* XR24 */
+    else if (bpp == 32 && depth == 32) fourcc = 0x34325241;  /* AR24 */
+    else if (bpp == 32 && depth == 30) fourcc = 0x30335258;  /* XR30 */
+    else if (bpp == 16 && depth == 16) fourcc = 0x36314752;  /* RG16 */
+
+    if (fd < 0 || !fourcc || !create) {
+        DBG("[shim] x11 pixmap 0x%x: export failed (fd=%d depth=%d bpp=%d)\n",
+            (unsigned)pix, fd, depth, bpp);
+        if (fd >= 0) close(fd);
+        SET_ERR(E_BAD_NATIVE_PIXMAP);
+        return NULL;
+    }
+
+    int da[24] = { 0x3057, w, 0x3056, h, 0x3271, fourcc,
+                   0x3272, fd, 0x3273, offset, 0x3274, stride };
+    int n = 12;
+    if (mod != 0 && mod != 0x00ffffffffffffffULL) { /* tiled or compressed */
+        da[n++] = 0x3443; da[n++] = (int)(uint32_t)mod;
+        da[n++] = 0x3444; da[n++] = (int)(uint32_t)(mod >> 32);
+    }
+    da[n++] = 0x30D2; da[n++] = 1;                  /* preserved */
+    da[n] = E_NONE;
+
+    void* img = create(d, NULL, 0x3270, NULL, da);  /* EGL_LINUX_DMA_BUF_EXT */
+    close(fd);
+    if (!img) {
+        mali_err("eglCreateImageKHR");
+        DBG("[shim] x11 pixmap 0x%x: dma_buf import failed\n", (unsigned)pix);
+        SET_ERR(E_BAD_NATIVE_PIXMAP);
+        return NULL;
+    }
+    img_record(img, da);
+    return img;
+}
+
 EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int* a) {
     if (shim_init()) return NULL;
   if (t == 0x31D5) {                              /* EGL_WAYLAND_BUFFER_WL */
@@ -2797,6 +2882,11 @@ EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int*
     }
     if (t == 0x30B0) {                                   /* EGL_NATIVE_PIXMAP_KHR */
     if (!b) { SET_ERR(E_BAD_NATIVE_PIXMAP); return NULL; }
+    /* XIDs fit in 29 bits; a gbm_bo pointer does not. */
+    if (G.xc && d == G.dpy && (uintptr_t)b <= 0x1fffffffu) {
+        if (c) { SET_ERR(E_BAD_PARAMETER); return NULL; }
+        return x11_pixmap_image(d, (xcb_pixmap_t)(uintptr_t)b);
+    }
     if (gbm_load() == 0) {
         void* anwb = GB.anwb(b);
         if (anwb) {
@@ -2822,6 +2912,13 @@ EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int*
         }
     }
 }
+    if (t == 0x30B2 && shim3d_enabled()) {          /* EGL_GL_TEXTURE_3D_KHR */
+        if (ctx_is_vg(c)) { SET_ERR(E_BAD_MATCH); return NULL; }
+        int err = E_SUCCESS;
+        void* img3d = shim3d_create(glp, d, c, b, a, &err);
+        if (!img3d) SET_ERR(err);
+        return img3d;
+    }
     static void* (*f)(void*, void*, unsigned, void*, const int*);
     if (!f) *(void**)&f = rsym("eglCreateImageKHR");
     if (t == EGL_VG_PARENT_IMAGE_KHR) return vg_parent_image(d, c, b, f);
@@ -2871,11 +2968,19 @@ EXPORT unsigned eglDestroyImageKHR(void* d, void* i) {
     if (shim_init()) return 0;
     static unsigned (*f)(void*, void*);
     if (!f) *(void**)&f = rsym("eglDestroyImageKHR");
+    if (shim3d_destroy(d, i)) return 1;
     drm_img_release(i);
     img_forget(i);
     return f ? f(d, i) : 0;
 }
 EXPORT unsigned eglDestroyImage(void* d, void* i) { return eglDestroyImageKHR(d, i); }
+
+/* Private entry point: the emulated image is a copy, so apps sync it here. */
+EXPORT unsigned shimSyncImage3D(void* d, void* img, int to_3d) {
+    int err = shim3d_sync(d, img, to_3d);
+    if (err != E_SUCCESS) { SET_ERR(err); return 0; }
+    return 1;
+}
 
 EXPORT void* eglCreateDRMImageMESA(void* d, const int* at) {
     if (shim_init()) return NULL;
@@ -3160,7 +3265,7 @@ static const char* const extra[] = {
     "EGL_KHR_image_pixmap", "EGL_ANDROID_get_native_client_buffer",
     "EGL_ANDROID_native_fence_sync", "EGL_EXT_sync_reuse", "EGL_MESA_query_driver", "EGL_MESA_image_dma_buf_export", "EGL_MESA_drm_image", "EGL_EXT_swap_tearing_hint",
     "EGL_WL_create_wayland_buffer_from_image", "EGL_WL_bind_wayland_display",
-    "EGL_KHR_vg_parent_image"
+    "EGL_KHR_vg_parent_image", "EGL_KHR_gl_texture_3D_image"
 };
     static struct { const char* src; char* out; } cache[16];
     static int ncache;
@@ -3205,6 +3310,8 @@ static const char* const extra[] = {
     (!has_token(nb, "EGL_KHR_image_base") || !G.plat_wl)) continue;
       if (!strcmp(x, "EGL_WL_bind_wayland_display") && !has_token(nb, "EGL_KHR_image_base")) continue;
         if (!strcmp(x, "EGL_KHR_reusable_sync") && !has_token(nb, "EGL_KHR_fence_sync")) continue;
+        if (!strcmp(x, "EGL_KHR_gl_texture_3D_image") &&
+            (!shim3d_advertised() || !has_token(nb, "EGL_KHR_gl_texture_2D_image"))) continue;
       if (!strcmp(x, "EGL_KHR_vg_parent_image") &&
     (!has_token(nb, "EGL_KHR_image_base") ||
      !has_token(nb, "EGL_KHR_gl_texture_2D_image") ||
@@ -3629,6 +3736,7 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
 
 
 EXPORT unsigned eglDestroyContext(void* d, void* ctx) {
+    if (ctx) shim3d_drop(d, ctx);
     if (shim_init()) return 0;
     static unsigned (*f)(void*, void*);
     if (!f) *(void**)&f = rsym("eglDestroyContext");
@@ -4252,6 +4360,7 @@ static void shim_cleanup(void* d, int last) {
 }
   
 EXPORT unsigned eglTerminate(void* d) {
+    shim3d_drop(d, NULL);
     if (shim_init()) return 0;
     static unsigned (*f)(void*);
     if (!f) *(void**)&f = rsym("eglTerminate");
@@ -4384,7 +4493,7 @@ EXPORT void* eglGetProcAddress(const char* name) {
         PA(eglReleaseThread), PA(eglCreateContext), PA(eglDestroyContext), PA(eglMakeCurrent),
         PA(eglGetCurrentContext), PA(eglGetCurrentSurface), PA(eglGetCurrentDisplay),
         PA(eglQueryContext), PA(eglSwapBuffers), PA(eglSwapInterval), PA(eglCopyBuffers),
-        PA(eglCreateImageKHR), PA(eglDestroyImageKHR), PA(eglCreateImage), PA(eglDestroyImage),
+        PA(eglCreateImageKHR), PA(eglDestroyImageKHR), PA(eglCreateImage), PA(eglDestroyImage), PA(shimSyncImage3D),
         PA(eglCreateSyncKHR), PA(eglDestroySyncKHR), PA(eglClientWaitSyncKHR), PA(eglWaitSyncKHR),
         PA(eglGetSyncAttribKHR), PA(eglSetDamageRegionKHR), PA(eglDupNativeFenceFDANDROID),
         PA(eglSwapBuffersWithDamageKHR), PA(eglSwapBuffersWithDamageEXT),

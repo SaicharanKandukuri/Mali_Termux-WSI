@@ -139,12 +139,13 @@ EGL_GEN_H := $(foreach n,$(WL_CLIENT_NAMES),$(WL_GEN)/$(n)-client.h) \
 DRM_XML    ?= src/mesa/src/egl/wayland/wayland-drm/wayland-drm.xml
 EGL_SRC    := $(EGL_DIR)/Scripts/egl_x11_shim.c \
               $(EGL_DIR)/Scripts/wsi_wayland.c \
-              $(EGL_DIR)/Scripts/wl_server.c
+              $(EGL_DIR)/Scripts/wl_server.c \
+              $(EGL_DIR)/Scripts/shim_egl3d.c
 EGL_OBJ    := $(patsubst $(EGL_DIR)/Scripts/%.c,$(BUILD)/egl/%.o,$(EGL_SRC)) \
               $(patsubst $(WL_GEN)/%.c,$(BUILD)/egl/%.o,$(EGL_GEN_C))
-EGL_DEPS   := $(wildcard $(EGL_DIR)/Include/*)
+EGL_DEPS   := $(wildcard $(EGL_DIR)/Include/*) $(wildcard $(EGL_DIR)/Extensions/Include/*)
 EGL_OUT    := $(BUILD)/libEGL.so.1
-EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include -IAPI/Vulkan/Include
+EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include -IAPI/Vulkan/Include -IAPI/EGL/Extensions/Include
 EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lwayland-client -lwayland-server -ldl -lpthread
 
 # ---- SPIRV-Cross (GL_ARB_gl_spirv) ----

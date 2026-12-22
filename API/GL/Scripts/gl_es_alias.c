@@ -107,6 +107,7 @@ GLC void glNamedBufferStorageEXT(unsigned buf, long sz, const void* d, unsigned 
     int sv = 0; glGetIntegerv(0x8F37, &sv);
     al_bbuf(0x8F37, buf);
     AL(void (*)(unsigned, long, const void*, unsigned), "glBufferStorageEXT")(0x8F37, sz, d, fl);
+    xs_btex_invalidate_buffer(buf);
     glx_shadow_named_storage(buf, sz, d, fl);
     al_bbuf(0x8F37, (unsigned)sv);
 }
@@ -114,6 +115,7 @@ GLC void glNamedBufferStorageExternalEXT(unsigned buf, long off, long sz, void* 
     int sv = 0; glGetIntegerv(0x8F37, &sv);
     al_bbuf(0x8F37, buf);
     AL(void (*)(unsigned, long, long, void*, unsigned), "glBufferStorageExternalEXT")(0x8F37, off, sz, client, fl);
+    xs_btex_invalidate_buffer(buf);
     al_bbuf(0x8F37, (unsigned)sv);
 }
 GLC void glClearNamedBufferDataEXT(unsigned buf, unsigned ifmt, unsigned fmt, unsigned type, const void* d) {

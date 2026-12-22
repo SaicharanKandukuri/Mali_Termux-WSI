@@ -411,6 +411,8 @@ static void glx_bd_mem_hook(unsigned tgt, long sz, const void* d, unsigned u) {
     ml_buffer("bufferdata", tgt, sz, u);
     glx_shadow_buffer_data(tgt, sz, d, u);
     if (glx_real_bd_mem) glx_real_bd_mem(tgt, sz, d, u);
+    /* Respecifying storage invalidates Mali's attached buffer-texture view. */
+    if (bid) xs_btex_invalidate_buffer(bid);
 }
 static void (*glx_real_bsd_mem)(unsigned, long, long, const void*);
 static void glx_bsd_mem_hook(unsigned tgt, long off, long sz, const void* d) {
@@ -443,7 +445,10 @@ static void glx_bstorage_hook(unsigned tgt, long sz, const void* d, unsigned fl)
     unsigned id = glx_bound_id_for_target(tgt);
     if (id && glx_buffer_is_immutable(id)) return;    /* immutable store */
     if (glx_real_bstorage) glx_real_bstorage(tgt, sz, d, fl);
-    if (id) glx_shadow_named_storage(id, sz, d, fl);
+    if (id) {
+        xs_btex_invalidate_buffer(id);
+        glx_shadow_named_storage(id, sz, d, fl);
+    }
     else if (tgt == 0x90D2 && glx_cur_ssbo_bound) glx_shadow_named_storage(glx_cur_ssbo_bound, sz, d, fl);
 }
 static void (*glx_real_copybuf)(unsigned, unsigned, long, long, long);

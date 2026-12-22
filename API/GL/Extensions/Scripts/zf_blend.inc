@@ -2,6 +2,11 @@
  * Limits: ESSL 3.00+ with layout(index = N) outputs; no gl_SecondaryFragColorEXT,
  * glBindFragDataLocation*, program pipelines or indexed blending; one context per thread. */
 #ifdef GLES_CM_SHIM
+static int zf_fl_enabled(void) { return 0; }
+static int zf_fl_param(unsigned a, unsigned b, int c) { (void)a; (void)b; (void)c; return 0; }
+static void zf_fl_bind(void) {}
+static void zf_fl_delete(int n, const unsigned *t) { (void)n; (void)t; }
+static void zf_fl_format(unsigned t, unsigned f) { (void)t; (void)f; }
 static void *zf_blend_hook(const char *n) { (void)n; return NULL; }
 static int zf_get(unsigned p, int *v) { (void)p; (void)v; return 0; }
 static int zf_clip_enabled(void) { return 0; }
@@ -99,7 +104,8 @@ static char *zf_rewrite_fs(const char *in) {
 /* ---- state tracking and wrappers ---- */
 #define ZF_MAXPROG 8192
 #define ZF_BLEND 0x0BE2
-typedef struct { int linked, clip, applied; int on, srgb, drgb, sa, da, ergb, ea, cc; } zf_locs;
+struct zf_samp { int loc, fl, last; };
+typedef struct { int linked, clip, applied; int on, srgb, drgb, sa, da, ergb, ea, cc; int ns; struct zf_samp *s; } zf_locs;
 static zf_locs zf_prog[ZF_MAXPROG]; /* linked != 0: emulated program */
 static __thread struct {
     int enabled, sc, dc, sa, da, ec, ea;
@@ -219,9 +225,13 @@ static int zf_get(unsigned pname, int *v) {
     }
 }
 
+#include "zf_flin.inc"
 static void zf_scan_program(unsigned p) {
     if (p >= ZF_MAXPROG) return;
     int ok = 0;
+    free(zf_prog[p].s);
+    zf_prog[p].s = NULL;
+    zf_prog[p].ns = 0;
     zf_prog[p].linked = zf_prog[p].clip = 0;
     ZF_P(glGetProgramiv, void, (unsigned, unsigned, int *))(p, 0x8B82 /* LINK_STATUS */, &ok);
     if (!ok) return;
@@ -233,7 +243,9 @@ static void zf_scan_program(unsigned p) {
     if (c < 0) c = loc(p, "zf_clip_tes");
     if (c < 0) c = loc(p, "zf_clip_vs");
     l.clip = c + 1; /* 0 = none */
+    zf_flin_scan(p, &l.ns, &l.s);
     zf_prog[p] = l;
+    zf_dirty = 1;
     if (p == zf_st.prog) { zf_sync(); zf_clip_push(); }
 }
 
@@ -249,7 +261,12 @@ EXPORT void glCompileShader(unsigned sh) {
     if (src) {
         ZF_P(glGetShaderSource, void, (unsigned, int, int *, char *))(sh, len, NULL, src);
         if (sfx) out = zf_rewrite_clip(src, sfx, type == 0x8DD9);
-        else if (strstr(src, "index")) out = zf_rewrite_fs(src);
+        else {
+            char *f1 = zf_fl_enabled() && strstr(src, "sampler2D") ? zf_rewrite_flin(src) : NULL;
+            const char *base = f1 ? f1 : src;
+            char *f2 = strstr(base, "index") ? zf_rewrite_fs(base) : NULL;
+            if (f2) { free(f1); out = f2; } else out = f1;
+        }
         if (out) { const char *c = out; set(sh, 1, &c, NULL); }
     }
     ZF_P(glCompileShader, void, (unsigned))(sh);
@@ -277,6 +294,7 @@ EXPORT void glUseProgram(unsigned p) {
     ZF_P(glUseProgram, void, (unsigned))(p);
     int was = zf_emulated();
     zf_st.prog = p;
+    zf_dirty = 1;
     if (was || zf_emulated()) zf_sync();
     zf_clip_push();
 }
@@ -315,7 +333,11 @@ static void *zf_blend_hook(const char *n) {
 #define H(f) if (!strcmp(n, #f)) return (void *)f;
     H(glCompileShader) H(glLinkProgram) H(glProgramBinary) H(glUseProgram) H(glEnable) H(glDisable)
     H(glIsEnabled) H(glBlendFunc) H(glBlendFuncSeparate) H(glBlendEquation)
-    H(glBlendEquationSeparate) H(glBlendColor) H(glFrontFace) H(glClipControlEXT)
+    H(glBlendEquationSeparate) H(glBlendColor) H(glFrontFace) H(glClipControlEXT) H(glBindSampler) H(glSamplerParameteri) H(glSamplerParameterf)
+    H(glSamplerParameteriv) H(glSamplerParameterfv) H(glDeleteSamplers) H(glUniform1i) H(glUniform1iv)
+    H(glDrawArrays) H(glDrawElements) H(glDrawArraysInstanced) H(glDrawElementsInstanced) H(glDrawRangeElements)
+    H(glDrawArraysIndirect) H(glDrawElementsIndirect) H(glDrawElementsBaseVertex) H(glDrawRangeElementsBaseVertex)
+    H(glDrawElementsInstancedBaseVertex)
 #undef H
     return NULL;
 }

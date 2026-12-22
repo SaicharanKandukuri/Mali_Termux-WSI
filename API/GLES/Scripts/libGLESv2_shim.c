@@ -283,6 +283,42 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #define glFrontFace shim_tramp_glFrontFace
 #undef glClipControlEXT
 #define glClipControlEXT shim_tramp_glClipControlEXT
+#undef glBindSampler
+#define glBindSampler shim_tramp_glBindSampler
+#undef glSamplerParameteri
+#define glSamplerParameteri shim_tramp_glSamplerParameteri
+#undef glSamplerParameterf
+#define glSamplerParameterf shim_tramp_glSamplerParameterf
+#undef glSamplerParameteriv
+#define glSamplerParameteriv shim_tramp_glSamplerParameteriv
+#undef glSamplerParameterfv
+#define glSamplerParameterfv shim_tramp_glSamplerParameterfv
+#undef glDeleteSamplers
+#define glDeleteSamplers shim_tramp_glDeleteSamplers
+#undef glUniform1i
+#define glUniform1i shim_tramp_glUniform1i
+#undef glUniform1iv
+#define glUniform1iv shim_tramp_glUniform1iv
+#undef glDrawArrays
+#define glDrawArrays shim_tramp_glDrawArrays
+#undef glDrawElements
+#define glDrawElements shim_tramp_glDrawElements
+#undef glDrawArraysInstanced
+#define glDrawArraysInstanced shim_tramp_glDrawArraysInstanced
+#undef glDrawElementsInstanced
+#define glDrawElementsInstanced shim_tramp_glDrawElementsInstanced
+#undef glDrawRangeElements
+#define glDrawRangeElements shim_tramp_glDrawRangeElements
+#undef glDrawArraysIndirect
+#define glDrawArraysIndirect shim_tramp_glDrawArraysIndirect
+#undef glDrawElementsIndirect
+#define glDrawElementsIndirect shim_tramp_glDrawElementsIndirect
+#undef glDrawElementsBaseVertex
+#define glDrawElementsBaseVertex shim_tramp_glDrawElementsBaseVertex
+#undef glDrawRangeElementsBaseVertex
+#define glDrawRangeElementsBaseVertex shim_tramp_glDrawRangeElementsBaseVertex
+#undef glDrawElementsInstancedBaseVertex
+#define glDrawElementsInstancedBaseVertex shim_tramp_glDrawElementsInstancedBaseVertex
 #endif
 #endif
 
@@ -353,6 +389,24 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef glBlendColor
 #undef glFrontFace
 #undef glClipControlEXT
+#undef glBindSampler
+#undef glSamplerParameteri
+#undef glSamplerParameterf
+#undef glSamplerParameteriv
+#undef glSamplerParameterfv
+#undef glDeleteSamplers
+#undef glUniform1i
+#undef glUniform1iv
+#undef glDrawArrays
+#undef glDrawElements
+#undef glDrawArraysInstanced
+#undef glDrawElementsInstanced
+#undef glDrawRangeElements
+#undef glDrawArraysIndirect
+#undef glDrawElementsIndirect
+#undef glDrawElementsBaseVertex
+#undef glDrawRangeElementsBaseVertex
+#undef glDrawElementsInstancedBaseVertex
 #endif
 #endif
 
@@ -1674,6 +1728,11 @@ static int bcn_active(void) { return bcn_state() == 1; }
 static unsigned remap_norm16_ifmt(unsigned f);
 
 /* GL_OES_texture_view / GL_EXT_texture_view emulation (compiled into this libGLESv2 shim). */
+/* GL_OES_texture_float_linear emulation hooks, defined in zf_flin.inc */
+static int  zf_fl_param(unsigned tgt, unsigned pn, int v);
+static void zf_fl_bind(void);
+static void zf_fl_delete(int n, const unsigned *names);
+static void zf_fl_format(unsigned tgt, unsigned ifmt);
 #include "shim_texture_view.inc"
 
 static unsigned remap_norm16_ifmt(unsigned f) {
@@ -1688,6 +1747,7 @@ EXPORT void glTexStorage2D(unsigned tgt, int levels, unsigned ifmt, int w, int h
         real_glTexStorage2D(tgt, levels, remap_norm16_ifmt(ifmt), w, h);
         if (ifmt != bc_ifmt) bcn_apply_swizzle(tgt, bc_ifmt);
         tv_after_storage(tgt, ifmt, levels, w, h, 1);
+        zf_fl_format(tgt, bc_ifmt);
     }
 }
 
@@ -1705,6 +1765,7 @@ EXPORT void glRenderbufferStorage(unsigned tgt, unsigned ifmt, int w, int h) {
 EXPORT void glTexImage2D(unsigned tgt, int lvl, int ifmt, int w, int h,
                          int b, unsigned fmt, unsigned type, const void* px) {
     if (!real_glTexImage2D) return;
+    if (lvl == 0) zf_fl_format(tgt, (unsigned)ifmt);
     unsigned e = emu_ifmt((unsigned)ifmt);
     if (e && norm16_emulated()) {
         int pbo = 0;

@@ -126,6 +126,7 @@ EXPORT void glGenTextures(int n, unsigned* o) {
 
 EXPORT void glDeleteTextures(int n, const unsigned* t) {
     if (!tv_ready()) return;
+    zf_fl_delete(n, t);
     for (int i = 0; i < n; i++) {
         for (int u = 0; u < TV_UNITS; u++)
             for (int k = 0; k < TV_NT; k++) if (tv_bound_name[u][k] == t[i]) tv_bound_name[u][k] = 0;
@@ -138,6 +139,7 @@ EXPORT void glBindTexture(unsigned tgt, unsigned name) {
     if (!tv_ready()) return;
     int i = tv_tidx(tgt);
     if (i >= 0) tv_bound_name[tv_unit][i] = name;
+    zf_fl_bind();
     tv_on_bind(g_tv, tv_cube_target(tgt), name);
     tv_bound b;
     if (name && tv_resolve(g_tv, name, 0, &b)) {
@@ -173,6 +175,7 @@ EXPORT unsigned glGetError(void) {
 
 /* ---- parameters ---- */
 EXPORT void glTexParameteri(unsigned tgt, unsigned pn, int v) {
+    if (zf_fl_param(tgt, pn, v)) return;
     if (tv_ready()) {
         unsigned n = tv_cur(tgt);
         if (n && tv_on_param(g_tv, n, pn, v)) {
@@ -185,6 +188,7 @@ EXPORT void glTexParameteri(unsigned tgt, unsigned pn, int v) {
     if (real_glTexParameteri) real_glTexParameteri(tgt, pn, v);
 }
 EXPORT void glTexParameterf(unsigned tgt, unsigned pn, float v) {
+    if (pn != 0x813A && pn != 0x813B && zf_fl_param(tgt, pn, (int)v)) return;
     if (tv_ready()) {
         unsigned n = tv_cur(tgt);
         /* LOD params are fractional; they are recorded truncated, so only enum-like params go through tv */

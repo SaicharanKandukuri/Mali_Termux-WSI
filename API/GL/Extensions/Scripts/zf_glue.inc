@@ -24,6 +24,7 @@ static const char *zf_name(int n) {
         if (!has_ext_name(zf_extensions[i]) && n-- == 0) return zf_extensions[i];
     if (zf_blend_ok() && n-- == 0) return "GL_EXT_blend_func_extended";
     if (zf_clip_enabled() && !has_ext_name("GL_EXT_clip_control") && n-- == 0) return "GL_EXT_clip_control";
+    if (zf_fl_enabled() && !has_ext_name("GL_OES_texture_float_linear") && n-- == 0) return "GL_OES_texture_float_linear";
     return NULL;
 }
 static int zf_count(void) {

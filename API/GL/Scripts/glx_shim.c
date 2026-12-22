@@ -409,8 +409,8 @@ static void glx_bd_mem_hook(unsigned tgt, long sz, const void* d, unsigned u) {
     }
     if (tgt == 0x90D2 && bid) glx_ssbo_buf_mark(bid);
     ml_buffer("bufferdata", tgt, sz, u);
-    int skip_driver = glx_shadow_buffer_data(tgt, sz, d, u);
-    if (!skip_driver && glx_real_bd_mem) glx_real_bd_mem(tgt, sz, d, u);
+    glx_shadow_buffer_data(tgt, sz, d, u);
+    if (glx_real_bd_mem) glx_real_bd_mem(tgt, sz, d, u);
 }
 static void (*glx_real_bsd_mem)(unsigned, long, long, const void*);
 static void glx_bsd_mem_hook(unsigned tgt, long off, long sz, const void* d) {
@@ -1387,10 +1387,10 @@ GLC void glBindFramebuffer(unsigned t, unsigned fb) {
         glx_p_fb_read = fb; glx_p_fb_read_g = gen;
     }
     if (shim_p_on() && dup) shim_p_bindfb_dup++;
-    /* Native bind is deferred until an operation that depends on the current
-     * framebuffer. Blender binds 0 between render-pass FBOs without drawing
-     * into it; coalescing those transitions avoids expensive Mali flushes. */
-
+    /* Apply immediately. Deferring the native bind until a hooked operation
+     * misses GL paths that bypass the shim wrappers (aliases, multi-draw,
+     * read/draw-buffer state), leaving overlay passes on the wrong FBO. */
+    glx_fb_flush_pending();
 }
 
 static glx_rt* glx_rt_get(glx_xid id, int w, int h, int depth) {

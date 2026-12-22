@@ -1,7 +1,7 @@
 /*
  * test_gl_state.c - regression test for the Desktop GL -> Mali GLES shim's
- * state-semantics changes (buffer-name pooling, lazy FBO state, per-context
- * state, DSA buffer hooks).
+ * state-semantics changes (buffer-name pooling, immediate FBO state,
+ * per-context state, DSA buffer hooks).
  *
  * Build/run on Termux/Pixel with a live X11 display:
  *   clang -O2 -o test_gl_state test_gl_state.c -L$PREFIX/lib -lX11 -lGL -ldl \
@@ -262,7 +262,7 @@ int main(void) {
     test_core_buffer_storage();
     test_dsa_buffers();
 
-    /* Lazy FBO state: bind, deletion while bound, per-context save/restore. */
+    /* FBO state: bind, deletion while bound, per-context save/restore. */
     unsigned fb0 = 0, fb1 = 0, fb2 = 0;
     glGenFramebuffers(1, &fb0);
     glGenFramebuffers(1, &fb1);

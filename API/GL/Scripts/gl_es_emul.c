@@ -6958,39 +6958,35 @@ static unsigned glx_shadow_bound_id(unsigned target) {
     if (target == 0x8F3F) return glx_cur_draw_indirect_bound; /* DRAW_INDIRECT_BUFFER */
     return 0;
 }
-static int glx_shadow_buffer_data_id(unsigned id, long sz, const void* data, unsigned usage, int allow_skip) {
-    if (!id) return 0;
+static void glx_shadow_buffer_data_id(unsigned id, long sz, const void* data, unsigned usage) {
+    if (!id) return;
     glx_bsh_ent* e = glx_bsh_alloc(id);
-    if (!e) return 0;
-    if (e->immutable) return 0;         /* GL errors; do not touch metadata */
-    int skip = allow_skip && (data == NULL && sz > 0 && !e->mapped &&
-                e->has_meta && e->gl_size == (unsigned)sz && e->gl_usage == usage);
+    if (!e) return;
+    if (e->immutable) return;           /* GL errors; do not touch metadata */
     e->gl_size = sz > 0 ? (unsigned)sz : 0;
     e->gl_usage = usage;
     e->has_meta = 1;
     e->valid = 0; e->size = 0;
-    if (sz <= 0 || (unsigned long)sz > GLX_BSH_MAXSZ) return skip;
+    /* data==NULL leaves undefined storage whose contents cannot be shadowed.
+     * Never mark it valid or substitute zeros: indirect-draw decoding must
+     * fall back to reading the driver buffer. */
+    if (!data || sz <= 0 || (unsigned long)sz > GLX_BSH_MAXSZ) return;
     unsigned nsz = (unsigned)sz;
     if (e->cap < nsz) {
         unsigned char* nd = realloc(e->data, nsz);
-        if (!nd) return skip;
+        if (!nd) return;
         e->data = nd; e->cap = nsz;
     }
-    if (data) memcpy(e->data, data, nsz);
-    else memset(e->data, 0, nsz);   /* data==NULL: contents are undefined */
+    memcpy(e->data, data, nsz);
     e->size = nsz; e->valid = 1;
-    return skip;
 }
-/* Returns 1 when the driver glBufferData call can be skipped because the
- * buffer already has an identical data store size/usage and the GL contents
- * are undefined (Mesa bufferobj_data() behavior). */
-static int glx_shadow_buffer_data(unsigned target, long sz, const void* data, unsigned usage) {
+static void glx_shadow_buffer_data(unsigned target, long sz, const void* data, unsigned usage) {
     unsigned id = glx_shadow_bound_id(target);
-    if (!id) return 0;
+    if (!id) return;
     glx_buf_touch(id);
     glx_buf_note_target(id, target);
     glx_buf_fresh_clear(id);
-    return glx_shadow_buffer_data_id(id, sz, data, usage, 1);
+    glx_shadow_buffer_data_id(id, sz, data, usage);
 }
 static void glx_shadow_buffer_sub_data_id(unsigned id, long off, long sz, const void* data) {
     if (!id) return;
@@ -7032,7 +7028,7 @@ static void glx_shadow_buffer_unmapped(unsigned target) {
 static void glx_shadow_named_data(unsigned id, long sz, const void* data, unsigned usage) {
     glx_buf_touch(id);
     glx_buf_fresh_clear(id);
-    glx_shadow_buffer_data_id(id, sz, data, usage, 0);
+    glx_shadow_buffer_data_id(id, sz, data, usage);
 }
 static void glx_shadow_named_sub_data(unsigned id, long off, long sz, const void* data) {
     glx_shadow_buffer_sub_data_id(id, off, sz, data);

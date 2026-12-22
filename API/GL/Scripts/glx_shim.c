@@ -411,8 +411,6 @@ static void glx_bd_mem_hook(unsigned tgt, long sz, const void* d, unsigned u) {
     ml_buffer("bufferdata", tgt, sz, u);
     glx_shadow_buffer_data(tgt, sz, d, u);
     if (glx_real_bd_mem) glx_real_bd_mem(tgt, sz, d, u);
-    /* Respecifying storage invalidates Mali's attached buffer-texture view. */
-    if (bid) xs_btex_invalidate_buffer(bid);
 }
 static void (*glx_real_bsd_mem)(unsigned, long, long, const void*);
 static void glx_bsd_mem_hook(unsigned tgt, long off, long sz, const void* d) {
@@ -442,13 +440,11 @@ static unsigned char glx_unmap_hook(unsigned tgt) {
 }
 static void (*glx_real_bstorage)(unsigned, long, const void*, unsigned);
 static void glx_bstorage_hook(unsigned tgt, long sz, const void* d, unsigned fl) {
+    glx_fresh_reset_bound(tgt);
     unsigned id = glx_bound_id_for_target(tgt);
     if (id && glx_buffer_is_immutable(id)) return;    /* immutable store */
     if (glx_real_bstorage) glx_real_bstorage(tgt, sz, d, fl);
-    if (id) {
-        xs_btex_invalidate_buffer(id);
-        glx_shadow_named_storage(id, sz, d, fl);
-    }
+    if (id) glx_shadow_named_storage(id, sz, d, fl);
     else if (tgt == 0x90D2 && glx_cur_ssbo_bound) glx_shadow_named_storage(glx_cur_ssbo_bound, sz, d, fl);
 }
 static void (*glx_real_copybuf)(unsigned, unsigned, long, long, long);
@@ -634,6 +630,12 @@ static void (*glx_real_blit)(int,int,int,int,int,int,int,int,unsigned,unsigned);
 static void glx_blit_hook(int sx0,int sy0,int sx1,int sy1,int dx0,int dy0,int dx1,int dy1,unsigned m,unsigned f) {
     glx_fb_flush_pending();
     if (glx_real_blit) glx_real_blit(sx0,sy0,sx1,sy1,dx0,dy0,dx1,dy1,m,f);
+    /* Mali can expose the destination of a just-completed blit as stale
+     * texture/overlay fetch data until a fetch barrier follows the blit. */
+    if (p_glMemoryBarrier) {
+        ((void (*)(unsigned))p_glMemoryBarrier)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
+        if (shim_p_on()) shim_p_membar++;
+    }
 }
 static void (*glx_real_cti2)(unsigned,int,unsigned,int,int,int,int,int);
 static void glx_cti2_hook(unsigned t,int l,unsigned i,int x,int y,int w,int h,int b) {

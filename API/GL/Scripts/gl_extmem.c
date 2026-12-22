@@ -234,15 +234,12 @@ GLC void glBufferStorageMemEXT(unsigned target, long size, unsigned mem, unsigne
     void* cb = (o && o->ahb) ? xm_anwb(o->ahb) : NULL;
     if (!cb || !f) { if (gl_emul_debug_enabled()) fprintf(stderr, "[gl-extmem] external buffer unavailable\n"); return; }
     f(target, (long)off, size, cb, 0);
-    unsigned bid = glx_bound_id_for_target(target);
-    if (bid) xs_btex_invalidate_buffer(bid);
 }
 
 GLC void glNamedBufferStorageMemEXT(unsigned buf, long size, unsigned mem, unsigned long long off) {
     int old = 0; RP(glGetIntegerv, F_geti)(0x8F36 /*GL_COPY_READ_BUFFER_BINDING*/, &old);
     RP(glBindBuffer, F_uiui)(0x8F36 /*GL_COPY_READ_BUFFER*/, buf);
     glBufferStorageMemEXT(0x8F36, size, mem, off);
-    xs_btex_invalidate_buffer(buf);
     RP(glBindBuffer, F_uiui)(0x8F36, (unsigned)old);
 }
 

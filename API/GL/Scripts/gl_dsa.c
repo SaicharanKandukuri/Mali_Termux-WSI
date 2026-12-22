@@ -275,13 +275,11 @@ GLC void glCreateBuffers(int n, unsigned* ids) {
 GLC void glNamedBufferStorage(unsigned buf, long size, const void* data, unsigned flags) {
     if (glx_buffer_is_immutable(buf)) return;     /* immutable store already exists */
     int o = dsa_buf_in(buf); DP2(glBufferStorage, glBufferStorageEXT, D_bsx)(0x8F37, size, data, flags); dsa_buf_out(o);
-    xs_btex_invalidate_buffer(buf);
     glx_shadow_named_storage(buf, size, data, flags);
 }
 GLC void glNamedBufferData(unsigned buf, long size, const void* data, unsigned usage) {
     if (glx_buffer_is_immutable(buf)) return;     /* immutable store: keep storage */
     int o = dsa_buf_in(buf); DP(glBufferData, D_bsx)(0x8F37, size, data, usage); dsa_buf_out(o);
-    xs_btex_invalidate_buffer(buf);
     glx_shadow_named_data(buf, size, data, usage);
     glx_buf_note_target(buf, 0);
 }

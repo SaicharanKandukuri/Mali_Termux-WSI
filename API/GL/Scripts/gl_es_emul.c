@@ -6856,13 +6856,24 @@ static glx_bsh_ent* glx_bsh_alloc(unsigned id) {
         if (e->id == id) return e;
         if (e->id == 0xffffffffu && tomb < 0) tomb = (int)k;
         if (!e->id) {
-            if (tomb >= 0) e = &glx_bsh[tomb];
+            if (tomb >= 0) {
+                e = &glx_bsh[tomb];
+                glx_bsh_used++;  /* tombstoned entry becomes live again */
+            }
             else if (glx_bsh_used >= GLX_BSH_SLOT * 3 / 4) return NULL;
             else glx_bsh_used++;
             memset(e, 0, sizeof *e);
             e->id = id;
             return e;
         }
+    }
+    if (tomb >= 0) {
+        /* No empty slot remains; recycle a tombstone in place. */
+        glx_bsh_ent* e = &glx_bsh[tomb];
+        memset(e, 0, sizeof *e);
+        e->id = id;
+        glx_bsh_used++;
+        return e;
     }
     return NULL;
 }

@@ -138,6 +138,37 @@ static void test_core_buffer_storage(void) {
     drain_err();
 }
 
+static void test_storage_shadow_tombstones(void) {
+    /* Every glBufferStorage/glBufferData records immutable/shadow metadata
+     * keyed by GL buffer name. Deleting and regenerating names must tombstone
+     * that entry and keep the live-entry count correct when tombstones are
+     * recycled; otherwise a stale immutable flag silently skips the driver
+     * storage allocation for the next buffer using that name. */
+    typedef void (*P_bs)(unsigned, long, const void*, unsigned);
+    P_bs p_bs = (P_bs)glXGetProcAddressARB((const unsigned char*)"glBufferStorage");
+    if (!p_bs) p_bs = (P_bs)glXGetProcAddressARB((const unsigned char*)"glBufferStorageEXT");
+    if (!p_bs) { fprintf(stderr, "glBufferStorage unavailable; skipped\n"); return; }
+    const unsigned PERSIST_READ = 0x0040 | MAP_READ;
+    for (int i = 0; i < 256; i++) {
+        unsigned b = 0;
+        const long sz = 256 + (long)(i % 17) * 16;
+        glGenBuffers(1, &b);
+        glBindBuffer(SSBO, b);
+        p_bs(SSBO, sz, NULL, PERSIST_READ);
+        int got = -1;
+        glGetBufferParameteriv(SSBO, BUF_SIZE, &got);
+        CHECK(got == (int)sz, "storage reuse iter %d id %u size %d expected %ld", i, b, got, sz);
+        void* p = glMapBufferRange(SSBO, 0, sz, PERSIST_READ);
+        CHECK(p != NULL, "storage reuse iter %d id %u map failed", i, b);
+        if (p) glUnmapBuffer(SSBO);
+        glBindBuffer(SSBO, 0);
+        glDeleteBuffers(1, &b);
+        if (fails) break;
+    }
+    glFinish();
+    drain_err();
+}
+
 static void test_dsa_buffers(void) {
     typedef void (*P_create)(int, unsigned*);
     typedef void (*P_ndata)(unsigned, long, const void*, unsigned);
@@ -260,6 +291,7 @@ int main(void) {
 
     test_generic_bind_cache();
     test_core_buffer_storage();
+    test_storage_shadow_tombstones();
     test_dsa_buffers();
 
     /* FBO state: bind, deletion while bound, per-context save/restore. */

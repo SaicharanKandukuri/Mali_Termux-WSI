@@ -30,8 +30,14 @@ static void glx_buf_touch(unsigned id);
 static void glx_buf_fresh_reset_named(unsigned id);
 static int glx_buffer_is_immutable(unsigned id);
 static unsigned glx_bound_id_for_target(unsigned target);
+static int glx_generic_binding_matches(unsigned target, unsigned buf);
+static void glx_note_generic_binding(unsigned target, unsigned buf);
+static void glx_restore_ssbo_generic_binding(void);
 static void xs_note_gpu_write(void);
 static void xs_note_tex_bind_at(unsigned unit, unsigned target);
+static unsigned glx_cur_ssbo_bound;
+static unsigned glx_cur_draw_indirect_bound;
+static unsigned glx_cur_array_bound;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6946,9 +6952,6 @@ static void glx_ssbo_buf_mark(unsigned id) {
 }
 static void glx_shadow_buffers_deleted(int n, const unsigned* ids);
 
-static unsigned glx_cur_ssbo_bound;
-static unsigned glx_cur_draw_indirect_bound;
-static unsigned glx_cur_array_bound;
 static unsigned glx_shadow_bound_id(unsigned target) {
     if (target == 0x90D2) return glx_cur_ssbo_bound;          /* SHADER_STORAGE_BUFFER */
     if (target == 0x8892) return glx_cur_array_bound;         /* ARRAY_BUFFER */
@@ -7112,13 +7115,18 @@ static void glx_bpool_raw_reset(unsigned id, unsigned target, int id_bound) {
         raw_gi = (P_gi)dlsym(G_mali, "glGetIntegerv");
     }
     if (!raw_bd) return;
-    if (id_bound && target) { raw_bd(target, 0, NULL, 0x88E0); return; }
+    if (id_bound && target) {
+        raw_bd(target, 0, NULL, 0x88E0);
+        xs_btex_invalidate_buffer(id);
+        return;
+    }
     if (!raw_bind || !raw_gi) return;
     int prev = 0;
     raw_gi(0x8F36, &prev);
     raw_bind(0x8F36, id);
     raw_bd(0x8F36, 0, NULL, 0x88E0);
     raw_bind(0x8F36, (unsigned)prev);
+    xs_btex_invalidate_buffer(id);
 }
 static void glx_buf_fresh_reset_named(unsigned id) {
     if (!id || id >= GLX_BPOOL_LIMIT || !glx_bpool_is(id, glx_bpool_fresh)) return;
@@ -7176,6 +7184,7 @@ static int glx_buf_name_hidden(unsigned id) {
 #define GLX_BIND_SLOTS 16
 static unsigned glx_bind_tgt[GLX_BIND_SLOTS], glx_bind_buf[GLX_BIND_SLOTS];
 static unsigned char glx_bind_ok[GLX_BIND_SLOTS];
+static unsigned long glx_bind_epoch = 1;
 static int glx_bind_slot(unsigned target) {
     switch (target) {
     case 0x8892: return 0;  /* ARRAY_BUFFER (context state; element is per-VAO) */
@@ -7192,6 +7201,27 @@ static int glx_bind_slot(unsigned target) {
     case 0x90D2: return 11; /* SHADER_STORAGE_BUFFER */
     default: return -1;
     }
+}
+static int glx_generic_binding_matches(unsigned target, unsigned buf) {
+    int sl = glx_bind_slot(target);
+    if (sl < 0 || !glx_bind_ok[sl] || glx_bind_tgt[sl] != target || glx_bind_buf[sl] != buf)
+        return 0;
+    if (target == 0x90D2) return glx_cur_ssbo_bound == buf;
+    if (target == 0x8F3F) return glx_cur_draw_indirect_bound == buf;
+    if (target == 0x8892) return glx_cur_array_bound == buf;
+    return 1;
+}
+static void glx_note_generic_binding(unsigned target, unsigned buf) {
+    if (target == 0x90D2) glx_cur_ssbo_bound = buf;
+    else if (target == 0x8F3F) glx_cur_draw_indirect_bound = buf;
+    else if (target == 0x8892) glx_cur_array_bound = buf;
+    int sl = glx_bind_slot(target);
+    if (sl >= 0) {
+        glx_bind_ok[sl] = 1; glx_bind_tgt[sl] = target; glx_bind_buf[sl] = buf;
+    }
+}
+static void glx_restore_ssbo_generic_binding(void) {
+    RP(glBindBuffer, void (*)(unsigned, unsigned))(0x90D2, glx_cur_ssbo_bound);
 }
 static unsigned glx_bound_id_for_target(unsigned target) {
     if (target == 0x90D2) return glx_cur_ssbo_bound;
@@ -7220,6 +7250,7 @@ static void glx_bind_forget(unsigned id) {
     }
 }
 static void glx_buf_deleted_notify(unsigned id) {
+    glx_bind_epoch++;
     if (id && glx_cur_ssbo_bound == id) glx_cur_ssbo_bound = 0;
     if (id && glx_cur_draw_indirect_bound == id) glx_cur_draw_indirect_bound = 0;
     if (id && glx_cur_array_bound == id) glx_cur_array_bound = 0;
@@ -8612,6 +8643,7 @@ typedef struct {
     unsigned tfo_cur;
     unsigned bind_tgt[GLX_BIND_SLOTS], bind_buf[GLX_BIND_SLOTS];
     unsigned char bind_ok[GLX_BIND_SLOTS];
+    unsigned long bind_epoch;
     unsigned char xs_bind_valid[16];
     unsigned long xs_bind_gen_done;
     unsigned xs_bind_mask_done;
@@ -8671,6 +8703,7 @@ static void glx_es_state_save(glx_ctx* c) {
     memcpy(st->bind_tgt, glx_bind_tgt, sizeof st->bind_tgt);
     memcpy(st->bind_buf, glx_bind_buf, sizeof st->bind_buf);
     memcpy(st->bind_ok, glx_bind_ok, sizeof st->bind_ok);
+    st->bind_epoch = glx_bind_epoch;
     memcpy(st->xs_bind_valid, xs_bind_valid, sizeof st->xs_bind_valid);
     st->xs_bind_gen_done = xs_bind_gen_done;
     st->xs_bind_mask_done = xs_bind_mask_done;
@@ -8720,7 +8753,17 @@ static void glx_es_state_load(glx_ctx* c) {
     memcpy(glx_bind_tgt, st->bind_tgt, sizeof glx_bind_tgt);
     memcpy(glx_bind_buf, st->bind_buf, sizeof glx_bind_buf);
     memcpy(glx_bind_ok, st->bind_ok, sizeof glx_bind_ok);
-    memcpy(xs_bind_valid, st->xs_bind_valid, sizeof xs_bind_valid);
+    if (st->bind_epoch != glx_bind_epoch) {
+        /* Another shared context deleted/reused buffer names: do not trust
+         * deduplicated generic or indexed binding caches in this context. */
+        memset(glx_bind_ok, 0, sizeof glx_bind_ok);
+        memset(xs_bind_valid, 0, sizeof xs_bind_valid);
+        xs_bind_gen++;
+        st->bind_epoch = glx_bind_epoch;
+    } else {
+        memcpy(xs_bind_valid, st->xs_bind_valid, sizeof xs_bind_valid);
+        st->bind_epoch = glx_bind_epoch;
+    }
     xs_bind_gen_done = st->xs_bind_gen_done;
     xs_bind_mask_done = st->xs_bind_mask_done;
     cc_prog = st->cc_prog; cc_ver = st->cc_ver;

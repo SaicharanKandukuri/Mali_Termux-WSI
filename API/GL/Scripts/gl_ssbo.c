@@ -1034,6 +1034,15 @@ static xs_btex_ent* xs_btex_get(unsigned buf, unsigned pin) {
     return e;
 }
 
+static void xs_btex_invalidate_buffer(unsigned buf) {
+    int changed = 0;
+    for (unsigned i = 0; i < XS_BTEX_MAX; i++)
+        if (xs_btex[i].used && xs_btex[i].buf == buf && xs_btex[i].attached) {
+            xs_btex[i].attached = 0;
+            changed = 1;
+        }
+    if (changed) xs_bind_gen++;
+}
 static xs_btex_ent* xs_btex_find(unsigned buf) {
     unsigned h = xs_btex_hash(buf) & 255u;
     unsigned hi = xs_btex_hint[h];
@@ -1058,6 +1067,7 @@ static void xs_unbind_slots(int n, const unsigned* ids) {
         if (!hit) continue;
         typedef void (*X_bbb)(unsigned, unsigned, unsigned);
         RP(glBindBufferBase, X_bbb)(XS_SSBO, i, 0);  /* GL deletion unbinds bind points */
+        glx_restore_ssbo_generic_binding();          /* Base also touches generic SSBO binding */
         xs_cur_buf[i] = 0; xs_cur_off[i] = 0; xs_cur_sz[i] = -1;
         xs_bind_valid[i] = 0;
         xs_bind_gen++;
@@ -1174,37 +1184,47 @@ static void xs_bind_textures(void) {
 GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
     if (buf) glx_buf_note_target(buf, target);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
-        if (xs_bind_valid[idx] && xs_cur_buf[idx] == buf && xs_cur_off[idx] == 0 && xs_cur_sz[idx] == -1) {
-            /* already bound identically */
+        int same_slot = xs_bind_valid[idx] && xs_cur_buf[idx] == buf &&
+                        xs_cur_off[idx] == 0 && xs_cur_sz[idx] == -1;
+        if (same_slot && glx_generic_binding_matches(target, buf)) {
+            /* driver indexed and generic binding already match */
         } else {
             RP(glBindBufferBase, XS_bbb)(target, idx, buf);
-            if (xs_cur_buf[idx] != buf || xs_cur_off[idx] != 0 || xs_cur_sz[idx] != -1) xs_bind_gen++;
+            if (!same_slot) xs_bind_gen++;
             xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
             xs_bind_valid[idx] = 1;
+            glx_note_generic_binding(target, buf);
         }
     } else {
         RP(glBindBufferBase, XS_bbb)(target, idx, buf);
+        glx_note_generic_binding(target, buf);
     }
     if (target == 0x92C0) {                     /* ATOMIC_COUNTER_BUFFER -> emulated SSBO */
         RP(glBindBufferBase, XS_bbb)(XS_SSBO, 54u + (idx & 15u), buf);
+        glx_restore_ssbo_generic_binding();
     }
 }
 
 GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off, long size) {
     if (buf) glx_buf_note_target(buf, target);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
-        if (xs_bind_valid[idx] && xs_cur_buf[idx] == buf && xs_cur_off[idx] == off && xs_cur_sz[idx] == size) {
-            /* already bound identically */
+        int same_slot = xs_bind_valid[idx] && xs_cur_buf[idx] == buf &&
+                        xs_cur_off[idx] == off && xs_cur_sz[idx] == size;
+        if (same_slot && glx_generic_binding_matches(target, buf)) {
+            /* driver indexed and generic binding already match */
         } else {
             RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
-            if (xs_cur_buf[idx] != buf || xs_cur_off[idx] != off || xs_cur_sz[idx] != size) xs_bind_gen++;
+            if (!same_slot) xs_bind_gen++;
             xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
             xs_bind_valid[idx] = 1;
+            glx_note_generic_binding(target, buf);
         }
     } else {
         RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
+        glx_note_generic_binding(target, buf);
     }
     if (target == 0x92C0) {
         RP(glBindBufferRange, XS_bbr)(XS_SSBO, 54u + (idx & 15u), buf, off, size);
+        glx_restore_ssbo_generic_binding();
     }
 }

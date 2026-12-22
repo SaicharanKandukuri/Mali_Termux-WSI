@@ -370,6 +370,7 @@ static unsigned dsa_db(unsigned fb, unsigned b) {          /* GL_BACK etc. -> CO
 
 GLC void glCreateFramebuffers(int n, unsigned* ids) {
     DP(glGenFramebuffers, D_gen)(n, ids);
+    if (ids) for (int i = 0; i < n; i++) glx_fbo_note_new(ids[i]);
     int d = 0, r = 0;
     glx_fb_dsa_save(&d, &r);
     for (int i = 0; i < n; i++) glx_fb_dsa_bind(ids[i], ids[i]);
@@ -535,12 +536,12 @@ GLC void glCreateTransformFeedbacks(int n, unsigned* ids) {
 }
 GLC void glTransformFeedbackBufferBase(unsigned xfb, unsigned idx, unsigned buf) {
     unsigned keep = tfo_cur; glBindTransformFeedback(0x8E22, xfb);
-    DP(glBindBufferBase, D_bbb)(0x8C8E, idx, buf);
+    glBindBufferBase(0x8C8E, idx, buf);
     glBindTransformFeedback(0x8E22, keep);
 }
 GLC void glTransformFeedbackBufferRange(unsigned xfb, unsigned idx, unsigned buf, long off, long size) {
     unsigned keep = tfo_cur; glBindTransformFeedback(0x8E22, xfb);
-    DP(glBindBufferRange, D_bbr)(0x8C8E, idx, buf, off, size);
+    glBindBufferRange(0x8C8E, idx, buf, off, size);
     glBindTransformFeedback(0x8E22, keep);
 }
 

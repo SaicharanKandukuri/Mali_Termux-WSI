@@ -294,6 +294,7 @@ typedef struct { void* ectx; void* cfg; int ver; int want4; int want_ver; int es
                  int profile_mask; int flags; int from_egl;
                  int robust; int reset;
                  unsigned shim_fb_draw_d, shim_fb_draw_a, shim_fb_read_d, shim_fb_read_a;
+                 unsigned shim_fb_draw_dg, shim_fb_draw_ag, shim_fb_read_dg, shim_fb_read_ag;
                  unsigned long shim_fetch_epoch;
                  unsigned long shim_id;
                  void* shim_es_state; } glx_ctx;   /* reset: 0 = NO_RESET, 0x31BF = LOSE_CONTEXT */
@@ -338,6 +339,17 @@ static glx_xid glx_next_pb = 0x7e000000UL;
 static __thread struct { glx_ctx* ctx; glx_xid draw, read; void* dpy; int is_pix; void* rt; } T_glx;
 static int glx_fbattr(void* ed, void* cfg, int attr, int* v);
 static int glx_tfp_enabled(void);
+
+/* Framebuffer-name generations: deleted names can be reused by the driver
+ * while another context still has the old numeric id cached. */
+static unsigned glx_fbo_gens[65536];
+static unsigned glx_fbo_gen_next = 1;
+static unsigned glx_fbo_gen_of(unsigned id) {
+    return id < 65536 ? glx_fbo_gens[id] : 0;
+}
+static void glx_fbo_note_new(unsigned id) {
+    if (id && id < 65536) glx_fbo_gens[id] = ++glx_fbo_gen_next;
+}
 
 #include "../Include/glx_autoes.h"  
 #include "gl_compat.c"      
@@ -543,6 +555,12 @@ static void glx_fbr_hook(unsigned t, unsigned a, unsigned rbt, unsigned rb) {
     if (glx_real_fbr) glx_real_fbr(t, a, rbt, rb);
 }
 static unsigned glx_p_fb_draw, glx_p_fb_read, glx_a_fb_draw, glx_a_fb_read;
+static unsigned glx_p_fb_draw_g, glx_p_fb_read_g, glx_a_fb_draw_g, glx_a_fb_read_g;
+static void (*glx_real_gen_fb)(int, unsigned*);
+static void glx_gen_fb_hook(int n, unsigned* ids) {
+    if (glx_real_gen_fb) glx_real_gen_fb(n, ids);
+    if (ids) for (int i = 0; i < n; i++) glx_fbo_note_new(ids[i]);
+}
 static void (*glx_real_delfb)(int, const unsigned*);
 static int glx_id_listed(int n, const unsigned* ids, unsigned id) {
     if (!id || !ids) return 0;
@@ -557,10 +575,10 @@ static void glx_delfb_hook(int n, const unsigned* ids) {
     int del_actual_read = glx_id_listed(n, ids, glx_a_fb_read);
     mrt_fbo_delete(n, ids);
     if (glx_real_delfb) glx_real_delfb(n, ids);
-    if (del_draw) glx_p_fb_draw = 0;
-    if (del_read) glx_p_fb_read = 0;
-    if (del_actual_draw) glx_a_fb_draw = 0;
-    if (del_actual_read) glx_a_fb_read = 0;
+    if (del_draw) { glx_p_fb_draw = 0; glx_p_fb_draw_g = 0; }
+    if (del_read) { glx_p_fb_read = 0; glx_p_fb_read_g = 0; }
+    if (del_actual_draw) { glx_a_fb_draw = 0; glx_a_fb_draw_g = 0; }
+    if (del_actual_read) { glx_a_fb_read = 0; glx_a_fb_read_g = 0; }
 }
 static void (*glx_real_cbfv)(unsigned, int, const float*);
 static void glx_cbfv_hook(unsigned buf, int db, const float* v) {
@@ -662,6 +680,10 @@ static void glx_install_mem_hooks(void) {
     if (p_glDeleteFramebuffers && !glx_real_delfb) {
         *(void**)&glx_real_delfb = p_glDeleteFramebuffers;
         p_glDeleteFramebuffers = (void*)glx_delfb_hook;
+    }
+    if (p_glGenFramebuffers && !glx_real_gen_fb) {
+        *(void**)&glx_real_gen_fb = p_glGenFramebuffers;
+        p_glGenFramebuffers = (void*)glx_gen_fb_hook;
     }
     if (p_glClearBufferfv && !glx_real_cbfv) {
         *(void**)&glx_real_cbfv = p_glClearBufferfv;
@@ -1283,33 +1305,37 @@ static int glx_rt_load(void) {
     return RT.ok > 0;
 }
 
-static unsigned glx_p_fb_draw, glx_p_fb_read;               /* logical desired */
-static unsigned glx_a_fb_draw, glx_a_fb_read;               /* actually bound in driver */
 static void glx_fb_state_save(glx_ctx* c) {
     if (!c) return;
     c->shim_fb_draw_d = glx_p_fb_draw; c->shim_fb_draw_a = glx_a_fb_draw;
+    c->shim_fb_draw_dg = glx_p_fb_draw_g; c->shim_fb_draw_ag = glx_a_fb_draw_g;
     c->shim_fb_read_d = glx_p_fb_read; c->shim_fb_read_a = glx_a_fb_read;
+    c->shim_fb_read_dg = glx_p_fb_read_g; c->shim_fb_read_ag = glx_a_fb_read_g;
 }
 static void glx_fb_state_load(glx_ctx* c) {
     if (!c) return;
     glx_p_fb_draw = c->shim_fb_draw_d; glx_a_fb_draw = c->shim_fb_draw_a;
+    glx_p_fb_draw_g = c->shim_fb_draw_dg; glx_a_fb_draw_g = c->shim_fb_draw_ag;
     glx_p_fb_read = c->shim_fb_read_d; glx_a_fb_read = c->shim_fb_read_a;
+    glx_p_fb_read_g = c->shim_fb_read_dg; glx_a_fb_read_g = c->shim_fb_read_ag;
 }
-static void glx_fb_apply(unsigned t, unsigned fb) {
+static void glx_fb_apply(unsigned t, unsigned fb, unsigned gen) {
     if (!RT.bindFbo) return;
     RT.bindFbo(t, fb);
-    if (t == 0x8D40) { glx_a_fb_draw = glx_a_fb_read = fb; }
-    else if (t == 0x8CA9) glx_a_fb_draw = fb;
-    else if (t == 0x8CA8) glx_a_fb_read = fb;
+    if (t == 0x8D40) { glx_a_fb_draw = glx_a_fb_read = fb; glx_a_fb_draw_g = glx_a_fb_read_g = gen; }
+    else if (t == 0x8CA9) { glx_a_fb_draw = fb; glx_a_fb_draw_g = gen; }
+    else if (t == 0x8CA8) { glx_a_fb_read = fb; glx_a_fb_read_g = gen; }
 }
 static void glx_fb_flush_pending(void) {
-    if (glx_p_fb_draw == glx_a_fb_draw && glx_p_fb_read == glx_a_fb_read) return;
+    int same_d = glx_p_fb_draw == glx_a_fb_draw && glx_p_fb_draw_g == glx_a_fb_draw_g;
+    int same_r = glx_p_fb_read == glx_a_fb_read && glx_p_fb_read_g == glx_a_fb_read_g;
+    if (same_d && same_r) return;
     if (!RT.bindFbo) return;
-    if (glx_p_fb_draw == glx_p_fb_read) {
-        glx_fb_apply(0x8D40, glx_p_fb_draw);
+    if (glx_p_fb_draw == glx_p_fb_read && glx_p_fb_draw_g == glx_p_fb_read_g) {
+        glx_fb_apply(0x8D40, glx_p_fb_draw, glx_p_fb_draw_g);
     } else {
-        if (glx_p_fb_draw != glx_a_fb_draw) glx_fb_apply(0x8CA9, glx_p_fb_draw);
-        if (glx_p_fb_read != glx_a_fb_read) glx_fb_apply(0x8CA8, glx_p_fb_read);
+        if (!same_d) glx_fb_apply(0x8CA9, glx_p_fb_draw, glx_p_fb_draw_g);
+        if (!same_r) glx_fb_apply(0x8CA8, glx_p_fb_read, glx_p_fb_read_g);
     }
 }
 static void glx_fb_dsa_save(int* d, int* r) {
@@ -1318,21 +1344,27 @@ static void glx_fb_dsa_save(int* d, int* r) {
     if (r) *r = (int)glx_p_fb_read;
 }
 static void glx_fb_dsa_bind(unsigned draw, unsigned read) {
-    glx_p_fb_draw = draw;
-    glx_p_fb_read = read;
+    glx_p_fb_draw = draw; glx_p_fb_draw_g = glx_fbo_gen_of(draw);
+    glx_p_fb_read = read; glx_p_fb_read_g = glx_fbo_gen_of(read);
     glx_fb_flush_pending();
 }
 static void glx_fb_dsa_restore(int d, int r) {
-    glx_p_fb_draw = (unsigned)d;
-    glx_p_fb_read = (unsigned)r;
+    glx_p_fb_draw = (unsigned)d; glx_p_fb_draw_g = glx_fbo_gen_of((unsigned)d);
+    glx_p_fb_read = (unsigned)r; glx_p_fb_read_g = glx_fbo_gen_of((unsigned)r);
     glx_fb_flush_pending();
 }
 static void glx_rt_bind_raw(unsigned t, unsigned fb) {
     if (!RT.bindFbo) return;
     RT.bindFbo(t, fb);
-    if (t == 0x8D40) { glx_p_fb_draw = glx_p_fb_read = glx_a_fb_draw = glx_a_fb_read = fb; }
-    else if (t == 0x8CA9) { glx_p_fb_draw = glx_a_fb_draw = fb; }
-    else if (t == 0x8CA8) { glx_p_fb_read = glx_a_fb_read = fb; }
+    unsigned g = glx_fbo_gen_of(fb);
+    if (t == 0x8D40) {
+        glx_p_fb_draw = glx_p_fb_read = glx_a_fb_draw = glx_a_fb_read = fb;
+        glx_p_fb_draw_g = glx_p_fb_read_g = glx_a_fb_draw_g = glx_a_fb_read_g = g;
+    } else if (t == 0x8CA9) {
+        glx_p_fb_draw = glx_a_fb_draw = fb; glx_p_fb_draw_g = glx_a_fb_draw_g = g;
+    } else if (t == 0x8CA8) {
+        glx_p_fb_read = glx_a_fb_read = fb; glx_p_fb_read_g = glx_a_fb_read_g = g;
+    }
 }
 /* Redirect framebuffer 0 -> app FBO while a pixmap is current */
 GLC void glBindFramebuffer(unsigned t, unsigned fb) {
@@ -1341,15 +1373,18 @@ GLC void glBindFramebuffer(unsigned t, unsigned fb) {
     glx_rt* r = (glx_rt*)T_glx.rt;
     if (!fb && r) fb = r->app_fbo;
     int dup = 0;
+    unsigned gen = glx_fbo_gen_of(fb);
     if (t == 0x8D40) {
-        dup = (fb == glx_p_fb_draw && fb == glx_p_fb_read);
+        dup = (fb == glx_p_fb_draw && fb == glx_p_fb_read &&
+               gen == glx_p_fb_draw_g && gen == glx_p_fb_read_g);
         glx_p_fb_draw = glx_p_fb_read = fb;
+        glx_p_fb_draw_g = glx_p_fb_read_g = gen;
     } else if (t == 0x8CA9) {
-        dup = (fb == glx_p_fb_draw);
-        glx_p_fb_draw = fb;
+        dup = (fb == glx_p_fb_draw && gen == glx_p_fb_draw_g);
+        glx_p_fb_draw = fb; glx_p_fb_draw_g = gen;
     } else if (t == 0x8CA8) {
-        dup = (fb == glx_p_fb_read);
-        glx_p_fb_read = fb;
+        dup = (fb == glx_p_fb_read && gen == glx_p_fb_read_g);
+        glx_p_fb_read = fb; glx_p_fb_read_g = gen;
     }
     if (shim_p_on() && dup) shim_p_bindfb_dup++;
     /* Native bind is deferred until an operation that depends on the current

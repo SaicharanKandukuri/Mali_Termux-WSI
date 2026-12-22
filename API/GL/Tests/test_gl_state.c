@@ -32,6 +32,7 @@ extern void* glXGetProcAddressARB(const unsigned char*);
 extern void glGenBuffers(int, unsigned*);
 extern void glDeleteBuffers(int, const unsigned*);
 extern void glBindBuffer(unsigned, unsigned);
+extern void glBindBufferBase(unsigned, unsigned, unsigned);
 extern void glBufferData(unsigned, long, const void*, unsigned);
 extern void glBufferSubData(unsigned, long, long, const void*);
 extern void glGetBufferSubData(unsigned, long, long, void*);
@@ -64,6 +65,77 @@ static unsigned drain_err(void) {
     unsigned e, n = 0;
     while ((e = glGetError()) != 0 && n++ < 16) {}
     return e;
+}
+
+
+static void test_generic_bind_cache(void) {
+    /* glBindBufferBase/Range also update the generic binding for
+     * UBO/SSBO/atomic/TF targets. A following glBindBuffer must not be
+     * skipped as redundant just because that name was cached earlier. */
+    unsigned u[2] = {0, 0}, s[2] = {0, 0};
+    unsigned char pat[128];
+    for (int i = 0; i < 128; i++) pat[i] = (unsigned char)(i + 1);
+    glGenBuffers(2, u);
+    glBindBuffer(0x8A11, u[0]);
+    glBufferData(0x8A11, 64, pat, DYNAMIC_DRAW);
+    glBindBuffer(0x8A11, u[1]);
+    glBufferData(0x8A11, 128, pat, DYNAMIC_DRAW);
+    glBindBufferBase(0x8A11, 0, u[0]);
+    glBindBuffer(0x8A11, u[1]);                 /* cache must not skip this */
+    int sz = -1;
+    glGetBufferParameteriv(0x8A11, BUF_SIZE, &sz);
+    CHECK(sz == 128, "UBO generic binding cache desync: size %d expected 128", sz);
+    glBindBufferBase(0x8A11, 0, u[1]);
+    glBindBuffer(0x8A11, u[0]);
+    glGetBufferParameteriv(0x8A11, BUF_SIZE, &sz);
+    CHECK(sz == 64, "UBO generic binding cache desync (reverse): size %d expected 64", sz);
+
+    glGenBuffers(2, s);
+    glBindBuffer(SSBO, s[0]);
+    glBufferData(SSBO, 64, pat, DYNAMIC_DRAW);
+    glBindBuffer(SSBO, s[1]);
+    glBufferData(SSBO, 128, pat, DYNAMIC_DRAW);
+    glBindBufferBase(SSBO, 0, s[0]);
+    glBufferData(SSBO, 256, pat, DYNAMIC_DRAW);  /* must resize s[0], not stale id */
+    glBindBuffer(SSBO, s[1]);
+    glGetBufferParameteriv(SSBO, BUF_SIZE, &sz);
+    CHECK(sz == 128, "SSBO bind-base/data corrupted sibling buffer: size %d", sz);
+    glBindBuffer(SSBO, s[0]);
+    glGetBufferParameteriv(SSBO, BUF_SIZE, &sz);
+    CHECK(sz == 256, "SSBO bind-base/data updated wrong buffer: size %d expected 256", sz);
+
+    glDeleteBuffers(2, u);
+    glDeleteBuffers(2, s);
+    glFinish();
+    drain_err();
+}
+
+
+static void test_core_buffer_storage(void) {
+    typedef void (*P_bs)(unsigned, long, const void*, unsigned);
+    P_bs p_bs = (P_bs)glXGetProcAddressARB((const unsigned char*)"glBufferStorage");
+    if (!p_bs) p_bs = (P_bs)glXGetProcAddressARB((const unsigned char*)"glBufferStorageEXT");
+    if (!p_bs) { fprintf(stderr, "glBufferStorage unavailable; skipped\n"); return; }
+    unsigned b = 0;
+    unsigned char pat[64], rd[64];
+    for (int i = 0; i < 64; i++) pat[i] = (unsigned char)(i * 5 + 7);
+    glGenBuffers(1, &b);
+    glBindBuffer(0x8F37, b);                       /* COPY_WRITE scratch target */
+    p_bs(0x8F37, 64, pat, DYNAMIC_STORAGE_BIT | MAP_READ);
+    int sz = -1;
+    glGetBufferParameteriv(0x8F37, BUF_SIZE, &sz);
+    CHECK(sz == 64, "core glBufferStorage size %d", sz);
+    glBufferData(0x8F37, 128, pat, DYNAMIC_DRAW);   /* immutable: must be ignored */
+    drain_err();
+    glGetBufferParameteriv(0x8F37, BUF_SIZE, &sz);
+    CHECK(sz == 64, "core immutable store resized to %d", sz);
+    memset(rd, 0, sizeof rd);
+    glGetBufferSubData(0x8F37, 0, 64, rd);
+    drain_err();
+    CHECK(memcmp(rd, pat, 64) == 0, "core immutable store contents changed");
+    glDeleteBuffers(1, &b);
+    glFinish();
+    drain_err();
 }
 
 static void test_dsa_buffers(void) {
@@ -186,6 +258,8 @@ int main(void) {
     glFinish();
     drain_err();
 
+    test_generic_bind_cache();
+    test_core_buffer_storage();
     test_dsa_buffers();
 
     /* Lazy FBO state: bind, deletion while bound, per-context save/restore. */

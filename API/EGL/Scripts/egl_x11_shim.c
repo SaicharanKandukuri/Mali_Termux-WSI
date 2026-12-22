@@ -256,9 +256,26 @@ typedef struct {
     void (*bindSampler)(unsigned, unsigned);
     void (*flush)(void);
     void (*finish)(void);
+    /* GLES1 / OES_framebuffer_object + OES_draw_texture aliases */
+    void (*genFramebuffersOES)(int, unsigned*);
+    void (*deleteFramebuffersOES)(int, const unsigned*);
+    void (*bindFramebufferOES)(unsigned, unsigned);
+    void (*framebufferTexture2DOES)(unsigned, unsigned, unsigned, unsigned, int);
+    unsigned (*checkFramebufferStatusOES)(unsigned);
+    void (*genRenderbuffersOES)(int, unsigned*);
+    void (*deleteRenderbuffersOES)(int, const unsigned*);
+    void (*bindRenderbufferOES)(unsigned, unsigned);
+    void (*renderbufferStorageOES)(unsigned, unsigned, int, int);
+    void (*framebufferRenderbufferOES)(unsigned, unsigned, unsigned, unsigned);
+    void (*texParameteriv)(unsigned, unsigned, const int*);
+    void (*getBooleanv)(unsigned, unsigned char*);
+    void (*getTexEnviv)(unsigned, unsigned, int*);
+    void (*texEnvi)(unsigned, unsigned, int);
+    void (*drawTexiOES)(int, int, int, int, int);
 } gl_fns;
 static gl_fns GL;
 static int gl_state_loaded;
+static int gl_es1_ok;
 
 typedef struct {
     void* ab;
@@ -266,6 +283,7 @@ typedef struct {
     void* image;
     GLuint tex, fbo;
     int busy;
+    int ver;
 } dmabuf_slot_t;
 
 /* Slot backing retired by a resize: the compositor may still be displaying it,
@@ -282,6 +300,7 @@ typedef struct shim_surf {
     void* ctx;
     int interval;
     void* dpy;      /* Display that owns this surface */
+    int ver;        /* GLES context version (1,2,3) */
     struct shim_surf* rel_next;   /* Temporary list in eglDestroyContext */
     int stall_vsync;   /* Set when a swap/fence exceeds the limit */
     /* dmabuf path */
@@ -590,6 +609,25 @@ static int gl_load(void) {
     L(getIntegerv, "glGetIntegerv"); L(colorMask, "glColorMask"); L(activeTexture, "glActiveTexture");
     L(bindSampler, "glBindSampler"); L(flush, "glFlush"); L(finish, "glFinish");
 #undef L
+    int es1 = 1;
+#define L1(f, sym) do { *(void**)&GL.f = glp(sym); if (!GL.f) es1 = 0; } while (0)
+    L1(genFramebuffersOES, "glGenFramebuffersOES");
+    L1(deleteFramebuffersOES, "glDeleteFramebuffersOES");
+    L1(bindFramebufferOES, "glBindFramebufferOES");
+    L1(framebufferTexture2DOES, "glFramebufferTexture2DOES");
+    L1(checkFramebufferStatusOES, "glCheckFramebufferStatusOES");
+    L1(genRenderbuffersOES, "glGenRenderbuffersOES");
+    L1(deleteRenderbuffersOES, "glDeleteRenderbuffersOES");
+    L1(bindRenderbufferOES, "glBindRenderbufferOES");
+    L1(renderbufferStorageOES, "glRenderbufferStorageOES");
+    L1(framebufferRenderbufferOES, "glFramebufferRenderbufferOES");
+    L1(texParameteriv, "glTexParameteriv");
+    L1(getBooleanv, "glGetBooleanv");
+    L1(getTexEnviv, "glGetTexEnviv");
+    L1(texEnvi, "glTexEnvi");
+    L1(drawTexiOES, "glDrawTexiOES");
+#undef L1
+    gl_es1_ok = es1;
     gl_state_loaded = miss ? -1 : 1;
     return miss ? -1 : 0;
 }
@@ -710,6 +748,107 @@ static void gl_restore(const gl_saved* st) {
     GL.bindSampler(0, st->samp);
     GL.bindTexture(C_TEXTURE_2D, st->tex0);
     GL.activeTexture(st->act);
+}
+
+/* ---------- ES1/OES FBO helpers (dmabuf path) ---------- */
+static void shim_gen_fbo(shim_surf* s, int n, unsigned* out) {
+    if (s->ver == 1) GL.genFramebuffersOES(n, out); else GL.genFramebuffers(n, out);
+}
+static void shim_del_fbo(shim_surf* s, unsigned id) {
+    if (s->ver == 1) GL.deleteFramebuffersOES(1, &id); else GL.deleteFramebuffers(1, &id);
+}
+static void shim_bind_fbo(shim_surf* s, unsigned target, unsigned id) {
+    if (s->ver == 1) GL.bindFramebufferOES(target, id); else GL.bindFramebuffer(target, id);
+}
+static void shim_fbo_texture2d(shim_surf* s, unsigned target, unsigned att, unsigned textarget, unsigned tex, int level) {
+    if (s->ver == 1) GL.framebufferTexture2DOES(target, att, textarget, tex, level);
+    else GL.framebufferTexture2D(target, att, textarget, tex, level);
+}
+static unsigned shim_fbo_status(shim_surf* s, unsigned target) {
+    return s->ver == 1 ? GL.checkFramebufferStatusOES(target) : GL.checkFramebufferStatus(target);
+}
+static void shim_gen_rbo(shim_surf* s, int n, unsigned* out) {
+    if (s->ver == 1) GL.genRenderbuffersOES(n, out); else GL.genRenderbuffers(n, out);
+}
+static void shim_del_rbo(shim_surf* s, unsigned id) {
+    if (s->ver == 1) GL.deleteRenderbuffersOES(1, &id); else GL.deleteRenderbuffers(1, &id);
+}
+static void shim_bind_rbo(shim_surf* s, unsigned target, unsigned id) {
+    if (s->ver == 1) GL.bindRenderbufferOES(target, id); else GL.bindRenderbuffer(target, id);
+}
+static void shim_rbo_storage(shim_surf* s, unsigned target, unsigned fmt, int w, int h) {
+    if (s->ver == 1) GL.renderbufferStorageOES(target, fmt, w, h);
+    else GL.renderbufferStorage(target, fmt, w, h);
+}
+static void shim_fbo_renderbuffer(shim_surf* s, unsigned target, unsigned att, unsigned rbtarget, unsigned rb) {
+    if (s->ver == 1) GL.framebufferRenderbufferOES(target, att, rbtarget, rb);
+    else GL.framebufferRenderbuffer(target, att, rbtarget, rb);
+}
+
+typedef struct {
+    int act, nu, tex0, env, draw_fb, vp[4];
+    unsigned char cm[4];
+    unsigned char caps[8], en_tex[8];
+} gl_saved_es1;
+static const unsigned ES1_CAPS[8] = { 0x0C11, 0x0B71, 0x0BE2, 0x0BC0,
+                                      0x0B90, 0x0B60, 0x0B50, 0x0BF2 };
+
+static void gl_save_es1(gl_saved_es1* st) {
+    static int es1_nu;
+    GL.getIntegerv(C_ACTIVE_TEXTURE, &st->act);
+    if (!es1_nu) {
+        GL.getIntegerv(0x84E2 /* GL_MAX_TEXTURE_UNITS */, &es1_nu);
+        if (es1_nu > 8) es1_nu = 8;
+        if (es1_nu < 1) es1_nu = 1;
+    }
+    st->nu = es1_nu;
+    GL.getBooleanv(C_COLOR_WRITEMASK, st->cm);
+    for (int i = 0; i < 8; i++) st->caps[i] = GL.isEnabled(ES1_CAPS[i]);
+    for (int i = st->nu - 1; i >= 0; i--) {
+        GL.activeTexture(C_TEXTURE0 + (unsigned)i);
+        st->en_tex[i] = GL.isEnabled(C_TEXTURE_2D);
+    }
+    GL.activeTexture(C_TEXTURE0);
+    GL.getIntegerv(C_TEX_BINDING_2D, &st->tex0);
+    GL.getTexEnviv(0x2300 /* GL_TEXTURE_ENV */, 0x2200 /* GL_TEXTURE_ENV_MODE */, &st->env);
+    GL.getIntegerv(C_DRAW_FB_BINDING, &st->draw_fb);
+    GL.getIntegerv(C_VIEWPORT, st->vp);
+}
+
+static void gl_restore_es1(shim_surf* s, const gl_saved_es1* st) {
+    for (int i = 0; i < 8; i++) { if (st->caps[i]) GL.enable(ES1_CAPS[i]); else GL.disable(ES1_CAPS[i]); }
+    GL.colorMask(st->cm[0], st->cm[1], st->cm[2], st->cm[3]);
+    GL.viewport(st->vp[0], st->vp[1], st->vp[2], st->vp[3]);
+    shim_bind_fbo(s, C_FRAMEBUFFER, (unsigned)st->draw_fb);
+    for (int i = 0; i < st->nu; i++) {
+        GL.activeTexture(C_TEXTURE0 + (unsigned)i);
+        if (st->en_tex[i]) GL.enable(C_TEXTURE_2D); else GL.disable(C_TEXTURE_2D);
+    }
+    GL.activeTexture(C_TEXTURE0);
+    GL.bindTexture(C_TEXTURE_2D, (unsigned)st->tex0);
+    GL.texEnvi(0x2300, 0x2200, st->env);
+    GL.activeTexture((unsigned)st->act);
+}
+
+static void es1_blit_to_fbo(shim_surf* s, unsigned dst_fbo, unsigned src_tex) {
+    gl_saved_es1 st;
+    gl_save_es1(&st);
+    for (int i = 0; i < 8; i++) if (st.caps[i]) GL.disable(ES1_CAPS[i]);
+    GL.colorMask(1, 1, 1, 1);
+    for (int i = st.nu - 1; i >= 1; i--) {
+        GL.activeTexture(C_TEXTURE0 + (unsigned)i);
+        if (st.en_tex[i]) GL.disable(C_TEXTURE_2D);
+    }
+    GL.activeTexture(C_TEXTURE0);
+    GL.enable(C_TEXTURE_2D);
+    GL.bindTexture(C_TEXTURE_2D, src_tex);
+    GL.texEnvi(0x2300, 0x2200, 0x1E01 /* GL_REPLACE */);
+    const int crop[4] = { 0, s->h, s->w, -s->h };
+    GL.texParameteriv(C_TEXTURE_2D, 0x8B9D /* GL_TEXTURE_CROP_RECT_OES */, crop);
+    shim_bind_fbo(s, C_FRAMEBUFFER, dst_fbo);
+    GL.viewport(0, 0, s->w, s->h);
+    GL.drawTexiOES(0, 0, 0, s->w, s->h);
+    gl_restore_es1(s, &st);
 }
 
 static int present_setup(shim_surf* s) {
@@ -1045,7 +1184,7 @@ static int acquire_slot(shim_surf* s) {
 static void slot_free(dmabuf_slot_t* sl, int with_gl) {
     unsigned (*destroy_img)(void*, void*) = rsym("eglDestroyImageKHR");
     if (with_gl && gl_state_loaded > 0) {
-        if (sl->fbo) GL.deleteFramebuffers(1, &sl->fbo);
+        if (sl->fbo) { if (sl->ver == 1) GL.deleteFramebuffersOES(1, &sl->fbo); else GL.deleteFramebuffers(1, &sl->fbo); }
         if (sl->tex) GL.deleteTextures(1, &sl->tex);
     }
     if (sl->image && destroy_img) destroy_img(G.dpy, sl->image);
@@ -1057,9 +1196,9 @@ static void slot_free(dmabuf_slot_t* sl, int with_gl) {
 /* Drop the one-frame render target kept across a resize. */
 static void app_prev_free(shim_surf* s) {
     if (!s->use_prev && !s->prev_tex && !s->prev_fbo && !s->prev_rbo) return;
-    if (s->prev_fbo) GL.deleteFramebuffers(1, &s->prev_fbo);
+    if (s->prev_fbo) shim_del_fbo(s, s->prev_fbo);
     if (s->prev_tex) GL.deleteTextures(1, &s->prev_tex);
-    if (s->prev_rbo) GL.deleteRenderbuffers(1, &s->prev_rbo);
+    if (s->prev_rbo) shim_del_rbo(s, s->prev_rbo);
     if (s->prev_img) {
         unsigned (*di)(void*, void*) = rsym("eglDestroyImageKHR");
         if (di) di(G.dpy, s->prev_img);
@@ -1080,12 +1219,14 @@ static void dmabuf_teardown(shim_surf* s, int with_gl) {
     }
     worker_stop(s);
     if (with_gl && gl_state_loaded > 0 && !(s->keep_attached && !s->wl_shm)) {
-        if (s->app_fbo) GL.deleteFramebuffers(1, &s->app_fbo);
+        if (s->app_fbo) shim_del_fbo(s, s->app_fbo);
         if (s->app_tex) GL.deleteTextures(1, &s->app_tex);
-        if (s->app_rbo) GL.deleteRenderbuffers(1, &s->app_rbo);
-        if (s->prog) GL.deleteProgram(s->prog);
-        if (s->vao) GL.deleteVertexArrays(1, &s->vao);
-        if (s->vbo) GL.deleteBuffers(1, &s->vbo);
+        if (s->app_rbo) shim_del_rbo(s, s->app_rbo);
+        if (s->ver >= 2) {
+            if (s->prog) GL.deleteProgram(s->prog);
+            if (s->vao) GL.deleteVertexArrays(1, &s->vao);
+            if (s->vbo) GL.deleteBuffers(1, &s->vbo);
+        }
     }
     if (!s->keep_attached) app_prev_free(s);
     if (s->app_img) {
@@ -1295,6 +1436,7 @@ static int build_slot(shim_surf* s, int idx, int fmt, int verbose,
                       void* (*create_img)(void*, void*, unsigned, void*, const int*),
                       void (*img_target)(unsigned, void*)) {
     dmabuf_slot_t* sl = &s->slots[idx];
+    sl->ver = s->ver;
     AHBDesc d;
     sl->ab = alloc_ahb(s->w, s->h, fmt, &d);
     if (!sl->ab) {
@@ -1351,10 +1493,10 @@ static int build_slot(shim_surf* s, int idx, int fmt, int verbose,
     GL.texParameteri(C_TEXTURE_2D, C_MIN_FILTER, C_NEAREST);
     GL.texParameteri(C_TEXTURE_2D, C_MAG_FILTER, C_NEAREST);
     img_target(C_TEXTURE_2D, sl->image);
-    GL.genFramebuffers(1, &sl->fbo);
-    GL.bindFramebuffer(C_FRAMEBUFFER, sl->fbo);
-    GL.framebufferTexture2D(C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, sl->tex, 0);
-    if (GL.checkFramebufferStatus(C_FRAMEBUFFER) != C_FB_COMPLETE) {
+    shim_gen_fbo(s, 1, &sl->fbo);
+    shim_bind_fbo(s, C_FRAMEBUFFER, sl->fbo);
+    shim_fbo_texture2d(s, C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, sl->tex, 0);
+    if (shim_fbo_status(s, C_FRAMEBUFFER) != C_FB_COMPLETE) {
         if (verbose) DBG("[shim] dmabuf: FBO slot %d incomplete (format %d)\n", idx, fmt);
         goto fail;
     }
@@ -1369,6 +1511,15 @@ fail:
 static int ensure_slot(shim_surf* s, int idx) {
     if (s->slots[idx].fbo) return 0;
     if (!s->bs_create || !s->bs_img_target) return -1;
+    if (s->ver == 1) {
+        /* ES1 slot creation only changes bindings; build_slot's own calls are followed by caller state restore. */
+        gl_saved_es1 st;
+        gl_save_es1(&st);
+        int r = build_slot(s, idx, s->slot_fmt, 0, s->bs_get_cb,
+                           s->bs_create, s->bs_img_target);
+        gl_restore_es1(s, &st);
+        return r;
+    }
     gl_saved st;
     gl_save(&st);
     int r = build_slot(s, idx, s->slot_fmt, 0, s->bs_get_cb,
@@ -1465,6 +1616,7 @@ static int dmabuf_build_shm(shim_surf* s) {
 
     for (int i = 0; i < s->nbuf; i++) {
         dmabuf_slot_t* sl = &s->slots[i];
+        sl->ver = s->ver;
         GL.genTextures(1, &sl->tex);
         GL.bindTexture(C_TEXTURE_2D, sl->tex);
         GL.texImage2D(C_TEXTURE_2D, 0, C_RGBA8, s->w, s->h, 0, C_RGBA, C_UBYTE, NULL);
@@ -1502,22 +1654,68 @@ static int dmabuf_build(shim_surf* s) {
     if (!s->app_tex) GL.genTextures(1, &s->app_tex);
     GL.bindTexture(C_TEXTURE_2D, s->app_tex);
     const char* af = getenv("SHIM_AFBC");
-    if (!(af && atoi(af) && app_tex_afbc(s, get_cb, create_img, img_target)))
-        GL.texImage2D(C_TEXTURE_2D, 0, C_RGBA8, s->w, s->h, 0, C_RGBA, C_UBYTE, NULL);
+    int app_ifmt = (s->ver == 1) ? C_RGBA : C_RGBA8;
+    if (s->ver == 1 || !(af && atoi(af) && app_tex_afbc(s, get_cb, create_img, img_target)))
+        GL.texImage2D(C_TEXTURE_2D, 0, app_ifmt, s->w, s->h, 0, C_RGBA, C_UBYTE, NULL);
     GL.texParameteri(C_TEXTURE_2D, C_MIN_FILTER, C_NEAREST);
     GL.texParameteri(C_TEXTURE_2D, C_MAG_FILTER, C_NEAREST);
     GL.texParameteri(C_TEXTURE_2D, C_WRAP_S, C_CLAMP_EDGE);
     GL.texParameteri(C_TEXTURE_2D, C_WRAP_T, C_CLAMP_EDGE);
-    if (!s->app_rbo) GL.genRenderbuffers(1, &s->app_rbo);
-    GL.bindRenderbuffer(C_RENDERBUFFER, s->app_rbo);
-    GL.renderbufferStorage(C_RENDERBUFFER, C_DEPTH24_STENCIL8, s->w, s->h);
-    if (!s->app_fbo) GL.genFramebuffers(1, &s->app_fbo);
-    GL.bindFramebuffer(C_FRAMEBUFFER, s->app_fbo);
-    GL.framebufferTexture2D(C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, s->app_tex, 0);
-    GL.framebufferRenderbuffer(C_FRAMEBUFFER, C_DEPTH_STENCIL_ATT, C_RENDERBUFFER, s->app_rbo);
-    if (GL.checkFramebufferStatus(C_FRAMEBUFFER) != C_FB_COMPLETE) {
-        DBG("[shim] dmabuf: Application FBO incomplete\n");
-        return -1;
+    if (!s->app_rbo) shim_gen_rbo(s, 1, &s->app_rbo);
+    shim_bind_rbo(s, C_RENDERBUFFER, s->app_rbo);
+    shim_rbo_storage(s, C_RENDERBUFFER, C_DEPTH24_STENCIL8, s->w, s->h);
+    if (!s->app_fbo) shim_gen_fbo(s, 1, &s->app_fbo);
+    shim_bind_fbo(s, C_FRAMEBUFFER, s->app_fbo);
+    shim_fbo_texture2d(s, C_FRAMEBUFFER, C_COLOR_ATT0, C_TEXTURE_2D, s->app_tex, 0);
+    if (s->ver == 1) {
+        /* OES_framebuffer_object has separate depth/stencil attachment points. */
+        shim_fbo_renderbuffer(s, C_FRAMEBUFFER, 0x8D00 /* DEPTH_ATTACHMENT */, C_RENDERBUFFER, s->app_rbo);
+        shim_fbo_renderbuffer(s, C_FRAMEBUFFER, 0x8D20 /* STENCIL_ATTACHMENT */, C_RENDERBUFFER, s->app_rbo);
+    } else {
+        shim_fbo_renderbuffer(s, C_FRAMEBUFFER, C_DEPTH_STENCIL_ATT, C_RENDERBUFFER, s->app_rbo);
+    }
+    if (shim_fbo_status(s, C_FRAMEBUFFER) != C_FB_COMPLETE) {
+        if (s->ver == 1) {
+            /* Match the legacy ES1 WSI fallback: depth16 only. */
+            shim_fbo_renderbuffer(s, C_FRAMEBUFFER, 0x8D20, C_RENDERBUFFER, 0);
+            shim_bind_rbo(s, C_RENDERBUFFER, s->app_rbo);
+            shim_rbo_storage(s, C_RENDERBUFFER, 0x81A5 /* DEPTH_COMPONENT16 */, s->w, s->h);
+            shim_fbo_renderbuffer(s, C_FRAMEBUFFER, 0x8D00, C_RENDERBUFFER, s->app_rbo);
+            if (shim_fbo_status(s, C_FRAMEBUFFER) != C_FB_COMPLETE) {
+                DBG("[shim] dmabuf: Application FBO incomplete (ES1)\n");
+                return -1;
+            }
+        } else {
+            DBG("[shim] dmabuf: Application FBO incomplete\n");
+            return -1;
+        }
+    }
+
+    const char* fe = getenv("SHIM_FORMAT");
+    if (s->ver == 1) {
+        if (!gl_es1_ok) {
+            DBG("[shim] dmabuf: ES1 extensions unavailable\n");
+            return -1;
+        }
+        /* ES1 fixed-function blit writes to the native BGRA AHB image. */
+        int fmt = fe ? atoi(fe) : 5;
+        if (fmt != 5) {
+            DBG("[shim] dmabuf: ES1 requires native BGRA format (got %d)\n", fmt);
+            return -1;
+        }
+        if (build_slot(s, 0, fmt, 1, get_cb, create_img, img_target)) return -1;
+        s->fmt = fmt;
+        s->swz = 0;
+        s->slot_fmt = fmt;
+        for (int i = 1; i < s->nbuf; i++) {
+            if (s->want_lazy) break;
+            if (build_slot(s, i, fmt, 0, get_cb, create_img, img_target)) {
+                DBG("[shim] dmabuf: building slot %d failed\n", i);
+                return -1;
+            }
+        }
+        DBG("[shim] blit: ES1 OES_draw_texture (depth=%d fmt=%d)\n", s->depth, fmt);
+        return 0;
     }
 
     static const float quad[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
@@ -1531,7 +1729,6 @@ static int dmabuf_build(shim_surf* s) {
         GL.vertexAttribPointer(0, 2, C_FLOAT, 0, 0, NULL);
     }
 
-    const char* fe = getenv("SHIM_FORMAT");
     int try_fmt[2] = { fe ? atoi(fe) : 5, 1 };
     int nfmt = fe ? 1 : 2;
     int ok = 0;
@@ -1576,26 +1773,39 @@ static int dmabuf_init(shim_surf* s, int ver) {
     if (s->nbuf > MAX_BUFFERS) s->nbuf = MAX_BUFFERS;
     const char* mb = getenv("SHIM_MAILBOX");
     s->mailbox = mb && atoi(mb);
-    if (ver < 3) {
+    s->ver = ver;
+    if (ver < 3 && !(ver == 1 && s->kind == KIND_X11)) {
         DBG("[shim] dmabuf: Requires GLES3 (ver=%d)\n", ver);
         return -1;
     }
     if (s->w <= 0 || s->h <= 0) { DBG("[shim] dmabuf: invalid size %dx%d\n", s->w, s->h); return -1; }
     if (ahb_init()) return -1;
     if (gl_load()) return -1;
+    if (ver == 1 && !gl_es1_ok) {
+        DBG("[shim] dmabuf: ES1 GL extensions unavailable\n");
+        return -1;
+    }
     if (s->kind == KIND_WL) {
         /* On resize the surface, queue and dmabuf feedback are still valid;
          * only the buffers changed size. Keep them and rebuild the slots. */
         if (!s->wl && swl_setup(s)) return -1;
     } else if (present_setup(s)) return -1;
 
-    gl_saved st;
-    gl_save(&st);
-    int r = dmabuf_build(s);
-    gl_restore(&st);
-    if (r) { dmabuf_teardown(s, 1); return -1; }
+    if (s->ver == 1) {
+        gl_saved_es1 st;
+        gl_save_es1(&st);
+        int r = dmabuf_build(s);
+        gl_restore_es1(s, &st);
+        if (r) { dmabuf_teardown(s, 1); return -1; }
+    } else {
+        gl_saved st;
+        gl_save(&st);
+        int r = dmabuf_build(s);
+        gl_restore(&st);
+        if (r) { dmabuf_teardown(s, 1); return -1; }
+    }
 
-    GL.bindFramebuffer(C_FRAMEBUFFER, s->app_fbo);
+    shim_bind_fbo(s, C_FRAMEBUFFER, s->app_fbo);
     GL.viewport(0, 0, s->w, s->h);
     GL.scissor(0, 0, s->w, s->h);
     if (worker_start(s)) {
@@ -1605,7 +1815,8 @@ static int dmabuf_init(shim_surf* s, int ver) {
     }
     s->dmabuf_inited = 1;
     s->frames = 0;
-    DBG("[shim] dmabuf: ZERO-COPY PATH ACTIVE (%dx%d, %d buffers)\n", s->w, s->h, s->nbuf);
+    DBG("[shim] dmabuf: ZERO-COPY PATH ACTIVE (%dx%d, %d buffers, ES%d)\n",
+        s->w, s->h, s->nbuf, s->ver);
     return 0;
 }
 
@@ -1640,7 +1851,7 @@ static int dmabuf_resize(shim_surf* s, int nw, int nh) {
 static void dmabuf_rebind(shim_surf* s) {
     int cur = 0;
     GL.getIntegerv(C_DRAW_FB_BINDING, &cur);
-    if (cur == 0) GL.bindFramebuffer(C_FRAMEBUFFER, s->app_fbo);
+    if (cur == 0) shim_bind_fbo(s, C_FRAMEBUFFER, s->app_fbo);
 }
 
 static void stats_report(shim_surf* s, long now) {
@@ -1727,20 +1938,25 @@ static void dmabuf_swap(shim_surf* s) {
         return;
     }
 
-    gl_saved st;
-    gl_save(&st);
-    GL.bindFramebuffer(C_DRAW_FB, sl->fbo);
-    GL.viewport(0, 0, s->w, s->h);
-    for (int i = 0; i < 5; i++) GL.disable(EN_CAPS[i]);
-    GL.colorMask(1, 1, 1, 1);
-    GL.activeTexture(C_TEXTURE0);
-    GL.bindSampler(0, 0);
-    GL.bindTexture(C_TEXTURE_2D,
-                   (s->use_prev && s->prev_tex) ? s->prev_tex : s->app_tex);
-    GL.useProgram(s->prog);
-    GL.bindVertexArray(s->vao);
-    GL.drawArrays(C_TRI_STRIP, 0, 4);
-    gl_restore(&st);
+    if (s->ver == 1) {
+        unsigned src_tex = (s->use_prev && s->prev_tex) ? s->prev_tex : s->app_tex;
+        es1_blit_to_fbo(s, sl->fbo, src_tex);
+    } else {
+        gl_saved st;
+        gl_save(&st);
+        GL.bindFramebuffer(C_DRAW_FB, sl->fbo);
+        GL.viewport(0, 0, s->w, s->h);
+        for (int i = 0; i < 5; i++) GL.disable(EN_CAPS[i]);
+        GL.colorMask(1, 1, 1, 1);
+        GL.activeTexture(C_TEXTURE0);
+        GL.bindSampler(0, 0);
+        GL.bindTexture(C_TEXTURE_2D,
+                       (s->use_prev && s->prev_tex) ? s->prev_tex : s->app_tex);
+        GL.useProgram(s->prog);
+        GL.bindVertexArray(s->vao);
+        GL.drawArrays(C_TRI_STRIP, 0, 4);
+        gl_restore(&st);
+    }
 
     if (s->wl_shm && s->shm_map[k] && GL.readPixels) {
         GL.bindFramebuffer(C_FRAMEBUFFER, sl->fbo);
@@ -2024,6 +2240,7 @@ static void send_configure(shim_surf* s) {
 
 static int surf_attach(shim_surf* s, void* ctx) {
     int ver = ctx_ver(ctx);
+    s->ver = ver;
     if (s->is_gbm) return gbm_attach(s, ctx);
 
     if (s->kind == KIND_WL) {
@@ -3570,10 +3787,18 @@ EXPORT unsigned eglSwapBuffersWithDamageEXT(void* d, void* surf, const int* rect
 
 /* ---------- GL: Framebuffer 0 -> Internal FBO ---------- */
 static void shim_glBindFramebuffer(unsigned target, unsigned fb) {
+    shim_surf* cs = cur_surf();
+    if (cs && cs->ver == 1) {
+        static void (*real_oes)(unsigned, unsigned);
+        if (!real_oes) *(void**)&real_oes = rsym("glBindFramebufferOES");
+        if (!real_oes) *(void**)&real_oes = glp("glBindFramebufferOES");
+        if (fb == 0) fb = surf_default_fbo(cs);
+        if (real_oes) real_oes(target, fb);
+        return;
+    }
     static void (*real)(unsigned, unsigned);
     if (!real) *(void**)&real = rsym("glBindFramebuffer");
     if (!real) *(void**)&real = glp("glBindFramebuffer");
-    shim_surf* cs = cur_surf();
     if (fb == 0 && cs) fb = surf_default_fbo(cs);
     real(target, fb);
 }

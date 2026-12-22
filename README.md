@@ -1697,8 +1697,10 @@ without an EGL X11 platform in the driver.
   `PresentIdleNotify`, read on a separate xcb connection, frees buffers.
 - **Resize:** `ConfigureNotify` is handled on the event thread and the
   buffers are rebuilt on the next swap.
-- **Fallback:** if zero-copy fails (or the context is not ES3), the
+- **Fallback:** if zero-copy fails (or the context is not ES3/ES1-X11), the
   legacy WSI in `wsi_egl_x11.h` renders into a back FBO and flips it.
+  X11 fixed-function GLES1 contexts use the same zero-copy AHB/DRI3 present
+  path with an `OES_draw_texture` flip into the slot FBO.
 - **Contexts:** ES2 contexts are upgraded to ES3 when possible.
   `eglBindAPI(EGL_OPENGL_API)` is mapped to OpenGL ES.
 - **GBM:** surfaces created from `libgbm.so.1` (this project) are
@@ -1732,7 +1734,9 @@ without an EGL X11 platform in the driver.
 
 - Pixmap surfaces are not supported.
 - One X connection and display per process.
-- Zero-copy requires GLES 3; GLES 1/2 contexts use the fallback WSI.
+- Zero-copy requires GLES 3, except X11 GLES 1 fixed-function contexts, which
+  use the zero-copy AHB/DRI3 path with an `OES_draw_texture` blit. GLES 2
+  contexts are upgraded to GLES 3 when possible; other paths require GLES 3.
 - Up to 64 contexts and 4 initialized displays.
 - Swap tearing hint: stored but unused on GBM surfaces; the fallback WSI
   only toggles `ASYNC` (no mailbox).

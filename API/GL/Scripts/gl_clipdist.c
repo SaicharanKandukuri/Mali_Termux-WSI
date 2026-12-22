@@ -105,6 +105,8 @@ GLC void glDetachShader(unsigned prog, unsigned sh) {
 }
 
 GLC void glLinkProgram(unsigned prog) {
+    xb_forget(prog);
+    glx_program_link_maywrite(prog);
     double pf_l0 = pf_on() ? pf_now_ms() : 0.0;
     unsigned att[CD_MAXSH];
     int cdn[CD_MAXSH], na = 0, N = 0;

@@ -241,10 +241,12 @@ GLC void glBindTextureUnit(unsigned unit, unsigned tex) {
         dsa_note(raw, t);
         orig = tex;
         DP(glBindTexture, M_bt)(t, tex);
+        xs_note_tex_bind_at(unit, t);
         tv_apply_levels(t, orig, base, maxl);
     } else {
-        static const unsigned all[] = { 0x0DE1, 0x806F, 0x8C1A, 0x8513 };
-        for (int i = 0; i < 4; i++) DP(glBindTexture, M_bt)(all[i], 0);
+        static const unsigned all[] = { 0x0DE1, 0x806F, 0x8C1A, 0x8513, 0x8C2A };
+        for (int i = 0; i < 5; i++) DP(glBindTexture, M_bt)(all[i], 0);
+        xs_note_tex_bind_at(unit, 0x8C2A);
     }
     DP(glActiveTexture, M_at)((unsigned)act);
 }
@@ -262,59 +264,92 @@ static int  dsa_buf_in(unsigned buf) { int o = 0; DP(glGetIntegerv, F_geti)(0x8F
 static void dsa_buf_out(int o)       { DP(glBindBuffer, F_uiui)(0x8F37, (unsigned)o); }
 
 GLC void glCreateBuffers(int n, unsigned* ids) {
-    DP(glGenBuffers, D_gen)(n, ids);
+    RP(glGenBuffers, void (*)(int, unsigned*))(n, ids);   /* pooled names recycle safely */
     int o = 0; DP(glGetIntegerv, F_geti)(0x8F37, &o);
-    for (int i = 0; i < n; i++) DP(glBindBuffer, F_uiui)(0x8F37, ids[i]);   /* create object */
+    for (int i = 0; i < n; i++) {
+        DP(glBindBuffer, F_uiui)(0x8F37, ids[i]);                          /* create object */
+        if (ids[i]) glx_buf_touch(ids[i]);                                /* live name, clear unbound mark */
+    }
     DP(glBindBuffer, F_uiui)(0x8F37, (unsigned)o);
 }
 GLC void glNamedBufferStorage(unsigned buf, long size, const void* data, unsigned flags) {
+    /* Immutable storage protection mirrors Mesa buffer-object storage rules
+     * (src/mesa/main/bufferobj.c:268-405): never respecify an immutable store. */
+    if (glx_buffer_is_immutable(buf)) return;     /* immutable store already exists */
     int o = dsa_buf_in(buf); DP2(glBufferStorage, glBufferStorageEXT, D_bsx)(0x8F37, size, data, flags); dsa_buf_out(o);
+    glx_shadow_named_storage(buf, size, data, flags);
 }
 GLC void glNamedBufferData(unsigned buf, long size, const void* data, unsigned usage) {
+    if (glx_buffer_is_immutable(buf)) return;     /* immutable store: keep storage */
     int o = dsa_buf_in(buf); DP(glBufferData, D_bsx)(0x8F37, size, data, usage); dsa_buf_out(o);
+    glx_shadow_named_data(buf, size, data, usage);
+    glx_buf_note_target(buf, 0);
 }
 GLC void glNamedBufferSubData(unsigned buf, long off, long size, const void* data) {
+    glx_buf_fresh_reset_named(buf);
     int o = dsa_buf_in(buf); DP(glBufferSubData, D_bsd)(0x8F37, off, size, data); dsa_buf_out(o);
+    glx_shadow_named_sub_data(buf, off, size, data);
 }
 GLC void glCopyNamedBufferSubData(unsigned rb, unsigned wb, long ro, long wo, long size) {
+    glx_buf_fresh_reset_named(rb);
+    glx_buf_fresh_reset_named(wb);
     int orr = 0, ow = 0;
     DP(glGetIntegerv, F_geti)(0x8F36, &orr); DP(glGetIntegerv, F_geti)(0x8F37, &ow);
     DP(glBindBuffer, F_uiui)(0x8F36, rb); DP(glBindBuffer, F_uiui)(0x8F37, wb);
     DP(glCopyBufferSubData, D_cbs)(0x8F36, 0x8F37, ro, wo, size);
     DP(glBindBuffer, F_uiui)(0x8F36, (unsigned)orr); DP(glBindBuffer, F_uiui)(0x8F37, (unsigned)ow);
+    glx_shadow_named_invalidate(wb);
+    xs_note_gpu_write();
 }
 GLC void glClearNamedBufferData(unsigned buf, unsigned ifmt, unsigned f, unsigned ty, const void* d) {
     int o = dsa_buf_in(buf); cb_fill(0x8F37, ifmt, 0, 0, f, ty, d, 1); dsa_buf_out(o);
+    glx_shadow_named_invalidate(buf);
+    xs_note_gpu_write();
 }
 GLC void glClearNamedBufferSubData(unsigned buf, unsigned ifmt, long off, long size, unsigned f, unsigned ty, const void* d) {
     int o = dsa_buf_in(buf); cb_fill(0x8F37, ifmt, off, size, f, ty, d, 0); dsa_buf_out(o);
+    glx_shadow_named_invalidate(buf);
+    xs_note_gpu_write();
 }
 GLC void* glMapNamedBufferRange(unsigned buf, long off, long len, unsigned acc) {
-    int o = dsa_buf_in(buf); void* p = DP(glMapBufferRange, F_mapr)(0x8F37, off, len, acc); dsa_buf_out(o); return p;
+    glx_buf_fresh_reset_named(buf);
+    int o = dsa_buf_in(buf); void* p = DP(glMapBufferRange, F_mapr)(0x8F37, off, len, acc); dsa_buf_out(o);
+    if (p) glx_shadow_named_mapped(buf, (acc & 0x0002u) != 0);
+    return p;
 }
 GLC void* glMapNamedBuffer(unsigned buf, unsigned access) {
+    glx_buf_fresh_reset_named(buf);
     int o = dsa_buf_in(buf), sz = 0;
     DP(glGetBufferParameteriv, F_gbpi)(0x8F37, 0x8764, &sz);
     unsigned fl = access == 0x88B8 ? 0x1 : access == 0x88B9 ? 0x2 : 0x3;     /* READ_ONLY / WRITE_ONLY / RW */
     void* p = DP(glMapBufferRange, F_mapr)(0x8F37, 0, sz, fl);
-    dsa_buf_out(o); return p;
+    dsa_buf_out(o);
+    if (p) glx_shadow_named_mapped(buf, access != 0x88B8);
+    return p;
 }
 GLC unsigned char glUnmapNamedBuffer(unsigned buf) {
-    int o = dsa_buf_in(buf); unsigned char r = DP(glUnmapBuffer, F_unmap)(0x8F37); dsa_buf_out(o); return r;
+    int o = dsa_buf_in(buf); unsigned char r = DP(glUnmapBuffer, F_unmap)(0x8F37); dsa_buf_out(o);
+    glx_shadow_named_unmapped(buf);
+    return r;
 }
 GLC void glFlushMappedNamedBufferRange(unsigned buf, long off, long len) {
     int o = dsa_buf_in(buf); DP(glFlushMappedBufferRange, D_fmr)(0x8F37, off, len); dsa_buf_out(o);
+    glx_shadow_named_invalidate(buf);
 }
 GLC void glGetNamedBufferParameteriv(unsigned buf, unsigned p, int* v) {
+    glx_buf_fresh_reset_named(buf);
     int o = dsa_buf_in(buf); DP(glGetBufferParameteriv, F_gbpi)(0x8F37, p, v); dsa_buf_out(o);
 }
 GLC void glGetNamedBufferParameteri64v(unsigned buf, unsigned p, long long* v) {
+    glx_buf_fresh_reset_named(buf);
     int o = dsa_buf_in(buf); DP(glGetBufferParameteri64v, D_gb64)(0x8F37, p, v); dsa_buf_out(o);
 }
 GLC void glGetNamedBufferPointerv(unsigned buf, unsigned p, void** v) {
+    glx_buf_fresh_reset_named(buf);
     int o = dsa_buf_in(buf); DP(glGetBufferPointerv, D_gbpp)(0x8F37, p, v); dsa_buf_out(o);
 }
 GLC void glGetNamedBufferSubData(unsigned buf, long off, long size, void* data) {
+    glx_buf_fresh_reset_named(buf);
     int o = dsa_buf_in(buf); glGetBufferSubData(0x8F37, off, size, data); dsa_buf_out(o);
 }
 
@@ -323,12 +358,12 @@ static unsigned dsa_fb(unsigned fb) { return fb ? fb : shim_x11_default_fbo(); }
 typedef struct { int d, r; } dsa_f;
 static dsa_f dsa_fin(unsigned fb) {
     dsa_f s = { 0, 0 };
-    DP(glGetIntegerv, F_geti)(0x8CA6, &s.d); DP(glGetIntegerv, F_geti)(0x8CAA, &s.r);
-    DP(glBindFramebuffer, F_uiui)(0x8D40, dsa_fb(fb));
+    glx_fb_dsa_save(&s.d, &s.r);
+    glx_fb_dsa_bind(dsa_fb(fb), dsa_fb(fb));
     return s;
 }
 static void dsa_fout(dsa_f s) {
-    DP(glBindFramebuffer, F_uiui)(0x8CA9, (unsigned)s.d); DP(glBindFramebuffer, F_uiui)(0x8CA8, (unsigned)s.r);
+    glx_fb_dsa_restore(s.d, s.r);
 }
 static unsigned dsa_db(unsigned fb, unsigned b) {          /* GL_BACK etc. -> COLOR_ATTACHMENT0 on shim FBO */
     if (!fb && dsa_fb(0) && (b == 0x0405 || b == 0x0404 || b == 0x0400 || b == 0x0402)) return 0x8CE0;
@@ -337,9 +372,11 @@ static unsigned dsa_db(unsigned fb, unsigned b) {          /* GL_BACK etc. -> CO
 
 GLC void glCreateFramebuffers(int n, unsigned* ids) {
     DP(glGenFramebuffers, D_gen)(n, ids);
-    int d = 0, r = 0; DP(glGetIntegerv, F_geti)(0x8CA6, &d); DP(glGetIntegerv, F_geti)(0x8CAA, &r);
-    for (int i = 0; i < n; i++) DP(glBindFramebuffer, F_uiui)(0x8D40, ids[i]);
-    DP(glBindFramebuffer, F_uiui)(0x8CA9, (unsigned)d); DP(glBindFramebuffer, F_uiui)(0x8CA8, (unsigned)r);
+    if (ids) for (int i = 0; i < n; i++) glx_fbo_note_new(ids[i]);
+    int d = 0, r = 0;
+    glx_fb_dsa_save(&d, &r);
+    for (int i = 0; i < n; i++) glx_fb_dsa_bind(ids[i], ids[i]);
+    glx_fb_dsa_restore(d, r);
 }
 GLC void glNamedFramebufferRenderbuffer(unsigned fb, unsigned att, unsigned rbt, unsigned rb) {
     mrt_fbo_attach_rbo_fb(fb, att, rb);
@@ -400,11 +437,11 @@ GLC void glClearNamedFramebufferfi(unsigned fb, unsigned buf, int db, float d, i
 }
 GLC void glBlitNamedFramebuffer(unsigned rfb, unsigned dfb, int sx0, int sy0, int sx1, int sy1,
                                 int dx0, int dy0, int dx1, int dy1, unsigned mask, unsigned filter) {
-    dsa_f s = { 0, 0 };
-    DP(glGetIntegerv, F_geti)(0x8CA6, &s.d); DP(glGetIntegerv, F_geti)(0x8CAA, &s.r);
-    DP(glBindFramebuffer, F_uiui)(0x8CA8, dsa_fb(rfb)); DP(glBindFramebuffer, F_uiui)(0x8CA9, dsa_fb(dfb));
+    int sd = 0, sr = 0;
+    glx_fb_dsa_save(&sd, &sr);
+    glx_fb_dsa_bind(dsa_fb(dfb), dsa_fb(rfb));
     DP(glBlitFramebuffer, D_blit)(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
-    dsa_fout(s);
+    glx_fb_dsa_restore(sd, sr);
 }
 GLC unsigned glCheckNamedFramebufferStatus(unsigned fb, unsigned target) {
     (void)target; dsa_f s = dsa_fin(fb); unsigned r = DP(glCheckFramebufferStatus, D_chk)(0x8D40); dsa_fout(s); return r;
@@ -454,6 +491,7 @@ GLC void glVertexArrayElementBuffer(unsigned vao, unsigned buf) {
     int o = dsa_va_in(vao); DP(glBindBuffer, F_uiui)(0x8893, buf); dsa_va_out(o);
 }
 GLC void glVertexArrayVertexBuffer(unsigned vao, unsigned idx, unsigned buf, long off, int stride) {
+    glx_buf_note_target(buf, 0x8892);
     int o = dsa_va_in(vao); DP(glBindVertexBuffer, M_bvb)(idx, buf, off, stride); dsa_va_out(o);
 }
 GLC void glVertexArrayVertexBuffers(unsigned vao, unsigned first, int cnt, const unsigned* b, const long* off, const int* st) {
@@ -500,12 +538,12 @@ GLC void glCreateTransformFeedbacks(int n, unsigned* ids) {
 }
 GLC void glTransformFeedbackBufferBase(unsigned xfb, unsigned idx, unsigned buf) {
     unsigned keep = tfo_cur; glBindTransformFeedback(0x8E22, xfb);
-    DP(glBindBufferBase, D_bbb)(0x8C8E, idx, buf);
+    glBindBufferBase(0x8C8E, idx, buf);
     glBindTransformFeedback(0x8E22, keep);
 }
 GLC void glTransformFeedbackBufferRange(unsigned xfb, unsigned idx, unsigned buf, long off, long size) {
     unsigned keep = tfo_cur; glBindTransformFeedback(0x8E22, xfb);
-    DP(glBindBufferRange, D_bbr)(0x8C8E, idx, buf, off, size);
+    glBindBufferRange(0x8C8E, idx, buf, off, size);
     glBindTransformFeedback(0x8E22, keep);
 }
 

@@ -30,10 +30,15 @@ static unsigned xs_mask;                 /* slots rewritten in at least one vert
 
 static unsigned xs_cur_buf[SSBO_MAX_SLOTS];
 static long     xs_cur_off[SSBO_MAX_SLOTS], xs_cur_sz[SSBO_MAX_SLOTS];
+static unsigned char xs_bind_valid[SSBO_MAX_SLOTS];
+static unsigned long xs_bind_gen = 1;
+static unsigned long xs_bind_gen_done;
+static unsigned xs_bind_mask_done;
 
 /* Buffer textures (GL_TEXTURE_BUFFER) cached per buffer object. Blender cycles
  * many buffers through the same vertex SSBO bindings every draw; a per-slot
- * texture would call glTexBuffer each switch. */
+ * texture would call glTexBuffer each switch. This is the bind-only-when-
+ * state-changes pattern of Mesa src/mesa/state_tracker/st_atom_texture.c. */
 #define XS_BUF_TEX 0x8C2A
 #define XS_R32UI   0x8236
 #define XS_BTEX_MAX 256
@@ -45,6 +50,28 @@ static xs_btex_ent xs_btex[XS_BTEX_MAX];
 static unsigned xs_btex_hint[256];
 static unsigned xs_btex_clock, xs_btex_pin_gen;
 static unsigned xs_slot_cur_tex[SSBO_MAX_SLOTS];    /* texture currently bound on slot unit */
+/* Monotonic GPU-write epoch, checked lazily before buffer-texture fetches.
+ * Per-context last-fetch epochs avoid issuing a barrier when no storage
+ * write has happened, following Mesa dirty/hazard tracking patterns
+ * (panfrost_batch_update_access() and flush helpers in
+ * src/gallium/drivers/panfrost/pan_job.c:254,764-850;
+ * src/gallium/drivers/zink/zink_batch.c; src/gallium/drivers/iris/
+ * iris_pipe_control.c). */
+static unsigned long xs_gpu_write_epoch = 1;
+static void xs_note_gpu_write(void) {
+    xs_gpu_write_epoch++;
+    for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++)
+        if (xs_cur_buf[i]) glx_shadow_invalidate_gpu(xs_cur_buf[i]);
+}
+/* CPU uploads/maps can invalidate Mali's fetch view of buffers used through
+ * the vertex-SSBO texture-buffer path (seen with streamed VBO/SSBO updates in
+ * Blender's 3.3 splash scene). Mark the epoch on every tracked CPU buffer
+ * write so xs_bind_textures issues the fetch barrier lazily at the next draw
+ * that samples an emulated vertex SSBO. */
+static void xs_note_cpu_write(unsigned buf) {
+    (void)buf;
+    xs_gpu_write_epoch++;
+}
 
 /* Active texture shadow (shared with glBindTextures/img helpers). */
 static unsigned xs_active_tex = 0x84C0;
@@ -76,7 +103,7 @@ static unsigned xs_cur_slot_mask;
 static int xs_cur_has_ssbo;
 
 /* Per-program base-offset uniform locations (lazily built at first use). */
-typedef struct { int loc; int slot; int last; } xs_base_ent;
+typedef struct { int loc; int slot; int last; const void* last_ctx; } xs_base_ent;
 typedef struct { xs_base_ent* u; int n, cap; } xs_base_prog;
 static xs_base_prog* xs_bprogs;
 static unsigned xs_bprog_cap;
@@ -110,6 +137,7 @@ static void xs_base_add(unsigned prog, int loc, int slot) {
     P->u[P->n].loc = loc;
     P->u[P->n].slot = slot;
     P->u[P->n].last = 0x7fffffff;
+    P->u[P->n].last_ctx = NULL;
     P->n++;
 }
 
@@ -163,6 +191,24 @@ static int xs_unit(int bind) {
         xs_unit_next++;
     }
     return xs_unit_map[bind];
+}
+
+/* Application texture-buffer binds on an emulated SSBO unit replace our
+ * cached internal buffer texture; invalidate the per-slot shadow so the next
+ * draw re-binds/re-attaches it.  Other targets use separate GL bindings. */
+static void xs_note_tex_bind_at(unsigned unit, unsigned target) {
+    if (target != XS_BUF_TEX || !xs_unit_init) return;
+    for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++) {
+        if (xs_unit_map[i] < 0 || (unsigned)xs_unit_map[i] != unit) continue;
+        if (xs_slot_cur_tex[i]) {
+            xs_slot_cur_tex[i] = 0;
+            xs_bind_gen++;
+        }
+    }
+}
+static void xs_note_tex_bind(unsigned target) {
+    unsigned at = xs_state_active();
+    if (at >= 0x84C0u) xs_note_tex_bind_at(at - 0x84C0u, target);
 }
 
 static size_t xs_ws(const char* s, size_t n, size_t i) {
@@ -944,9 +990,10 @@ static void xs_apply_bases(unsigned prog) {
         long off = xs_cur_off[slot];
         if (off < 0 || (off & 3)) continue;
         int val = (int)(off / 4);
-        if (P->u[i].last != val) {
+        if (P->u[i].last != val || P->u[i].last_ctx != (const void*)T_glx.ctx) {
             RP(glUniform1i, X_u1i)(P->u[i].loc, val);
             P->u[i].last = val;
+            P->u[i].last_ctx = (const void*)T_glx.ctx;
         }
     }
 }
@@ -986,10 +1033,14 @@ static xs_btex_ent* xs_btex_get(unsigned buf, unsigned pin) {
     xs_btex_ent* e = &xs_btex[idx];
     if (e->used) {
         unsigned oldtex = e->tex;
+        int cleared = 0;
         for (unsigned j = 0; j < SSBO_MAX_SLOTS; j++)
-            if (xs_slot_cur_tex[j] == oldtex) xs_slot_cur_tex[j] = 0;
+            if (xs_slot_cur_tex[j] == oldtex) { xs_slot_cur_tex[j] = 0; cleared = 1; }
+        if (cleared) xs_bind_gen++;
     } else {
+        unsigned keep_tex = e->tex;
         memset(e, 0, sizeof *e);
+        e->tex = keep_tex;                /* recycle GL texture objects */
     }
     e->used = 1; e->buf = buf; e->attached = 0;
     e->last_use = ++xs_btex_clock; e->pin = pin;
@@ -997,34 +1048,92 @@ static xs_btex_ent* xs_btex_get(unsigned buf, unsigned pin) {
     return e;
 }
 
-static void xs_forget_buffers(int n, const unsigned* ids) {
-    if (!ids || n <= 0) return;
-    for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++)
-        for (int k = 0; k < n; k++)
-            if (xs_cur_buf[i] && xs_cur_buf[i] == ids[k]) xs_cur_buf[i] = 0;
+static void xs_btex_invalidate_buffer(unsigned buf) {
+    int changed = 0;
+    for (unsigned i = 0; i < XS_BTEX_MAX; i++)
+        if (xs_btex[i].used && xs_btex[i].buf == buf && xs_btex[i].attached) {
+            xs_btex[i].attached = 0;
+            changed = 1;
+        }
+    if (changed) xs_bind_gen++;
+}
+static xs_btex_ent* xs_btex_find(unsigned buf) {
+    unsigned h = xs_btex_hash(buf) & 255u;
+    unsigned hi = xs_btex_hint[h];
+    if (hi && hi <= XS_BTEX_MAX) {
+        xs_btex_ent* e = &xs_btex[hi - 1];
+        if (e->used && e->buf == buf) return e;
+    }
     for (unsigned i = 0; i < XS_BTEX_MAX; i++) {
         xs_btex_ent* e = &xs_btex[i];
-        if (!e->used) continue;
-        for (int k = 0; k < n; k++) {
-            if (e->buf != ids[k]) continue;
-            if (e->tex) {
-                unsigned t = e->tex;
-                for (unsigned j = 0; j < SSBO_MAX_SLOTS; j++)
-                    if (xs_slot_cur_tex[j] == t) xs_slot_cur_tex[j] = 0;
-                typedef void (*X_deltex)(int, const unsigned*);
-                RP(glDeleteTextures, X_deltex)(1, &t);
-            }
-            memset(e, 0, sizeof *e);
-            break;
+        if (e->used && e->buf == buf) { xs_btex_hint[h] = i + 1; return e; }
+    }
+    return NULL;
+}
+
+static void xs_unbind_slots(int n, const unsigned* ids) {
+    if (!ids || n <= 0) return;
+    for (unsigned i = 0; i < SSBO_MAX_SLOTS; i++) {
+        unsigned b = xs_cur_buf[i];
+        if (!b) continue;
+        int hit = 0;
+        for (int k = 0; k < n; k++) if (ids[k] == b) { hit = 1; break; }
+        if (!hit) continue;
+        typedef void (*X_bbb)(unsigned, unsigned, unsigned);
+        RP(glBindBufferBase, X_bbb)(XS_SSBO, i, 0);  /* GL deletion unbinds bind points */
+        glx_restore_ssbo_generic_binding();          /* Base also touches generic SSBO binding */
+        xs_cur_buf[i] = 0; xs_cur_off[i] = 0; xs_cur_sz[i] = -1;
+        xs_bind_valid[i] = 0;
+        xs_bind_gen++;
+    }
+}
+static void xs_forget_buffers(int n, const unsigned* ids) {
+    if (!ids || n <= 0) return;
+    xs_unbind_slots(n, ids);
+    unsigned detach[XS_BTEX_MAX];
+    unsigned ndetach = 0;
+    for (int k = 0; k < n; k++) {
+        xs_btex_ent* e = xs_btex_find(ids[k]);
+        if (!e) continue;
+        unsigned t = e->tex;
+        if (t) {
+            for (unsigned j = 0; j < SSBO_MAX_SLOTS; j++)
+                if (xs_slot_cur_tex[j] == t) xs_slot_cur_tex[j] = 0;
+            if (ndetach < XS_BTEX_MAX) detach[ndetach++] = t;
+            xs_bind_gen++;
         }
+        /* Keep e->tex alive for reuse; just release the buffer attachment. */
+        e->used = 0; e->buf = 0; e->attached = 0; e->last_use = 0; e->pin = 0;
+    }
+    if (ndetach) {
+        /* Detach deleted buffers so the driver can free them immediately.
+         * Reuse the current texture unit's buffer binding; restore it after. */
+        typedef void (*X_gtb)(unsigned, unsigned, unsigned);
+        int prev = 0;
+        RP(glGetIntegerv, F_geti)(0x8C2B, &prev);       /* TEXTURE_BINDING_BUFFER */
+        unsigned at = xs_state_active();
+        for (unsigned i = 0; i < ndetach; i++) {
+            RP(glBindTexture, F_uiui)(XS_BUF_TEX, detach[i]);
+            RP(glTexBuffer, X_gtb)(XS_BUF_TEX, XS_R32UI, 0);
+        }
+        RP(glBindTexture, F_uiui)(XS_BUF_TEX, (unsigned)prev);
+        (void)at;
     }
 }
 
-/* Attach bound SSBO buffers as buffer textures and set range base uniforms. */
+/* Attach bound SSBO buffers as buffer textures and set range base uniforms.
+ * The active-slot mask + generation fast path follows Mesa state-set
+ * validation (st_validate_state(), src/mesa/state_tracker/st_util.h:119) and
+ * CSO memcmp state caches (cso_context.c:779,810). */
 static void xs_bind_textures(void) {
+    glx_fb_flush_pending();
     if (!xs_cur_has_ssbo) return;
     unsigned active = xs_mask & xs_cur_slot_mask;
-    if (active) {
+    if (active && xs_bind_gen == xs_bind_gen_done && active == xs_bind_mask_done) {
+        /* Bindings and cached buffer textures already up to date. */
+    } else if (active) {
+        xs_bind_gen_done = xs_bind_gen;
+        xs_bind_mask_done = active;
         if (++xs_btex_pin_gen == 0) xs_btex_pin_gen = 1;
         unsigned pin = xs_btex_pin_gen;
         unsigned at0 = xs_state_active();
@@ -1055,6 +1164,7 @@ static void xs_bind_textures(void) {
                     RP(glBindTexture, F_uiui)(XS_BUF_TEX, e->tex);
                 }
                 RP(glTexBuffer, void (*)(unsigned, unsigned, unsigned))(XS_BUF_TEX, XS_R32UI, buf);
+                if (shim_p_on()) shim_p_texbuf++;
                 e->attached = 1;
                 xs_slot_cur_tex[i] = e->tex;
             } else if (xs_slot_cur_tex[i] != e->tex) {
@@ -1070,26 +1180,85 @@ static void xs_bind_textures(void) {
      * storage/image writes (shadow tilemaps, draw command buffers, ...) are
      * not visible to the buffer textures without a fetch barrier after the
      * bindings are in place. */
-    if (active) RP(glMemoryBarrier, F_ui)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
+    static int xs_no_membar = -1;
+    if (xs_no_membar < 0) {
+        const char* e = getenv("SHIM_NO_SSBO_BARRIER");
+        xs_no_membar = e && e[0] && e[0] != '0';
+    }
+    {
+        glx_ctx* cctx = T_glx.ctx ? (glx_ctx*)T_glx.ctx : NULL;
+        static unsigned long noctx_epoch;
+        unsigned long* seen = cctx ? &cctx->shim_fetch_epoch : &noctx_epoch;
+        int mrt_db1 = 0, mrt_db2 = 0;
+        if (active && !xs_no_membar) {
+            RP(glGetIntegerv, F_geti)(0x8826, &mrt_db1); /* GL_DRAW_BUFFER1 */
+            RP(glGetIntegerv, F_geti)(0x8827, &mrt_db2); /* GL_DRAW_BUFFER2 */
+        }
+        /* Multi-target FBOs with exactly two color attachments (Blender's
+         * viewport overlay/secondary passes) can consume render-target
+         * writes on the next pass while vertex-SSBO buffer textures are
+         * active.  Mali does not flush that fetch/color cache across these
+         * draws without an explicit fetch barrier (unlike plain FBO binds or
+         * a single end-of-pass barrier).  Keep this targeted to two-target
+         * MRT draws; three-target G-buffer passes and single-target passes
+         * rely on the epoch check above. */
+        if (active && !xs_no_membar &&
+            ((mrt_db1 != 0 && mrt_db2 == 0) || *seen != xs_gpu_write_epoch)) {
+            RP(glMemoryBarrier, F_ui)(0x00000008u); /* GL_TEXTURE_FETCH_BARRIER_BIT */
+            if (shim_p_on()) shim_p_membar++;
+            *seen = xs_gpu_write_epoch;
+        }
+    }
     xs_apply_bases(glx_cur_prog);
 }
 
+/* Indexed-bind dedup uses the same state-set validation pattern as
+ * st_validate_state()/CSO caches; tracked generic bindings keep glBindBuffer
+ * coherent with BindBufferBase/Range (cf. Mesa bind_buffer_object()). */
 GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
-    RP(glBindBufferBase, XS_bbb)(target, idx, buf);
+    if (buf) glx_buf_note_target(buf, target);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
-        xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
+        int same_slot = xs_bind_valid[idx] && xs_cur_buf[idx] == buf &&
+                        xs_cur_off[idx] == 0 && xs_cur_sz[idx] == -1;
+        if (same_slot && glx_generic_binding_matches(target, buf)) {
+            /* driver indexed and generic binding already match */
+        } else {
+            RP(glBindBufferBase, XS_bbb)(target, idx, buf);
+            if (!same_slot) xs_bind_gen++;
+            xs_cur_buf[idx] = buf; xs_cur_off[idx] = 0; xs_cur_sz[idx] = -1;
+            xs_bind_valid[idx] = 1;
+            glx_note_generic_binding(target, buf);
+        }
+    } else {
+        RP(glBindBufferBase, XS_bbb)(target, idx, buf);
+        glx_note_generic_binding(target, buf);
     }
     if (target == 0x92C0) {                     /* ATOMIC_COUNTER_BUFFER -> emulated SSBO */
         RP(glBindBufferBase, XS_bbb)(XS_SSBO, 54u + (idx & 15u), buf);
+        glx_restore_ssbo_generic_binding();
     }
 }
 
 GLC void glBindBufferRange(unsigned target, unsigned idx, unsigned buf, long off, long size) {
-    RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
+    if (buf) glx_buf_note_target(buf, target);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {
-        xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
+        int same_slot = xs_bind_valid[idx] && xs_cur_buf[idx] == buf &&
+                        xs_cur_off[idx] == off && xs_cur_sz[idx] == size;
+        if (same_slot && glx_generic_binding_matches(target, buf)) {
+            /* driver indexed and generic binding already match */
+        } else {
+            RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
+            if (!same_slot) xs_bind_gen++;
+            xs_cur_buf[idx] = buf; xs_cur_off[idx] = off; xs_cur_sz[idx] = size;
+            xs_bind_valid[idx] = 1;
+            glx_note_generic_binding(target, buf);
+        }
+    } else {
+        RP(glBindBufferRange, XS_bbr)(target, idx, buf, off, size);
+        glx_note_generic_binding(target, buf);
     }
     if (target == 0x92C0) {
         RP(glBindBufferRange, XS_bbr)(XS_SSBO, 54u + (idx & 15u), buf, off, size);
+        glx_restore_ssbo_generic_binding();
     }
 }

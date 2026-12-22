@@ -5311,6 +5311,9 @@ static img_prog* img_progs;
 static unsigned img_prog_cap;
 static int img_any;
 
+/* Image bind state is replayed only when sampler/image state changes, analogous
+ * to Mesa's state-atom binding updates in
+ * src/mesa/state_tracker/st_atom_image.c and st_atom_texture.c. */
 typedef struct {
     unsigned tex, access, format;
     int level, layered, layer, valid;
@@ -5512,6 +5515,8 @@ static int img_fbo_atts(unsigned* out, int max) {
 }
 static unsigned img_samp_bound_tex[64];
 static unsigned img_samp_bound_target[64];
+/* Reissue image bindings only when shadow/mirrored state differs, following
+ * Mesa's state-atom bind-on-change approach (st_atom_image.c/st_atom_texture.c). */
 static void img_prepare_draw(void) {
     glx_fb_flush_pending();
     if (!img_any) return;
@@ -5898,6 +5903,8 @@ GLC void glDeleteProgram(unsigned p) {
 GLC void glUseProgram(unsigned p) {
     if (shim_p_on()) shim_p_use++;
     xs_vp_install();
+    /* Same-program fast path follows Mesa state-set dedup (st_validate_state
+     * in src/mesa/state_tracker/st_util.h:119): skip if still active. */
     if (p && p < 4096 && p == glx_cur_prog && xs_prog_done[p]) return;
     cc_prog = p; ad_install(); dl_install();
     glx_cur_prog = p;
@@ -6788,9 +6795,11 @@ typedef void (*P_deibv0)(unsigned, int, unsigned, const void*, int, int);
 typedef int  (*XB_gul)(unsigned, const char*);
 typedef void (*XB_u1i)(int, int);
 
-/* Cache xl_BaseInstance / xl_BaseVertex uniform locations per program.
- * Uniform values are emitted only when needed and restored to 0 after each
- * draw, so no cross-context value cache is required. */
+/* Cache xl_BaseInstance / xl_BaseVertex uniform locations per program,
+ * following Mesa's immutable uniform-location lookup handling
+ * (src/mesa/main/uniform_query.cpp:1280-1325,2117-2132). Uniform values are
+ * emitted only when needed and restored to 0 after each draw, so no
+ * cross-context value cache is required (cf. Mesa unknown_src_ctx guard). */
 #define XB_CACHE_N 65536
 static int xb_loc[XB_CACHE_N][2];
 static unsigned char xb_done[XB_CACHE_N]; /* bit0=instance, bit1=vertex */
@@ -6823,7 +6832,10 @@ static void xb_set(const char* name, int v) {
 
 /* ---- CPU shadow of small buffer uploads, used to decode indirect draws
  * without glMapBufferRange (which forces a writable COW instance / driver
- * flush on Mali for every indirect draw). ---- */
+ * flush on Mali for every indirect draw).  Adapted from Zink's indirect
+ * resource shadow/readback pattern (src/gallium/drivers/zink/zink_draw.cpp:
+ * 103,866; src/gallium/drivers/zink/zink_batch.c:1005); unlike Mesa
+ * bufferobj_data(), NULL data never skips forwarding storage replacement. ---- */
 #define GLX_BSH_SLOT 2048
 #define GLX_BSH_MAXSZ 65536u
 typedef struct {
@@ -6980,7 +6992,9 @@ static void glx_shadow_buffer_data_id(unsigned id, long sz, const void* data, un
     e->valid = 0; e->size = 0;
     /* data==NULL leaves undefined storage whose contents cannot be shadowed.
      * Never mark it valid or substitute zeros: indirect-draw decoding must
-     * fall back to reading the driver buffer. */
+     * fall back to reading the driver buffer (Zink shadow/readback pattern
+     * above; Mesa's same-size NULL glBufferData skip in bufferobj.c:268-405
+     * is intentionally not adopted). */
     if (!data || sz <= 0 || (unsigned long)sz > GLX_BSH_MAXSZ) return;
     unsigned nsz = (unsigned)sz;
     if (e->cap < nsz) {
@@ -7160,7 +7174,12 @@ static void glx_gen_buffers_hook(int n, unsigned* ids) {
         } else ids[i] = 0;
     }
 }
-/* Returns 1 if the id was kept in the recycle pool (caller must skip real delete). */
+/* Name-only recycling follows Mesa's DummyBufferObject / delete_buffers()
+ * lifetime model (src/mesa/main/bufferobj.c:662,1773): unused or freshly
+ * generated names stay hidden from _mesa_IsBuffer()-style queries
+ * (bufferobj.c:2065) until first use, and immutable/non-SSBO/cross-context
+ * objects fall back to real deletion.
+ * Returns 1 if the id was kept in the recycle pool (caller must skip real delete). */
 static int glx_bpool_retire(unsigned id) {
     if (!id || id >= GLX_BPOOL_LIMIT || !glx_bpool_is(id, glx_bpool_mark)) return 0;
     if (glx_bpool_is(id, glx_bpool_freeb)) return 1;   /* already pooled */
@@ -7183,7 +7202,9 @@ static void glx_bpool_drop_state(unsigned id) {
     glx_bpool_owner[id] = 0;
 }
 /* Pooled/deleted names and freshly generated names are not live buffer
- * objects until the application first binds/uses them (Mesa DummyBufferObject). */
+ * objects until the application first binds/uses them (Mesa DummyBufferObject
+ * and immediate hash removal in src/mesa/main/bufferobj.c:662,1773; hidden
+ * query behavior mirrors _mesa_IsBuffer() at :2065). */
 static int glx_buf_name_hidden(unsigned id) {
     if (id >= GLX_BPOOL_LIMIT) return 0;
     return glx_bpool_is(id, glx_bpool_freeb) || glx_bpool_is(id, glx_bpool_unbound);
@@ -7292,7 +7313,9 @@ static void bi_restore(const bi_sv* s) {
         DP(glBindVertexBuffer, M_bvb)(s->idx[k], s->buf[k], (long)s->off[k], s->st[k]);
 }
 
-/* Read baseInstance (and baseVertex for element draws) from an indirect command. */
+/* Read baseInstance (and baseVertex for element draws) from an indirect command:
+ * use the Zink-style CPU shadow when valid, else one driver map/readback
+ * (zink_draw.cpp:103,866; zink_batch.c:1005). */
 static int ind_get_bi_bv(int elements, const void* ind, unsigned* bi, unsigned* bv) {
     if (bi) *bi = 0;
     if (bv) *bv = 0;
@@ -7452,8 +7475,13 @@ GLC void glBindBuffer(unsigned target, unsigned buf) {
     if (buf) glx_buf_note_target(buf, target);
     int sl = glx_bind_slot(target);
     if (sl >= 0) {
-        if (glx_bind_ok[sl] && glx_bind_tgt[sl] == target && glx_bind_buf[sl] == buf)
-            return;                                              /* redundant bind (Mesa bufferobj) */
+        if (glx_bind_ok[sl] && glx_bind_tgt[sl] == target && glx_bind_buf[sl] == buf) {
+            /* Elide redundant bind as in Mesa bind_buffer_object()
+             * (src/mesa/main/bufferobj.c:1338); the cache only tracks driver
+             * state that is already current, matching state-set dedup
+             * (cf. st_validate_state(), st_util.h:119). */
+            return;
+        }
         glx_bind_ok[sl] = 1; glx_bind_tgt[sl] = target; glx_bind_buf[sl] = buf;
     }
     RP(glBindBuffer, G46_bb)(target, buf);
@@ -8630,7 +8658,10 @@ GLC void glGetProgramivARB(unsigned target, unsigned pname, int* params) {
 /* ---- Per-GL-context shim state (Mesa st_context/bufferobj analogue) ----
  * GLX/EGL contexts retain independent GL binding and cached state.  The shim
  * saves/restores the state that is cached on the GLES side around context
- * switches, mirroring Mesa's per-context structs rather than global caches. */
+ * switches, mirroring Mesa's per-context structs (struct st_context in
+ * src/mesa/state_tracker/st_context.h; src/mesa/main/context.c) and CSO
+ * save/restore caches (cso_save_* and cso_restore_* in
+ * src/gallium/auxiliary/cso_cache/cso_context.c) rather than global caches. */
 typedef struct {
     unsigned cur_prog;
     unsigned ssbo_bound, draw_indirect_bound, array_bound, param_buf;

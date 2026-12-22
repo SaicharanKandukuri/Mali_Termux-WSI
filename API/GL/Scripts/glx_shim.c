@@ -398,6 +398,10 @@ static void glx_ts3_mem_hook(unsigned t, int l, unsigned f, int w, int h, int d)
     if (tex) tv_set((unsigned)tex, t, f, l, w, h, d);
     if (glx_real_ts3_mem) glx_real_ts3_mem(t, l, gl_map_es_storage_format(f), w, h, d);
 }
+/* CPU shadow updates use the Zink indirect-resource shadow/readback pattern
+ * (src/gallium/drivers/zink/zink_draw.cpp:103,866;
+ * src/gallium/drivers/zink/zink_batch.c:1005): always forward driver storage
+ * changes and use driver readback whenever cached contents are unknown. */
 static void glx_bd_mem_hook(unsigned tgt, long sz, const void* d, unsigned u) {
     if (shim_p_on()) shim_p_bufdata++;
     unsigned bid = glx_bound_id_for_target(tgt);
@@ -568,6 +572,9 @@ static int glx_id_listed(int n, const unsigned* ids, unsigned id) {
     for (int i = 0; i < n; i++) if (ids[i] == id) return 1;
     return 0;
 }
+/* Deleting a framebuffer unbinds it only if current in this context, as in
+ * Mesa _mesa_DeleteFramebuffers() (src/mesa/main/fbobject.c:3453).  Name
+ * generations additionally catch cross-context ABA reuse. */
 static void glx_delfb_hook(int n, const unsigned* ids) {
     glx_fb_flush_pending();
     int del_draw = glx_id_listed(n, ids, glx_p_fb_draw);
@@ -1396,7 +1403,10 @@ GLC void glBindFramebuffer(unsigned t, unsigned fb) {
     if (shim_p_on() && dup) shim_p_bindfb_dup++;
     /* Apply immediately. Deferring the native bind until a hooked operation
      * misses GL paths that bypass the shim wrappers (aliases, multi-draw,
-     * read/draw-buffer state), leaving overlay passes on the wrong FBO. */
+     * read/draw-buffer state), leaving overlay passes on the wrong FBO.
+     * Per-context draw/read tracking follows Mesa's framebuffer state
+     * (src/mesa/main/fbobject.c:3453); only identical same-generation binds
+     * are elided (cf. bind_buffer_object() dedup in bufferobj.c:1338). */
     glx_fb_flush_pending();
 }
 
@@ -1671,6 +1681,8 @@ GLX_EXPORT void glXDestroyContext(void* dpy, void* ctx) {
 }
 
 GLX_EXPORT int glXMakeContextCurrent(void* dpy, glx_xid draw, glx_xid read, void* ctx) {
+    /* Same current context/drawables fast path as Mesa MakeContextCurrent()
+     * (src/glx/glxcurrent.c:106): skip redundant EGL make-current. */
     if (ctx && T_glx.ctx == ctx && T_glx.dpy == dpy && T_glx.draw == draw &&
         T_glx.read == (read ? read : draw))
         return 1;   /* same context/drawables: avoid a full EGL make-current flush */

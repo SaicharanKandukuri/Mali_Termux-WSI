@@ -273,6 +273,8 @@ GLC void glCreateBuffers(int n, unsigned* ids) {
     DP(glBindBuffer, F_uiui)(0x8F37, (unsigned)o);
 }
 GLC void glNamedBufferStorage(unsigned buf, long size, const void* data, unsigned flags) {
+    /* Immutable storage protection mirrors Mesa buffer-object storage rules
+     * (src/mesa/main/bufferobj.c:268-405): never respecify an immutable store. */
     if (glx_buffer_is_immutable(buf)) return;     /* immutable store already exists */
     int o = dsa_buf_in(buf); DP2(glBufferStorage, glBufferStorageEXT, D_bsx)(0x8F37, size, data, flags); dsa_buf_out(o);
     glx_shadow_named_storage(buf, size, data, flags);

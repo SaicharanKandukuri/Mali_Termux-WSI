@@ -37,7 +37,8 @@ static unsigned xs_bind_mask_done;
 
 /* Buffer textures (GL_TEXTURE_BUFFER) cached per buffer object. Blender cycles
  * many buffers through the same vertex SSBO bindings every draw; a per-slot
- * texture would call glTexBuffer each switch. */
+ * texture would call glTexBuffer each switch. This is the bind-only-when-
+ * state-changes pattern of Mesa src/mesa/state_tracker/st_atom_texture.c. */
 #define XS_BUF_TEX 0x8C2A
 #define XS_R32UI   0x8236
 #define XS_BTEX_MAX 256
@@ -51,7 +52,11 @@ static unsigned xs_btex_clock, xs_btex_pin_gen;
 static unsigned xs_slot_cur_tex[SSBO_MAX_SLOTS];    /* texture currently bound on slot unit */
 /* Monotonic GPU-write epoch, checked lazily before buffer-texture fetches.
  * Per-context last-fetch epochs avoid issuing a barrier when no storage
- * write has happened (Mesa/Iris/Zink hazard-tracking pattern). */
+ * write has happened, following Mesa dirty/hazard tracking patterns
+ * (panfrost_batch_update_access() and flush helpers in
+ * src/gallium/drivers/panfrost/pan_job.c:254,764-850;
+ * src/gallium/drivers/zink/zink_batch.c; src/gallium/drivers/iris/
+ * iris_pipe_control.c). */
 static unsigned long xs_gpu_write_epoch = 1;
 static void xs_note_gpu_write(void) {
     xs_gpu_write_epoch++;
@@ -1107,7 +1112,10 @@ static void xs_forget_buffers(int n, const unsigned* ids) {
     }
 }
 
-/* Attach bound SSBO buffers as buffer textures and set range base uniforms. */
+/* Attach bound SSBO buffers as buffer textures and set range base uniforms.
+ * The active-slot mask + generation fast path follows Mesa state-set
+ * validation (st_validate_state(), src/mesa/state_tracker/st_util.h:119) and
+ * CSO memcmp state caches (cso_context.c:779,810). */
 static void xs_bind_textures(void) {
     glx_fb_flush_pending();
     if (!xs_cur_has_ssbo) return;
@@ -1181,6 +1189,9 @@ static void xs_bind_textures(void) {
     xs_apply_bases(glx_cur_prog);
 }
 
+/* Indexed-bind dedup uses the same state-set validation pattern as
+ * st_validate_state()/CSO caches; tracked generic bindings keep glBindBuffer
+ * coherent with BindBufferBase/Range (cf. Mesa bind_buffer_object()). */
 GLC void glBindBufferBase(unsigned target, unsigned idx, unsigned buf) {
     if (buf) glx_buf_note_target(buf, target);
     if (target == XS_SSBO && idx < SSBO_MAX_SLOTS) {

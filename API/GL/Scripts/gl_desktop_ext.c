@@ -568,14 +568,8 @@ GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
 GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
     dx_drawdbg("DrawElementsIndirect", (int)mode, (int)type, (int)(size_t)ind);
     mrt_prepare_main();
-    const char* noimg = getenv("GLX_NO_IMG_PREP");
-    gl_errclr();
-    if (!noimg || !noimg[0] || noimg[0] == '0') img_prepare_draw();
-    gl_erchk("prep-before-DrawElementsIndirect");
-    gl_errclr();
+    img_prepare_draw();
     xs_bind_textures();
-    gl_erchk("sync-before-DrawElementsIndirect");
-    gl_errclr();
     unsigned bi = 0, bv = 0;
     ind_get_bi_bv(1, ind, &bi, &bv);
     int prog = 0, use_bi = 0;
@@ -597,90 +591,8 @@ GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
             int prog = 0, ib = 0;
             RP(glGetIntegerv, void (*)(unsigned, int*))(0x8B8D, &prog);
             RP(glGetIntegerv, void (*)(unsigned, int*))(0x8F43, &ib);
-            unsigned u[5] = {0,0,0,0,0};
-            int bs = -1; unsigned merr = 0;
-            if (ib) {
-                RP(glGetBufferParameteriv, void (*)(unsigned, unsigned, int*))(0x8F3F, 0x8764, &bs);
-                typedef void* (*P_map)(unsigned, long, long, unsigned);
-                P_map mp = (P_map)dlsym(G_mali, "glMapBufferRange");
-                if (mp) {
-                    const unsigned* q = (const unsigned*)mp(0x8F3F, (long)(size_t)ind, 20, 1);
-                    merr = RP(glGetError, unsigned (*)(void))();
-                    if (q) { for (int k=0;k<5;k++) u[k]=q[k]; typedef unsigned char (*P_unmap)(unsigned); P_unmap um=(P_unmap)dlsym(G_mali,"glUnmapBuffer"); if(um) um(0x8F3F); }
-                }
-            }
-            int ebo = 0, ebosz = -1, vao = 0;
-            RP(glGetIntegerv, void (*)(unsigned, int*))(0x8895, &ebo);
-            RP(glGetIntegerv, void (*)(unsigned, int*))(0x85B5, &vao);
-            if (ebo) RP(glGetBufferParameteriv, void (*)(unsigned, unsigned, int*))(0x8893, 0x8764, &ebosz);
-            fprintf(stderr, "[errchk] DrawElementsIndirect err=0x%x mode=0x%x type=0x%x prog=%u ib=%d bsz=%d off=%lu merr=0x%x ind=[%u %u %u %u %u] vao=%d ebo=%d ebosz=%d\n",
-                    er, mode, type, (unsigned)prog, ib, bs, (unsigned long)(size_t)ind, merr, u[0], u[1], u[2], u[3], u[4], vao, ebo, ebosz);
-            if (prog > 0) {
-                int ls = -1; typedef void (*P_gpi)(unsigned, unsigned, int*);
-                P_gpi gpi = (P_gpi)dlsym(G_mali, "glGetProgramiv");
-                if (gpi) gpi((unsigned)prog, 0x8B82, &ls);
-                char ilog[1024] = {0}; int ilen = 0;
-                typedef void (*P_gpil)(unsigned, int, int*, char*);
-                P_gpil gpil = (P_gpil)dlsym(G_mali, "glGetProgramInfoLog");
-                if (gpil) gpil((unsigned)prog, 1000, &ilen, ilog);
-                fprintf(stderr, "[errchk] prog=%d link=%d ilog=%.300s\n", prog, ls, ilog);
-            {
-                typedef void (*P_giv)(unsigned, unsigned, int*);
-                P_giv giv = (P_giv)dlsym(G_mali, "glGetIntegeri_v");
-                typedef void (*P_gbi)(unsigned, unsigned, int*);
-                if (giv) {
-                    for (int k = 0; k < 16; k++) { int v = -1; giv(0x90D3, (unsigned)k, &v); if (v > 0) fprintf(stderr, "[errchk] ssbo[%d]=%d\n", k, v); }
-                    for (int k = 0; k < 16; k++) { int v = -1; giv(0x8A28, (unsigned)k, &v); if (v > 0) fprintf(stderr, "[errchk] ubo[%d]=%d\n", k, v); }
-                }
-                for (int k = 0; k < 8; k++) {
-                    int bind = 0, s2 = 0, sarr = 0;
-                    RP(glActiveTexture, void (*)(unsigned))(0x84C0 + (unsigned)k);
-                    RP(glGetIntegerv, void (*)(unsigned, int*))(0x8069, &bind);
-                    RP(glGetIntegerv, void (*)(unsigned, int*))(0x8C1D, &sarr);
-                    if (bind || sarr) fprintf(stderr, "[errchk] tex%d 2d=%d 2darr=%d\n", k, bind, sarr);
-                }
-                RP(glActiveTexture, void (*)(unsigned))(0x84C0);
-                typedef void (*P_gfap)(unsigned, unsigned, unsigned, int*);
-                P_gfap gfap = (P_gfap)dlsym(G_mali, "glGetFramebufferAttachmentParameteriv");
-                if (gfap) {
-                    static const unsigned atts[] = {0x8CE0,0x8CE1,0x8CE2,0x8CE3,0x8CE4,0x8CE5,0x8CE6,0x8CE7,0x8D00,0x8D20,0x821A};
-                    for (unsigned ai = 0; ai < sizeof atts/sizeof atts[0]; ai++) {
-                        int ty = 0, nm = 0, lv = -1, ly = -1;
-                        gfap(0x8D40, atts[ai], 0x8CD0, &ty);
-                        if (ty == 0) continue;
-                        gfap(0x8D40, atts[ai], 0x8CD1, &nm);
-                        gfap(0x8D40, atts[ai], 0x8CD3, &lv);
-                        gfap(0x8D40, atts[ai], 0x8CD4, &ly);
-                        fprintf(stderr, "[errchk] fbo33 att=0x%x type=0x%x name=%d lv=%d layer=%d\n", atts[ai], ty, nm, lv, ly);
-                    }
-                }
-                RP(glGetError, unsigned (*)(void))();
-            }
-                typedef void (*P_gas)(unsigned, int, int*, unsigned*);
-                P_gas gas = (P_gas)dlsym(G_mali, "glGetAttachedShaders");
-                typedef void (*P_gss)(unsigned, int, int*, char*);
-                P_gss gss = (P_gss)dlsym(G_mali, "glGetShaderSource");
-                unsigned shs[8]; int nsh = 0;
-                if (gas && gss) {
-                    gas((unsigned)prog, 8, &nsh, shs);
-                    FILE* df = fopen("/data/data/com.termux/files/home/errshaders.txt", "a");
-                    for (int k = 0; k < nsh && k < 8; k++) {
-                        int sl = 0; char* buf = NULL;
-                        typedef void (*P_gsi)(unsigned, unsigned, int*);
-                        P_gsi gsi = (P_gsi)dlsym(G_mali, "glGetShaderiv");
-                        if (gsi) gsi(shs[k], 0x8B88, &sl);
-                        if (sl > 0) buf = (char*)malloc((size_t)sl + 1);
-                        else buf = (char*)malloc(512);
-                        int len = 0; if (buf) { buf[0] = 0; gss(shs[k], sl > 0 ? sl : 500, &len, buf); }
-                        if (buf) {
-                            if (df) { fprintf(df, "=== sh %u (prog %d) len=%d ===\n%s\n", shs[k], prog, len, buf); }
-                            fprintf(stderr, "[errchk]   sh[%d]=%u len=%d src=%.150s\n", k, shs[k], len, buf);
-                            free(buf);
-                        }
-                    }
-                    if (df) fclose(df);
-                }
-            }
+            fprintf(stderr, "[errchk] DrawElementsIndirect err=0x%x mode=0x%x type=0x%x prog=%u ib=%d\n",
+                    er, mode, type, (unsigned)prog, ib);
         }
     }
 }
@@ -929,6 +841,7 @@ GLC void glDispatchCompute(unsigned nx, unsigned ny, unsigned nz) {
     gl_erchk("prep-before-DispatchCompute");
     gl_errclr();
     RP(glDispatchCompute, void (*)(unsigned, unsigned, unsigned))(nx, ny, nz);
+    xs_note_gpu_write();
     if (gl_erchk_on()) {
         unsigned er = RP(glGetError, unsigned (*)(void))();
         if (er) { static int n; if (n++ < 20) fprintf(stderr, "[errchk] DispatchCompute %u %u %u err=0x%x\n", nx, ny, nz, er); }
@@ -939,6 +852,7 @@ GLC void glDispatchComputeIndirect(long ind) {
     img_prepare_draw();
     xs_bind_textures();
     RP(glDispatchComputeIndirect, void (*)(long))(ind);
+    xs_note_gpu_write();
 }
 
 GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f, unsigned ty, const void* p) {

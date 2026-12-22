@@ -13,6 +13,25 @@
  * Extra: GLX_HIDE_EXT="GL_EXT_1,GL_EXT_2" for filtering problematic extensions.
  */
 
+static void glx_fb_flush_pending(void);
+static void glx_fb_dsa_save(int* d, int* r);
+static void glx_fb_dsa_bind(unsigned draw, unsigned read);
+static void glx_fb_dsa_restore(int d, int r);
+static void glx_shadow_invalidate_gpu(unsigned id);
+static void glx_shadow_named_data(unsigned id, long sz, const void* data, unsigned usage);
+static void glx_shadow_named_sub_data(unsigned id, long off, long sz, const void* data);
+static void glx_shadow_named_storage(unsigned id, long sz, const void* data, unsigned flags);
+static void glx_shadow_named_mapped(unsigned id, int write);
+static void glx_shadow_named_unmapped(unsigned id);
+static void glx_shadow_named_invalidate(unsigned id);
+static void glx_buf_note_target(unsigned id, unsigned target);
+static void glx_buf_note_immutable(unsigned id);
+static void glx_buf_touch(unsigned id);
+static void glx_buf_fresh_reset_named(unsigned id);
+static int glx_buffer_is_immutable(unsigned id);
+static unsigned glx_bound_id_for_target(unsigned target);
+static void xs_note_gpu_write(void);
+static void xs_note_tex_bind_at(unsigned unit, unsigned target);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1117,6 +1136,7 @@ GLC const unsigned char* glGetString(unsigned name) {
 
 /* ===== D) Integer Values Query ===== */
 GLC void glGetIntegerv(unsigned pname, int* v) {
+    if (pname == 0x8CA6 || pname == 0x8CAA || pname == 0x8D40) glx_fb_flush_pending();
     if (gl_trace_on()) printf("[trace] glGetIntegerv(0x%x)\n", pname);
     int ver = emu_ver();
 
@@ -5135,6 +5155,44 @@ static void ud_apply(unsigned prog) {
             if (ud_tab[k].sh == sh[i]) ud_apply_one(prog, &ud_tab[k]);
 }
 
+static unsigned char* glx_sh_mw;
+static unsigned glx_sh_mw_cap;
+static unsigned char* glx_pr_mw;
+static unsigned glx_pr_mw_cap;
+static void glx_bitbuf_set(unsigned char** buf, unsigned* cap, unsigned id, int val) {
+    if (id >= *cap) {
+        unsigned nc = *cap ? *cap : 256;
+        while (nc <= id) nc *= 2;
+        unsigned char* nb = realloc(*buf, nc);
+        if (!nb) return;
+        memset(nb + *cap, 0, nc - *cap);
+        *buf = nb; *cap = nc;
+    }
+    if (val) (*buf)[id] = 1; else (*buf)[id] = 0;
+}
+static int glx_bitbuf_get(const unsigned char* buf, unsigned cap, unsigned id) {
+    return buf && id < cap && buf[id];
+}
+static int glx_glsl_may_write_gpu(const char* s, size_t n) {
+    if (!s) return 0;
+    /* Storage blocks without readonly can be written by the shader. */
+    for (size_t i = 0; i + 6 <= n; i++) {
+        if (memcmp(s + i, "buffer", 6) || (i && gl_idch(s[i - 1])) ||
+            (i + 6 < n && gl_idch(s[i + 6]))) continue;
+        size_t d = i, lim = i > 768 ? i - 768 : 0;
+        while (d > lim && s[d - 1] != ';' && s[d - 1] != '}') d--;
+        int readonly = 0;
+        for (size_t k = d; k + 8 <= i; k++) {
+            if (!memcmp(s + k, "readonly", 8) &&
+                (k == 0 || !gl_idch(s[k - 1])) &&
+                (k + 8 == n || !gl_idch(s[k + 8]))) { readonly = 1; break; }
+        }
+        if (!readonly) {
+            return 1;
+        }
+    }
+    return 0;
+}
 GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* len) {
     mrt_shader_reset(sh);
     size_t tot = 1;
@@ -5147,6 +5205,12 @@ GLC void glShaderSource(unsigned sh, int n, const char* const* str, const int* l
         memcpy(j + k, str[i], l); k += l;
     }
     j[k] = 0;
+    {
+        int st = 0;
+        RP(glGetShaderiv, void (*)(unsigned, unsigned, int*))(sh, 0x8B4F, &st);
+        int mw = (st && st != 0x8B31) ? glx_glsl_may_write_gpu(j, k) : 0;
+        glx_bitbuf_set(&glx_sh_mw, &glx_sh_mw_cap, sh, mw);
+    }
     if (sh < sizeof df_flag) df_flag[sh] = 0;
     if (getenv("GLX_SRC_DUMP"))
         fprintf(stderr, "[src] sh=%u n=%d len=%zu has_def=%d\n", sh, n, k,
@@ -5443,6 +5507,7 @@ static int img_fbo_atts(unsigned* out, int max) {
 static unsigned img_samp_bound_tex[64];
 static unsigned img_samp_bound_target[64];
 static void img_prepare_draw(void) {
+    glx_fb_flush_pending();
     if (!img_any) return;
     static int no_prep = -1;
     if (no_prep < 0) no_prep = dbg_env_on("GLX_NO_IMG_PREP");
@@ -5778,6 +5843,19 @@ static void cm_note_detach(unsigned prog, unsigned sh) {
         if (P->att[i] == sh) { P->att[i] = P->att[--P->n]; break; }
 }
 
+static void glx_program_link_maywrite(unsigned prog) {
+    int mw = 0;
+    cm_prog* P = cm_prog_get(prog);
+    if (P) {
+        for (int i = 0; i < P->n; i++)
+            if (glx_bitbuf_get(glx_sh_mw, glx_sh_mw_cap, P->att[i])) { mw = 1; break; }
+    }
+    glx_bitbuf_set(&glx_pr_mw, &glx_pr_mw_cap, prog, mw);
+}
+static int glx_prog_maywrite(unsigned prog) {
+    return glx_bitbuf_get(glx_pr_mw, glx_pr_mw_cap, prog);
+}
+
 static void cm_prepare(unsigned prog) {
     cm_restore(prog);
     cm_prog* P = cm_prog_get(prog);
@@ -5798,7 +5876,10 @@ static void cm_prepare(unsigned prog) {
     }
 }
 
+static void xb_forget(unsigned p);
 GLC void glDeleteProgram(unsigned p) {
+    xb_forget(p);
+    glx_bitbuf_set(&glx_pr_mw, &glx_pr_mw_cap, p, 0);
     if (p < sizeof ud_done) ud_done[p] = 0;
     cm_program_deleted(p);
     mrt_program_deleted(p);
@@ -6313,10 +6394,16 @@ static void cb_fill(unsigned target, unsigned ifmt, long off, long size,
 GLC void glClearBufferSubData(unsigned target, unsigned ifmt, long off, long size,
                               unsigned fmt, unsigned type, const void* data) {
     cb_fill(target, ifmt, off, size, fmt, type, data, 0);
+    unsigned id = glx_bound_id_for_target(target);
+    if (id) glx_shadow_named_invalidate(id);
+    xs_note_gpu_write();
 }
 
 GLC void glClearBufferData(unsigned target, unsigned ifmt, unsigned fmt, unsigned type, const void* data) {
     cb_fill(target, ifmt, 0, 0, fmt, type, data, 1);
+    unsigned id = glx_bound_id_for_target(target);
+    if (id) glx_shadow_named_invalidate(id);
+    xs_note_gpu_write();
 }
 
 /* ===== H) Desktop 3.3 timer queries mapped to EXT_disjoint_timer_query ===== */
@@ -6401,6 +6488,7 @@ extern unsigned shim_x11_default_fbo(void);
 
 GLC void glGetFramebufferAttachmentParameteriv(unsigned target, unsigned att,
                                                unsigned pname, int* v) {
+    glx_fb_flush_pending();
     int fb = 0;
     unsigned bq = (target == 0x8CA8) ? 0x8CAA : 0x8CA6;
     RP(glGetIntegerv, F_geti)(bq, &fb);
@@ -6525,8 +6613,10 @@ GLC void glBindSamplers(unsigned first, int count, const unsigned* s) {
 
 GLC void glBindVertexBuffers(unsigned first, int count, const unsigned* b,
                              const long* off, const int* stride) {
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < count; i++) {
+        if (b && b[i]) glx_buf_note_target(b[i], 0x8892);
         RP(glBindVertexBuffer, M_bvb)(first + (unsigned)i, b ? b[i] : 0, b ? off[i] : 0, b ? stride[i] : 0);
+    }
 }
 
 static int tv_dbg_bindt_n;
@@ -6551,6 +6641,7 @@ GLC void glBindTextures(unsigned first, int count, const unsigned* textures) {
             cur = unit;
         }
         RP(glBindTexture, M_bt)(tgt, tex);
+        xs_note_tex_bind_at((unsigned)(first + i), tgt);
         if (tex) tv_apply_levels(tgt, orig, base, maxl);
     }
     if (cur != old) RP(glActiveTexture, M_at)(old);
@@ -6641,6 +6732,7 @@ GLC void glBeginTransformFeedback(unsigned mode) {
 GLC void glEndTransformFeedback(void) {
     RP(glEndTransformFeedback, void (*)(void))();
     if (tfo_cur < TFO_MAX && tfo_q[tfo_cur]) RP(glEndQuery, N_eq)(0x8C88);
+    xs_note_gpu_write();
 }
 
 GLC void glDrawTransformFeedback(unsigned mode, unsigned id) {
@@ -6690,12 +6782,449 @@ typedef void (*P_deibv0)(unsigned, int, unsigned, const void*, int, int);
 typedef int  (*XB_gul)(unsigned, const char*);
 typedef void (*XB_u1i)(int, int);
 
-static void xb_set(const char* name, int v) {
-    int p = 0;
-    RP(glGetIntegerv, F_geti)(0x8B8D, &p);              /* CURRENT_PROGRAM */
-    if (!p) return;
-    int loc = RP(glGetUniformLocation, XB_gul)((unsigned)p, name);
+/* Cache xl_BaseInstance / xl_BaseVertex uniform locations per program.
+ * Uniform values are emitted only when needed and restored to 0 after each
+ * draw, so no cross-context value cache is required. */
+#define XB_CACHE_N 65536
+static int xb_loc[XB_CACHE_N][2];
+static unsigned char xb_done[XB_CACHE_N]; /* bit0=instance, bit1=vertex */
+static int xb_slot(const char* name) {
+    return (name[7] == 'I' || name[7] == 'i') ? 0 : 1;
+}
+static void xb_forget(unsigned p) {
+    if (p < XB_CACHE_N) xb_done[p] = 0;
+}
+static int xb_loc_for(unsigned p, const char* name) {
+    if (!p) return -1;
+    int k = xb_slot(name);
+    if (p < XB_CACHE_N) {
+        unsigned char bit = (unsigned char)(1u << k);
+        if (!(xb_done[p] & bit)) {
+            xb_loc[p][k] = RP(glGetUniformLocation, XB_gul)(p, name);
+            xb_done[p] |= bit;
+        }
+        return xb_loc[p][k];
+    }
+    return RP(glGetUniformLocation, XB_gul)(p, name);
+}
+static int xb_cur_loc(const char* name) { return xb_loc_for(glx_cur_prog, name); }
+static void xb_set_loc(int loc, int v) {
     if (loc >= 0) RP(glUniform1i, XB_u1i)(loc, v);
+}
+static void xb_set(const char* name, int v) {
+    xb_set_loc(xb_cur_loc(name), v);
+}
+
+/* ---- CPU shadow of small buffer uploads, used to decode indirect draws
+ * without glMapBufferRange (which forces a writable COW instance / driver
+ * flush on Mali for every indirect draw). ---- */
+#define GLX_BSH_SLOT 2048
+#define GLX_BSH_MAXSZ 65536u
+typedef struct {
+    unsigned id, size, cap;
+    unsigned gl_size, gl_usage;
+    unsigned char* data;
+    unsigned char valid;
+    unsigned char has_meta;
+    unsigned char immutable;
+    unsigned char mapped;
+} glx_bsh_ent;
+static glx_bsh_ent glx_bsh[GLX_BSH_SLOT];
+static unsigned glx_bsh_used;
+static glx_bsh_ent* glx_bsh_get(unsigned id) {
+    if (!id) return NULL;
+    unsigned h = (id * 2654435761u) & (GLX_BSH_SLOT - 1);
+    for (unsigned i = 0; i < GLX_BSH_SLOT; i++) {
+        glx_bsh_ent* e = &glx_bsh[(h + i) & (GLX_BSH_SLOT - 1)];
+        if (e->id == id) return e;
+        if (!e->id) return NULL;
+    }
+    return NULL;
+}
+static glx_bsh_ent* glx_bsh_alloc(unsigned id) {
+    unsigned h = (id * 2654435761u) & (GLX_BSH_SLOT - 1);
+    int tomb = -1;
+    for (unsigned i = 0; i < GLX_BSH_SLOT; i++) {
+        unsigned k = (h + i) & (GLX_BSH_SLOT - 1);
+        glx_bsh_ent* e = &glx_bsh[k];
+        if (e->id == id) return e;
+        if (e->id == 0xffffffffu && tomb < 0) tomb = (int)k;
+        if (!e->id) {
+            if (tomb >= 0) e = &glx_bsh[tomb];
+            else if (glx_bsh_used >= GLX_BSH_SLOT * 3 / 4) return NULL;
+            else glx_bsh_used++;
+            memset(e, 0, sizeof *e);
+            e->id = id;
+            return e;
+        }
+    }
+    return NULL;
+}
+static unsigned glx_buf_binding_pname(unsigned target) {
+    switch (target) {
+    case 0x8892: return 0x8894; /* ARRAY_BUFFER */
+    case 0x8893: return 0x8895; /* ELEMENT_ARRAY_BUFFER */
+    case 0x88EB: return 0x88ED; /* PIXEL_PACK_BUFFER */
+    case 0x88EC: return 0x88EF; /* PIXEL_UNPACK_BUFFER */
+    case 0x8C8E: return 0x8C8F; /* TRANSFORM_FEEDBACK_BUFFER */
+    case 0x8A11: return 0x8A28; /* UNIFORM_BUFFER */
+    case 0x8C2A: return 0x8C2B; /* TEXTURE_BUFFER */
+    case 0x8F36: return 0x8F36; /* COPY_READ_BUFFER */
+    case 0x8F37: return 0x8F37; /* COPY_WRITE_BUFFER */
+    case 0x8F3F: return 0x8F43; /* DRAW_INDIRECT_BUFFER */
+    case 0x92C0: return 0x92C1; /* ATOMIC_COUNTER_BUFFER */
+    case 0x90EE: return 0x90EF; /* DISPATCH_INDIRECT_BUFFER */
+    case 0x90D2: return 0x90D3; /* SHADER_STORAGE_BUFFER */
+    default: return 0;
+    }
+}
+
+/* ---- recycle small SHADER_STORAGE_BUFFER objects ----
+ * Blender recreates per-frame overlay storage buffers (typically 512 bytes)
+ * and deletes the previous frame's set. Keeping the driver buffer objects
+ * alive under a pooled name lets cached TEXTURE_BUFFER attachments stay valid.
+ * GL object lifetime rules are preserved conservatively:
+ *   - only buffers created/uploaded as SSBOs, used by a single context and
+ *     never bound to vertex/index/UBO/TF/atomic/... targets are pooled;
+ *   - deleted names are unbound from all tracked current-context points and
+ *     shadow metadata is dropped;
+ *   - a recycled name has fresh-object size/usage behavior lazily restored
+ *     before any query/map/subdata (glBufferData replaces the store anyway). */
+extern unsigned glx_param_buf;
+#define GLX_BPOOL_LIMIT 65536u
+#define GLX_BPOOL_MAX 2048
+static unsigned char glx_bpool_mark[GLX_BPOOL_LIMIT / 8];
+static unsigned char glx_bpool_freeb[GLX_BPOOL_LIMIT / 8];
+static unsigned char glx_bpool_no[GLX_BPOOL_LIMIT / 8];
+static unsigned char glx_bpool_fresh[GLX_BPOOL_LIMIT / 8];
+static unsigned char glx_bpool_unbound[GLX_BPOOL_LIMIT / 8];
+static unsigned glx_bpool_owner[GLX_BPOOL_LIMIT];
+static unsigned glx_bpool_fresh_n;
+static unsigned glx_bpool_free[GLX_BPOOL_MAX];
+static int glx_bpool_nfree;
+static void (*glx_real_gen_buffers)(int, unsigned*);
+static int glx_bpool_is(unsigned id, const unsigned char* bits) {
+    return id < GLX_BPOOL_LIMIT && (bits[id >> 3] & (1u << (id & 7)));
+}
+static void glx_bpool_set(unsigned id, unsigned char* bits, int on) {
+    if (id >= GLX_BPOOL_LIMIT) return;
+    if (on) bits[id >> 3] |= (unsigned char)(1u << (id & 7));
+    else bits[id >> 3] &= (unsigned char)~(1u << (id & 7));
+}
+static unsigned glx_ctx_owner(void) {
+    return T_glx.ctx ? T_glx.ctx->shim_id : 1u;
+}
+static void glx_buf_touch(unsigned id) {
+    if (!id || id >= GLX_BPOOL_LIMIT) return;
+    if (glx_bpool_is(id, glx_bpool_unbound)) glx_bpool_set(id, glx_bpool_unbound, 0);
+    unsigned c = glx_ctx_owner();
+    if (!glx_bpool_owner[id]) glx_bpool_owner[id] = c;
+    else if (glx_bpool_owner[id] != c) glx_bpool_set(id, glx_bpool_no, 1);
+}
+static void glx_buf_note_target(unsigned id, unsigned target) {
+    if (!id || id >= GLX_BPOOL_LIMIT) return;
+    glx_buf_touch(id);
+    if (target != 0x90D2 && target != 0x8F3F)   /* only SSBO / indirect-draw use */
+        glx_bpool_set(id, glx_bpool_no, 1);
+}
+static void glx_buf_note_immutable(unsigned id) {
+    if (!id || id >= GLX_BPOOL_LIMIT) return;
+    glx_buf_touch(id);
+    glx_bpool_set(id, glx_bpool_no, 1);
+}
+static void glx_buf_fresh_clear(unsigned id) {
+    if (id < GLX_BPOOL_LIMIT && glx_bpool_is(id, glx_bpool_fresh)) {
+        glx_bpool_set(id, glx_bpool_fresh, 0);
+        if (glx_bpool_fresh_n) glx_bpool_fresh_n--;
+    }
+}
+static void glx_ssbo_buf_mark(unsigned id) {
+    if (id && id < GLX_BPOOL_LIMIT && !glx_bpool_is(id, glx_bpool_mark)) {
+        glx_bpool_set(id, glx_bpool_mark, 1);
+        glx_buf_touch(id);
+    }
+}
+static void glx_shadow_buffers_deleted(int n, const unsigned* ids);
+
+static unsigned glx_cur_ssbo_bound;
+static unsigned glx_cur_draw_indirect_bound;
+static unsigned glx_cur_array_bound;
+static unsigned glx_shadow_bound_id(unsigned target) {
+    if (target == 0x90D2) return glx_cur_ssbo_bound;          /* SHADER_STORAGE_BUFFER */
+    if (target == 0x8892) return glx_cur_array_bound;         /* ARRAY_BUFFER */
+    if (target == 0x8F3F) return glx_cur_draw_indirect_bound; /* DRAW_INDIRECT_BUFFER */
+    return 0;
+}
+static int glx_shadow_buffer_data_id(unsigned id, long sz, const void* data, unsigned usage, int allow_skip) {
+    if (!id) return 0;
+    glx_bsh_ent* e = glx_bsh_alloc(id);
+    if (!e) return 0;
+    if (e->immutable) return 0;         /* GL errors; do not touch metadata */
+    int skip = allow_skip && (data == NULL && sz > 0 && !e->mapped &&
+                e->has_meta && e->gl_size == (unsigned)sz && e->gl_usage == usage);
+    e->gl_size = sz > 0 ? (unsigned)sz : 0;
+    e->gl_usage = usage;
+    e->has_meta = 1;
+    e->valid = 0; e->size = 0;
+    if (sz <= 0 || (unsigned long)sz > GLX_BSH_MAXSZ) return skip;
+    unsigned nsz = (unsigned)sz;
+    if (e->cap < nsz) {
+        unsigned char* nd = realloc(e->data, nsz);
+        if (!nd) return skip;
+        e->data = nd; e->cap = nsz;
+    }
+    if (data) memcpy(e->data, data, nsz);
+    else memset(e->data, 0, nsz);   /* data==NULL: contents are undefined */
+    e->size = nsz; e->valid = 1;
+    return skip;
+}
+/* Returns 1 when the driver glBufferData call can be skipped because the
+ * buffer already has an identical data store size/usage and the GL contents
+ * are undefined (Mesa bufferobj_data() behavior). */
+static int glx_shadow_buffer_data(unsigned target, long sz, const void* data, unsigned usage) {
+    unsigned id = glx_shadow_bound_id(target);
+    if (!id) return 0;
+    glx_buf_touch(id);
+    glx_buf_note_target(id, target);
+    glx_buf_fresh_clear(id);
+    return glx_shadow_buffer_data_id(id, sz, data, usage, 1);
+}
+static void glx_shadow_buffer_sub_data_id(unsigned id, long off, long sz, const void* data) {
+    if (!id) return;
+    glx_buf_touch(id);
+    if (!data || off < 0 || sz <= 0) return;
+    glx_bsh_ent* e = glx_bsh_get(id);
+    if (!e || !e->valid) return;
+    if ((unsigned long)off + (unsigned long)sz > e->size) { e->valid = 0; return; }
+    memcpy(e->data + off, data, (size_t)sz);
+}
+static void glx_shadow_buffer_sub_data(unsigned target, long off, long sz, const void* data) {
+    unsigned id = glx_shadow_bound_id(target);
+    if (!id) return;
+    glx_shadow_buffer_sub_data_id(id, off, sz, data);
+}
+static void glx_shadow_buffer_mapped_id(unsigned id, int write) {
+    if (!id) return;
+    glx_buf_touch(id);
+    glx_bsh_ent* e = glx_bsh_get(id);
+    if (!e) return;
+    e->mapped++;
+    if (write) e->valid = 0;
+}
+static void glx_shadow_buffer_mapped(unsigned target, int write) {
+    unsigned id = glx_shadow_bound_id(target);
+    if (!id) return;
+    glx_shadow_buffer_mapped_id(id, write);
+}
+static void glx_shadow_buffer_unmapped_id(unsigned id) {
+    if (!id) return;
+    glx_bsh_ent* e = glx_bsh_get(id);
+    if (e && e->mapped) e->mapped--;
+}
+static void glx_shadow_buffer_unmapped(unsigned target) {
+    unsigned id = glx_shadow_bound_id(target);
+    if (!id) return;
+    glx_shadow_buffer_unmapped_id(id);
+}
+static void glx_shadow_named_data(unsigned id, long sz, const void* data, unsigned usage) {
+    glx_buf_touch(id);
+    glx_buf_fresh_clear(id);
+    glx_shadow_buffer_data_id(id, sz, data, usage, 0);
+}
+static void glx_shadow_named_sub_data(unsigned id, long off, long sz, const void* data) {
+    glx_shadow_buffer_sub_data_id(id, off, sz, data);
+}
+static void glx_shadow_named_storage(unsigned id, long sz, const void* data, unsigned flags) {
+    (void)flags;
+    glx_buf_touch(id);
+    glx_buf_note_immutable(id);
+    glx_buf_fresh_clear(id);
+    glx_bsh_ent* e = glx_bsh_alloc(id);
+    if (!e) return;
+    e->immutable = 1;
+    e->gl_size = sz > 0 ? (unsigned)sz : 0;
+    e->gl_usage = 0;
+    e->has_meta = 1;
+    e->valid = 0; e->size = 0;
+    if (data && sz > 0 && (unsigned long)sz <= GLX_BSH_MAXSZ) {
+        unsigned nsz = (unsigned)sz;
+        if (e->cap < nsz) {
+            unsigned char* nd = realloc(e->data, nsz);
+            if (nd) { e->data = nd; e->cap = nsz; }
+        }
+        if (e->cap >= nsz && e->data) {
+            memcpy(e->data, data, nsz);
+            e->size = nsz; e->valid = 1;
+        }
+    }
+}
+static void glx_shadow_named_mapped(unsigned id, int write) {
+    glx_shadow_buffer_mapped_id(id, write);
+}
+static void glx_shadow_named_unmapped(unsigned id) {
+    glx_shadow_buffer_unmapped_id(id);
+}
+static void glx_shadow_named_invalidate(unsigned id) {
+    if (!id) return;
+    glx_buf_touch(id);
+    glx_bsh_ent* e = glx_bsh_get(id);
+    if (e) e->valid = 0;
+}
+static void glx_shadow_buffers_deleted(int n, const unsigned* ids) {
+    if (!glx_bsh_used) return;
+    for (int i = 0; i < n; i++) {
+        glx_bsh_ent* e = glx_bsh_get(ids[i]);
+        if (!e) continue;
+        e->valid = 0; e->size = 0;
+        e->gl_size = 0; e->gl_usage = 0;
+        e->has_meta = 0; e->immutable = 0; e->mapped = 0;
+        free(e->data); e->data = NULL; e->cap = 0;
+        e->id = 0xffffffffu; /* tombstone */
+        if (glx_bsh_used) glx_bsh_used--;
+    }
+}
+static int glx_shadow_read(unsigned buf, long off, void* out, size_t len) {
+    glx_bsh_ent* e = glx_bsh_get(buf);
+    if (!e || !e->valid || off < 0) return 0;
+    if ((unsigned long)off + len > e->size) return 0;
+    memcpy(out, e->data + off, len);
+    return 1;
+}
+static void glx_shadow_invalidate_gpu(unsigned id) {
+    glx_bsh_ent* e = id ? glx_bsh_get(id) : NULL;
+    if (e) e->valid = 0;
+}
+static int glx_buffer_is_immutable(unsigned id) {
+    glx_bsh_ent* e = id ? glx_bsh_get(id) : NULL;
+    return e && e->immutable;
+}
+
+/* Reset a recycled pooled buffer to an empty data store.  Used only when an
+ * application observes the fresh object before glBufferData replaces it. */
+static void glx_bpool_raw_reset(unsigned id, unsigned target, int id_bound) {
+    typedef void (*P_bd)(unsigned, long, const void*, unsigned);
+    typedef void (*P_bb)(unsigned, unsigned);
+    typedef void (*P_gi)(unsigned, int*);
+    static P_bd raw_bd; static P_bb raw_bind; static P_gi raw_gi;
+    if (!raw_bd) {
+        raw_bd = (P_bd)dlsym(G_mali, "glBufferData");
+        raw_bind = (P_bb)dlsym(G_mali, "glBindBuffer");
+        raw_gi = (P_gi)dlsym(G_mali, "glGetIntegerv");
+    }
+    if (!raw_bd) return;
+    if (id_bound && target) { raw_bd(target, 0, NULL, 0x88E0); return; }
+    if (!raw_bind || !raw_gi) return;
+    int prev = 0;
+    raw_gi(0x8F36, &prev);
+    raw_bind(0x8F36, id);
+    raw_bd(0x8F36, 0, NULL, 0x88E0);
+    raw_bind(0x8F36, (unsigned)prev);
+}
+static void glx_buf_fresh_reset_named(unsigned id) {
+    if (!id || id >= GLX_BPOOL_LIMIT || !glx_bpool_is(id, glx_bpool_fresh)) return;
+    glx_buf_fresh_clear(id);
+    glx_bpool_raw_reset(id, 0, 0);
+    glx_shadow_buffers_deleted(1, &id);
+}
+static void glx_gen_buffers_hook(int n, unsigned* ids) {
+    if (n <= 0 || !ids) return;
+    for (int i = 0; i < n; i++) {
+        if (glx_bpool_nfree > 0) {
+            unsigned id = glx_bpool_free[--glx_bpool_nfree];
+            glx_bpool_set(id, glx_bpool_freeb, 0);
+            glx_bpool_set(id, glx_bpool_mark, 0);
+            glx_bpool_set(id, glx_bpool_no, 0);
+            glx_bpool_owner[id] = 0;
+            glx_bpool_set(id, glx_bpool_fresh, 1);
+            glx_bpool_set(id, glx_bpool_unbound, 1);
+            glx_bpool_fresh_n++;
+            glx_shadow_buffers_deleted(1, &id);
+            ids[i] = id;
+        } else if (glx_real_gen_buffers) {
+            glx_real_gen_buffers(1, &ids[i]);
+        } else ids[i] = 0;
+    }
+}
+/* Returns 1 if the id was kept in the recycle pool (caller must skip real delete). */
+static int glx_bpool_retire(unsigned id) {
+    if (!id || id >= GLX_BPOOL_LIMIT || !glx_bpool_is(id, glx_bpool_mark)) return 0;
+    if (glx_bpool_is(id, glx_bpool_freeb)) return 1;   /* already pooled */
+    if (glx_bpool_is(id, glx_bpool_no) ||
+        glx_bpool_owner[id] != glx_ctx_owner() ||
+        glx_bpool_is(id, glx_bpool_fresh)) {
+        return 0;
+    }
+    if (glx_bpool_nfree >= GLX_BPOOL_MAX) return 0;
+    glx_bpool_set(id, glx_bpool_freeb, 1);
+    glx_bpool_free[glx_bpool_nfree++] = id;
+    return 1;
+}
+static void glx_bpool_drop_state(unsigned id) {
+    if (id >= GLX_BPOOL_LIMIT) return;
+    glx_buf_fresh_clear(id);
+    glx_bpool_set(id, glx_bpool_mark, 0);
+    glx_bpool_set(id, glx_bpool_no, 0);
+    glx_bpool_set(id, glx_bpool_unbound, 0);
+    glx_bpool_owner[id] = 0;
+}
+/* Pooled/deleted names and freshly generated names are not live buffer
+ * objects until the application first binds/uses them (Mesa DummyBufferObject). */
+static int glx_buf_name_hidden(unsigned id) {
+    if (id >= GLX_BPOOL_LIMIT) return 0;
+    return glx_bpool_is(id, glx_bpool_freeb) || glx_bpool_is(id, glx_bpool_unbound);
+}
+#define GLX_BIND_SLOTS 16
+static unsigned glx_bind_tgt[GLX_BIND_SLOTS], glx_bind_buf[GLX_BIND_SLOTS];
+static unsigned char glx_bind_ok[GLX_BIND_SLOTS];
+static int glx_bind_slot(unsigned target) {
+    switch (target) {
+    case 0x8892: return 0;  /* ARRAY_BUFFER (context state; element is per-VAO) */
+    case 0x88EB: return 1;  /* PIXEL_PACK_BUFFER */
+    case 0x88EC: return 2;  /* PIXEL_UNPACK_BUFFER */
+    case 0x8C8E: return 3;  /* TRANSFORM_FEEDBACK_BUFFER */
+    case 0x8A11: return 4;  /* UNIFORM_BUFFER */
+    case 0x8C2A: return 5;  /* TEXTURE_BUFFER */
+    case 0x8F36: return 6;  /* COPY_READ_BUFFER */
+    case 0x8F37: return 7;  /* COPY_WRITE_BUFFER */
+    case 0x8F3F: return 8;  /* DRAW_INDIRECT_BUFFER */
+    case 0x92C0: return 9;  /* ATOMIC_COUNTER_BUFFER */
+    case 0x90EE: return 10; /* DISPATCH_INDIRECT_BUFFER */
+    case 0x90D2: return 11; /* SHADER_STORAGE_BUFFER */
+    default: return -1;
+    }
+}
+static unsigned glx_bound_id_for_target(unsigned target) {
+    if (target == 0x90D2) return glx_cur_ssbo_bound;
+    if (target == 0x8892) return glx_cur_array_bound;
+    if (target == 0x8F3F) return glx_cur_draw_indirect_bound;
+    int sl = glx_bind_slot(target);
+    if (sl >= 0 && glx_bind_ok[sl] && glx_bind_tgt[sl] == target)
+        return glx_bind_buf[sl];
+    return 0;
+}
+static void glx_fresh_reset_bound(unsigned target) {
+    if (!glx_bpool_fresh_n) return;
+    if (target == 0x8F36 || target == 0x8F37) return; /* DSA temp binds bypass cache */
+    unsigned id = glx_bound_id_for_target(target);
+    if (!id || id >= GLX_BPOOL_LIMIT || !glx_bpool_is(id, glx_bpool_fresh)) return;
+    glx_buf_fresh_clear(id);
+    glx_bpool_raw_reset(id, target, 1);
+    glx_shadow_buffers_deleted(1, &id);
+}
+static void glx_bind_forget(unsigned id) {
+    if (!id) return;
+    for (int i = 0; i < GLX_BIND_SLOTS; i++) {
+        if (!glx_bind_ok[i] || glx_bind_buf[i] != id) continue;
+        RP(glBindBuffer, void (*)(unsigned, unsigned))(glx_bind_tgt[i], 0);
+        glx_bind_buf[i] = 0; glx_bind_ok[i] = 0;
+    }
+}
+static void glx_buf_deleted_notify(unsigned id) {
+    if (id && glx_cur_ssbo_bound == id) glx_cur_ssbo_bound = 0;
+    if (id && glx_cur_draw_indirect_bound == id) glx_cur_draw_indirect_bound = 0;
+    if (id && glx_cur_array_bound == id) glx_cur_array_bound = 0;
+    if (id && glx_param_buf == id) glx_param_buf = 0;
+    glx_bind_forget(id);
 }
 
 typedef struct { int n; unsigned idx[16], buf[16]; long long off[16]; int st[16]; } bi_sv;
@@ -6732,14 +7261,41 @@ static int ind_get_bi_bv(int elements, const void* ind, unsigned* bi, unsigned* 
     if (!ind) return 0;
     int n = elements ? 5 : 4;
     unsigned cmd[5] = {0,0,0,0,0};
-    int ib = 0;
-    RP(glGetIntegerv, F_geti)(0x8F43, &ib);              /* DRAW_INDIRECT_BUFFER_BINDING */
+    int ib = (int)glx_cur_draw_indirect_bound;           /* tracked DRAW_INDIRECT_BUFFER binding */
     if (ib) {
+        if (glx_shadow_read((unsigned)ib, (long)(uintptr_t)ind, cmd, (size_t)n * 4)) {
+            if (bi) *bi = elements ? cmd[4] : cmd[3];
+            if (bv) *bv = elements ? cmd[3] : 0;
+            return 1;
+        }
+        glx_bsh_ent* ent = glx_bsh_get((unsigned)ib);
         int cb = 0;
         RP(glGetIntegerv, F_geti)(0x8F36, &cb);          /* COPY_READ_BUFFER */
         RP(glBindBuffer, F_uiui)(0x8F36, (unsigned)ib);
-        const void* p = RP(glMapBufferRange, F_mapr)(0x8F36, (long)(uintptr_t)ind,
-                                                      (long)n * 4, 0x0001);
+        const void* p = NULL;
+        if (ent && ent->gl_size > 0 && ent->gl_size <= GLX_BSH_MAXSZ) {
+            if (ent->cap < ent->gl_size) {
+                unsigned char* nd = realloc(ent->data, ent->gl_size);
+                if (nd) { ent->data = nd; ent->cap = ent->gl_size; }
+            }
+            if (ent->data && ent->cap >= ent->gl_size) {
+                p = RP(glMapBufferRange, F_mapr)(0x8F36, 0, (long)ent->gl_size, 0x0001);
+                if (p) {
+                    memcpy(ent->data, p, ent->gl_size);
+                    RP(glUnmapBuffer, F_unmap)(0x8F36);
+                    ent->size = ent->gl_size;
+                    ent->valid = 1;
+                }
+            }
+        }
+        if (ent && ent->valid && glx_shadow_read((unsigned)ib, (long)(uintptr_t)ind, cmd, (size_t)n * 4)) {
+            RP(glBindBuffer, F_uiui)(0x8F36, (unsigned)cb);
+            if (bi) *bi = elements ? cmd[4] : cmd[3];
+            if (bv) *bv = elements ? cmd[3] : 0;
+            return 1;
+        }
+        p = RP(glMapBufferRange, F_mapr)(0x8F36, (long)(uintptr_t)ind,
+                                          (long)n * 4, 0x0001);
         if (p) {
             memcpy(cmd, p, (size_t)n * 4);
             RP(glUnmapBuffer, F_unmap)(0x8F36);
@@ -6770,13 +7326,15 @@ GLC void glDrawArraysInstancedBaseInstance(unsigned mode, int first, int count, 
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
-    bi_sv s; bi_shift(bi, &s);
-    xb_set("xl_BaseInstance", (int)bi);
+    int loc_bi = bi ? xb_cur_loc("xl_BaseInstance") : -1;
+    bi_sv s; s.n = 0;
+    if (bi) bi_shift(bi, &s);
+    if (loc_bi >= 0) xb_set_loc(loc_bi, (int)bi);
     RP(glDrawArraysInstanced, P_dai0)(mode, first, count, inst);
     { mrt_draw_call dc = { 2, mode, first, count, inst, 0, 0, NULL }; mrt_extra_draw(&dc); }
     dx_drawdbg_post();
-    xb_set("xl_BaseInstance", 0);
-    bi_restore(&s);
+    if (loc_bi >= 0) xb_set_loc(loc_bi, 0);
+    if (bi) bi_restore(&s);
 }
 
 GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
@@ -6786,12 +7344,14 @@ GLC void glDrawElementsInstancedBaseInstance(unsigned mode, int count, unsigned 
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
-    bi_sv s; bi_shift(bi, &s);
-    xb_set("xl_BaseInstance", (int)bi);
+    int loc_bi = bi ? xb_cur_loc("xl_BaseInstance") : -1;
+    bi_sv s; s.n = 0;
+    if (bi) bi_shift(bi, &s);
+    if (loc_bi >= 0) xb_set_loc(loc_bi, (int)bi);
     RP(glDrawElementsInstanced, P_dei0)(mode, count, type, idx, inst);
     { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
-    xb_set("xl_BaseInstance", 0);
-    bi_restore(&s);
+    if (loc_bi >= 0) xb_set_loc(loc_bi, 0);
+    if (bi) bi_restore(&s);
 }
 GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count, unsigned type, const void* idx,
                                                        int inst, int bv, unsigned bi) {
@@ -6799,19 +7359,23 @@ GLC void glDrawElementsInstancedBaseVertexBaseInstance(unsigned mode, int count,
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
-    bi_sv s; bi_shift(bi, &s);
-    xb_set("xl_BaseInstance", (int)bi);
-    xb_set("xl_BaseVertex", bv);
+    int loc_bi = bi ? xb_cur_loc("xl_BaseInstance") : -1;
+    int loc_bv = bv ? xb_cur_loc("xl_BaseVertex") : -1;
+    bi_sv s; s.n = 0;
+    if (bi) bi_shift(bi, &s);
+    if (loc_bi >= 0) xb_set_loc(loc_bi, (int)bi);
+    if (loc_bv >= 0) xb_set_loc(loc_bv, bv);
     RP(glDrawElementsInstancedBaseVertex, P_deibv0)(mode, count, type, idx, inst, bv);
     { mrt_draw_call dc = { 5, mode, 0, count, inst, bv, type, idx }; mrt_extra_draw(&dc); }
-    xb_set("xl_BaseVertex", 0);
-    xb_set("xl_BaseInstance", 0);
-    bi_restore(&s);
+    if (loc_bv >= 0) xb_set_loc(loc_bv, 0);
+    if (loc_bi >= 0) xb_set_loc(loc_bi, 0);
+    if (bi) bi_restore(&s);
 }
 
 typedef void (*F_drawbufs)(int, const unsigned*);
 
 GLC void glDrawBuffers(int n, const unsigned* b) {
+    glx_fb_flush_pending();
     int fb = 0, mx = 4;
     RP(glGetIntegerv, F_geti)(0x8CA6, &fb);
     RP(glGetIntegerv, F_geti)(0x8824, &mx);
@@ -6843,7 +7407,17 @@ typedef void (*G46_fbl)(unsigned, unsigned, unsigned, int, int);
 unsigned glx_param_buf;
 
 GLC void glBindBuffer(unsigned target, unsigned buf) {
-    if (target == 0x80EE) { glx_param_buf = buf; return; }      /* GL_PARAMETER_BUFFER */
+    if (target == 0x80EE) { glx_param_buf = buf; if (buf) glx_buf_touch(buf); return; } /* GL_PARAMETER_BUFFER */
+    if (target == 0x90D2) glx_cur_ssbo_bound = buf;             /* SHADER_STORAGE_BUFFER */
+    else if (target == 0x8F3F) glx_cur_draw_indirect_bound = buf; /* DRAW_INDIRECT_BUFFER */
+    else if (target == 0x8892) glx_cur_array_bound = buf;       /* ARRAY_BUFFER */
+    if (buf) glx_buf_note_target(buf, target);
+    int sl = glx_bind_slot(target);
+    if (sl >= 0) {
+        if (glx_bind_ok[sl] && glx_bind_tgt[sl] == target && glx_bind_buf[sl] == buf)
+            return;                                              /* redundant bind (Mesa bufferobj) */
+        glx_bind_ok[sl] = 1; glx_bind_tgt[sl] = target; glx_bind_buf[sl] = buf;
+    }
     RP(glBindBuffer, G46_bb)(target, buf);
 }
 
@@ -7667,19 +8241,26 @@ static void xs_vp_end(xs_vp_plan* P) {
                        (int)xs_vp_state[0][2], (int)xs_vp_state[0][3]);
 }
 
+static void xs_draw_note_writes(void) {
+    img_prog* P = img_prog_at(glx_cur_prog, 0);
+    if ((P && P->n) || glx_prog_maywrite(glx_cur_prog)) xs_note_gpu_write();
+}
+
 #define XS_DRAW_HOOK(name, id, proto, params, args) \
     static proto xs_vp_orig_##name; \
     static void xs_vp_hook_##name params { \
+        glx_fb_flush_pending(); \
         if (shim_p_on()) { shim_p_draw++; shim_p_draw_t[id]++; } \
         xs_vp_plan P; \
         int np = xs_vp_begin(&P); \
-        if (np == 0) { xs_vp_orig_##name args; return; } \
+        if (np == 0) { xs_vp_orig_##name args; xs_draw_note_writes(); return; } \
         if (np < 0) { xs_vp_end(&P); return; } \
         for (int i = 0; i < np; i++) { \
             xs_vp_apply(&P, i); \
             xs_vp_orig_##name args; \
         } \
         xs_vp_end(&P); \
+        xs_draw_note_writes(); \
     }
 
 typedef void (*XS_da_t)(unsigned, int, int);
@@ -8006,6 +8587,152 @@ GLC void glClientActiveTextureARB(unsigned texture) {
 
 GLC void glGetProgramivARB(unsigned target, unsigned pname, int* params) {
     if (params) *params = 0;
+}
+
+/* ---- Per-GL-context shim state (Mesa st_context/bufferobj analogue) ----
+ * GLX/EGL contexts retain independent GL binding and cached state.  The shim
+ * saves/restores the state that is cached on the GLES side around context
+ * switches, mirroring Mesa's per-context structs rather than global caches. */
+typedef struct {
+    unsigned cur_prog;
+    unsigned ssbo_bound, draw_indirect_bound, array_bound, param_buf;
+    unsigned xs_cur_buf[16];
+    long xs_cur_off[16], xs_cur_sz[16];
+    unsigned xs_slot_cur_tex[16];
+    unsigned xs_active_tex;
+    int xs_state_inited;
+    unsigned xs_cur_slot_mask;
+    int xs_cur_has_ssbo;
+    img_bind_state img_shadow[64];
+    img_bind_state img_mirrored[64];
+    unsigned img_samp_bound_tex[64];
+    unsigned img_samp_bound_target[64];
+    unsigned mrt_inj_last_tex, mrt_inj_last_prog;
+    int mrt_inj_last_lvl, mrt_inj_last_layer, mrt_inj_last_loc;
+    unsigned tfo_cur;
+    unsigned bind_tgt[GLX_BIND_SLOTS], bind_buf[GLX_BIND_SLOTS];
+    unsigned char bind_ok[GLX_BIND_SLOTS];
+    unsigned char xs_bind_valid[16];
+    unsigned long xs_bind_gen_done;
+    unsigned xs_bind_mask_done;
+    unsigned cc_prog, cc_ver, cc_origin, cc_depth, cc_front;
+    int cc_flip, cc_z01;
+    unsigned dsb_cur;
+    int dsb_off;
+    int dsb_en;
+    int dsb_f[4], dsb_eq[2];
+    float dsb_c[4];
+    float xs_vp_state[16][4];
+    int xs_vp_state_ready;
+} glx_es_state;
+
+static void glx_es_state_defaults(glx_es_state* st) {
+    memset(st, 0, sizeof *st);
+    st->xs_active_tex = 0x84C0;
+    st->mrt_inj_last_lvl = -1;
+    st->mrt_inj_last_layer = -999;
+    st->mrt_inj_last_loc = -999;
+    st->cc_origin = 0x8CA1; st->cc_depth = 0x935E; st->cc_front = 0x0901;
+    st->dsb_f[0] = 1; st->dsb_f[1] = 0; st->dsb_f[2] = 1; st->dsb_f[3] = 0;
+    st->dsb_eq[0] = 0x8006; st->dsb_eq[1] = 0x8006;
+}
+static void glx_es_state_save(glx_ctx* c) {
+    if (!c) return;
+    glx_es_state* st = (glx_es_state*)c->shim_es_state;
+    if (!st) {
+        st = (glx_es_state*)calloc(1, sizeof *st);
+        if (!st) return;
+        glx_es_state_defaults(st);
+        c->shim_es_state = st;
+    }
+    st->cur_prog = glx_cur_prog;
+    st->ssbo_bound = glx_cur_ssbo_bound;
+    st->draw_indirect_bound = glx_cur_draw_indirect_bound;
+    st->array_bound = glx_cur_array_bound;
+    st->param_buf = glx_param_buf;
+    memcpy(st->xs_cur_buf, xs_cur_buf, sizeof st->xs_cur_buf);
+    memcpy(st->xs_cur_off, xs_cur_off, sizeof st->xs_cur_off);
+    memcpy(st->xs_cur_sz, xs_cur_sz, sizeof st->xs_cur_sz);
+    memcpy(st->xs_slot_cur_tex, xs_slot_cur_tex, sizeof st->xs_slot_cur_tex);
+    st->xs_active_tex = xs_active_tex;
+    st->xs_state_inited = xs_state_inited;
+    st->xs_cur_slot_mask = xs_cur_slot_mask;
+    st->xs_cur_has_ssbo = xs_cur_has_ssbo;
+    memcpy(st->img_shadow, img_shadow, sizeof st->img_shadow);
+    memcpy(st->img_mirrored, img_mirrored, sizeof st->img_mirrored);
+    memcpy(st->img_samp_bound_tex, img_samp_bound_tex, sizeof st->img_samp_bound_tex);
+    memcpy(st->img_samp_bound_target, img_samp_bound_target, sizeof st->img_samp_bound_target);
+    st->mrt_inj_last_tex = mrt_inj_last_tex;
+    st->mrt_inj_last_prog = mrt_inj_last_prog;
+    st->mrt_inj_last_lvl = mrt_inj_last_lvl;
+    st->mrt_inj_last_layer = mrt_inj_last_layer;
+    st->mrt_inj_last_loc = mrt_inj_last_loc;
+    st->tfo_cur = tfo_cur;
+    memcpy(st->bind_tgt, glx_bind_tgt, sizeof st->bind_tgt);
+    memcpy(st->bind_buf, glx_bind_buf, sizeof st->bind_buf);
+    memcpy(st->bind_ok, glx_bind_ok, sizeof st->bind_ok);
+    memcpy(st->xs_bind_valid, xs_bind_valid, sizeof st->xs_bind_valid);
+    st->xs_bind_gen_done = xs_bind_gen_done;
+    st->xs_bind_mask_done = xs_bind_mask_done;
+    st->cc_prog = cc_prog; st->cc_ver = cc_ver;
+    st->cc_origin = cc_origin; st->cc_depth = cc_depth; st->cc_front = cc_front;
+    st->cc_flip = cc_flip; st->cc_z01 = cc_z01;
+    st->dsb_cur = dsb_cur; st->dsb_off = dsb_off;
+    st->dsb_en = dsb_st.en;
+    memcpy(st->dsb_f, dsb_st.f, sizeof st->dsb_f);
+    memcpy(st->dsb_eq, dsb_st.eq, sizeof st->dsb_eq);
+    memcpy(st->dsb_c, dsb_st.c, sizeof st->dsb_c);
+    memcpy(st->xs_vp_state, xs_vp_state, sizeof st->xs_vp_state);
+    st->xs_vp_state_ready = xs_vp_state_ready;
+}
+static void glx_es_state_load(glx_ctx* c) {
+    if (!c) return;
+    glx_es_state* st = (glx_es_state*)c->shim_es_state;
+    if (!st) {
+        st = (glx_es_state*)calloc(1, sizeof *st);
+        if (!st) return;
+        glx_es_state_defaults(st);
+        c->shim_es_state = st;
+    }
+    glx_cur_prog = st->cur_prog;
+    glx_cur_ssbo_bound = st->ssbo_bound;
+    glx_cur_draw_indirect_bound = st->draw_indirect_bound;
+    glx_cur_array_bound = st->array_bound;
+    glx_param_buf = st->param_buf;
+    memcpy(xs_cur_buf, st->xs_cur_buf, sizeof xs_cur_buf);
+    memcpy(xs_cur_off, st->xs_cur_off, sizeof xs_cur_off);
+    memcpy(xs_cur_sz, st->xs_cur_sz, sizeof xs_cur_sz);
+    memcpy(xs_slot_cur_tex, st->xs_slot_cur_tex, sizeof xs_slot_cur_tex);
+    xs_active_tex = st->xs_active_tex;
+    xs_state_inited = st->xs_state_inited;
+    xs_cur_slot_mask = st->xs_cur_slot_mask;
+    xs_cur_has_ssbo = st->xs_cur_has_ssbo;
+    memcpy(img_shadow, st->img_shadow, sizeof img_shadow);
+    memcpy(img_mirrored, st->img_mirrored, sizeof img_mirrored);
+    memcpy(img_samp_bound_tex, st->img_samp_bound_tex, sizeof img_samp_bound_tex);
+    memcpy(img_samp_bound_target, st->img_samp_bound_target, sizeof img_samp_bound_target);
+    mrt_inj_last_tex = st->mrt_inj_last_tex;
+    mrt_inj_last_prog = st->mrt_inj_last_prog;
+    mrt_inj_last_lvl = st->mrt_inj_last_lvl;
+    mrt_inj_last_layer = st->mrt_inj_last_layer;
+    mrt_inj_last_loc = st->mrt_inj_last_loc;
+    tfo_cur = st->tfo_cur;
+    memcpy(glx_bind_tgt, st->bind_tgt, sizeof glx_bind_tgt);
+    memcpy(glx_bind_buf, st->bind_buf, sizeof glx_bind_buf);
+    memcpy(glx_bind_ok, st->bind_ok, sizeof glx_bind_ok);
+    memcpy(xs_bind_valid, st->xs_bind_valid, sizeof xs_bind_valid);
+    xs_bind_gen_done = st->xs_bind_gen_done;
+    xs_bind_mask_done = st->xs_bind_mask_done;
+    cc_prog = st->cc_prog; cc_ver = st->cc_ver;
+    cc_origin = st->cc_origin; cc_depth = st->cc_depth; cc_front = st->cc_front;
+    cc_flip = st->cc_flip; cc_z01 = st->cc_z01;
+    dsb_cur = st->dsb_cur; dsb_off = st->dsb_off;
+    dsb_st.en = st->dsb_en;
+    memcpy(dsb_st.f, st->dsb_f, sizeof dsb_st.f);
+    memcpy(dsb_st.eq, st->dsb_eq, sizeof dsb_st.eq);
+    memcpy(dsb_st.c, st->dsb_c, sizeof dsb_st.c);
+    memcpy(xs_vp_state, st->xs_vp_state, sizeof xs_vp_state);
+    xs_vp_state_ready = st->xs_vp_state_ready;
 }
 
 #include "gl_extmem.c"

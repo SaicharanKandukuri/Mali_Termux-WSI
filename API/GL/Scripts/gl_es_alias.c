@@ -103,9 +103,11 @@ GLC void glTextureStorage3DMultisampleEXT(unsigned tex, unsigned target, int s, 
 
 /* Buffers (use COPY_WRITE_BUFFER 0x8F37; its binding query enum has the same value) */
 GLC void glNamedBufferStorageEXT(unsigned buf, long sz, const void* d, unsigned fl) {
+    if (glx_buffer_is_immutable(buf)) return;
     int sv = 0; glGetIntegerv(0x8F37, &sv);
     al_bbuf(0x8F37, buf);
     AL(void (*)(unsigned, long, const void*, unsigned), "glBufferStorageEXT")(0x8F37, sz, d, fl);
+    glx_shadow_named_storage(buf, sz, d, fl);
     al_bbuf(0x8F37, (unsigned)sv);
 }
 GLC void glNamedBufferStorageExternalEXT(unsigned buf, long off, long sz, void* client, unsigned fl) {
@@ -118,12 +120,16 @@ GLC void glClearNamedBufferDataEXT(unsigned buf, unsigned ifmt, unsigned fmt, un
     int sv = 0; glGetIntegerv(0x8F37, &sv);
     al_bbuf(0x8F37, buf);
     glClearBufferData(0x8F37, ifmt, fmt, type, d);
+    glx_shadow_named_invalidate(buf);
+    xs_note_gpu_write();
     al_bbuf(0x8F37, (unsigned)sv);
 }
 GLC void glClearNamedBufferSubDataEXT(unsigned buf, unsigned ifmt, long off, long sz, unsigned fmt, unsigned type, const void* d) {
     int sv = 0; glGetIntegerv(0x8F37, &sv);
     al_bbuf(0x8F37, buf);
     glClearBufferSubData(0x8F37, ifmt, off, sz, fmt, type, d);
+    glx_shadow_named_invalidate(buf);
+    xs_note_gpu_write();
     al_bbuf(0x8F37, (unsigned)sv);
 }
 

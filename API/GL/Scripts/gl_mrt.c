@@ -1257,6 +1257,7 @@ static void mrt_gl_clear_hook_impl(unsigned mask, void (*real_clear)(unsigned)) 
 
 
 static void mrt_prepare_main(void) {
+    glx_fb_flush_pending();
     if (!mrt_used) return;
     mrt_load();
     if (!G_mali || !MR.geti || !MR.bindimg) return;

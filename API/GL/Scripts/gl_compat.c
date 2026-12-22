@@ -477,6 +477,7 @@ GLC void glDisable(unsigned cap) {
     dsb_on_enable(cap, 0);
 }
 
+static void xs_note_tex_bind(unsigned target);
 static int tv_is_view(unsigned tex);
 static unsigned tv_orig(unsigned tex);
 static void tv_sync_views_for(unsigned orig);
@@ -499,6 +500,7 @@ GLC void glBindTexture(unsigned target, unsigned tex) {
         if (REC_SKIP()) return;
     }
     RP(glBindTexture, F_uiui)(target, tex);
+    xs_note_tex_bind(target);
     if (raw) dsa_note(raw, target);
     if (tex) tv_apply_levels(target, orig, base, maxl);
 }

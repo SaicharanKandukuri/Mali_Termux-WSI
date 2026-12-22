@@ -101,9 +101,9 @@ GLA_FWD(GLboolean, glIsRenderbufferEXT,         IsRenderbuffer,         (GLuint 
 
 /* ---------- glMapBuffer (does not exist in ES; only glMapBufferOES / MapBufferRange) ---------- */
 GLC void* glMapBuffer(GLenum target, GLenum access) {
-    void (*gp)(GLenum, GLenum, GLint*) = GLA(GetBufferParameteriv, void(*)(GLenum, GLenum, GLint*));
+    void (*gp)(GLenum, GLenum, GLint*) = (void (*)(GLenum, GLenum, GLint*))p_glGetBufferParameteriv;
     void* (*mr)(GLenum, GLintptr, GLsizeiptr, GLbitfield) =
-        GLA(MapBufferRange, void*(*)(GLenum, GLintptr, GLsizeiptr, GLbitfield));
+        (void* (*)(GLenum, GLintptr, GLsizeiptr, GLbitfield))p_glMapBufferRange;
     if (!gp || !mr) return NULL;
     GLint size = 0;
     gp(target, 0x8764 /* GL_BUFFER_SIZE */, &size);

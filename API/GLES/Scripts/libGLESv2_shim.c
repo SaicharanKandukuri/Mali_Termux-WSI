@@ -1969,6 +1969,16 @@ static int tv_advertise_exts(void) {
 
 EXPORT const unsigned char* glGetString(unsigned name) {
     if (!real_glGetString) return NULL;
+  if (name == C_GL_EXTENSIONS && gles_debug_enabled()) {
+#define T(x) do { long a = now_ms(); (void)(x); \
+    fprintf(stderr, "[t] %s: %ld ms\n", #x, now_ms() - a); } while (0)
+    T(norm16_needed());
+    T(tv_advertise_exts());
+    T(bcn_active());
+    T(zf_count());
+    T(zf_count()); 
+#undef T
+  }
     if (name == C_GL_EXTENSIONS && (norm16_needed() || tv_advertise_exts() || bcn_active() || zf_count())) {
         static char* buf;
         if (!buf) {
@@ -1983,7 +1993,8 @@ EXPORT const unsigned char* glGetString(unsigned name) {
                 if (tv) len += 1 + strlen(TV_EXTS[i]);
             int bcn = bcn_active();
             if (bcn) for (int i = 0; i < bcn_ext_count(); i++) len += 1 + strlen(bcn_ext_name(i));
-            for (int i = 0; i < zf_count(); i++) len += 1 + strlen(zf_name(i));
+            const int nzf = zf_count();
+for (int i = 0; i < nzf; i++) len += 1 + strlen(zf_name(i));
             buf = malloc(len);
             if (!buf) return real_glGetString(name);
             buf[0] = '\0';
@@ -1993,6 +2004,7 @@ EXPORT const unsigned char* glGetString(unsigned name) {
             if (tv) for (int i = 0; i < TV_NEXTS; i++) { strcat(buf, " "); strcat(buf, TV_EXTS[i]); }
             if (bcn) for (int i = 0; i < bcn_ext_count(); i++) { strcat(buf, " "); strcat(buf, bcn_ext_name(i)); }
             for (int i = 0; i < zf_count(); i++) { strcat(buf, " "); strcat(buf, zf_name(i)); }
+          for (int i = 0; i < nzf; i++) { strcat(buf, " "); strcat(buf, zf_name(i)); }
         }
         return (const unsigned char*)buf;
     }

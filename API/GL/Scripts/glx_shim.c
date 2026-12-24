@@ -145,6 +145,7 @@ static void shim_p_swap_end(double enter) {
 #define glDrawElements             glx_ovr_glDrawElements
 #define glTexImage2D               glx_ovr_glTexImage2D
 #define glTexSubImage2D            glx_ovr_glTexSubImage2D
+#define glTexSubImage3D            glx_ovr_glTexSubImage3D
 #define glAttachShader             glx_ovr_glAttachShader
 #define glDetachShader             glx_ovr_glDetachShader
 #define glLinkProgram              glx_ovr_glLinkProgram
@@ -195,6 +196,7 @@ static void shim_p_swap_end(double enter) {
 #undef glDetachShader
 #undef glAttachShader
 #undef glTexSubImage2D
+#undef glTexSubImage3D
 #undef glTexImage2D
 #undef glDrawElements
 #undef glDrawArrays

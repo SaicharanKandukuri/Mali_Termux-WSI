@@ -136,20 +136,30 @@ static float dx_read_component(const unsigned char* p, unsigned ty) {
     }
 }
 typedef struct {
-    int align, rowlen, skiprows, skippix, pbo;
+    int align, rowlen, skiprows, skippix, pbo, image_height, skip_images;
 } dx_unpack_saved;
 static void dx_unpack_save(dx_unpack_saved* st) {
+    st->image_height = 0;
+    st->skip_images = 0;
     RP(glGetIntegerv, void (*)(unsigned, int*))(0x0CF5, &st->align);
     RP(glGetIntegerv, void (*)(unsigned, int*))(0x0CF2, &st->rowlen);
     RP(glGetIntegerv, void (*)(unsigned, int*))(0x0CF3, &st->skiprows);
     RP(glGetIntegerv, void (*)(unsigned, int*))(0x0CF4, &st->skippix);
     RP(glGetIntegerv, void (*)(unsigned, int*))(0x88EF, &st->pbo);
+    if (T_glx.ctx && T_glx.ctx->ver >= 3) {
+        RP(glGetIntegerv, void (*)(unsigned, int*))(0x806E, &st->image_height);
+        RP(glGetIntegerv, void (*)(unsigned, int*))(0x806D, &st->skip_images);
+    }
 }
 static void dx_unpack_tight_begin(dx_unpack_saved* st) {
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF5, 1);
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF2, 0);
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF3, 0);
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF4, 0);
+    if (T_glx.ctx && T_glx.ctx->ver >= 3) {
+        RP(glPixelStorei, void (*)(unsigned, int))(0x806E, 0);
+        RP(glPixelStorei, void (*)(unsigned, int))(0x806D, 0);
+    }
     if (st->pbo) RP(glBindBuffer, void (*)(unsigned, unsigned))(0x88EC, 0);
 }
 static void dx_unpack_restore(dx_unpack_saved* st) {
@@ -157,6 +167,10 @@ static void dx_unpack_restore(dx_unpack_saved* st) {
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF2, st->rowlen);
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF3, st->skiprows);
     RP(glPixelStorei, void (*)(unsigned, int))(0x0CF4, st->skippix);
+    if (T_glx.ctx && T_glx.ctx->ver >= 3) {
+        RP(glPixelStorei, void (*)(unsigned, int))(0x806E, st->image_height);
+        RP(glPixelStorei, void (*)(unsigned, int))(0x806D, st->skip_images);
+    }
     if (st->pbo) RP(glBindBuffer, void (*)(unsigned, unsigned))(0x88EC, (unsigned)st->pbo);
 }
 static void dx_pack_save(dx_unpack_saved* st) {
@@ -525,6 +539,101 @@ static int dx_bgr_swap_upload(unsigned fmt, int w, int h, const void* px,
     }
     if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
     *out = dst;
+    return 1;
+}
+
+/* Packed 32-bit desktop uploads (GL_UNSIGNED_INT_8_8_8_8 / _REV with 4-component
+ * formats) are rejected by Mali ES.  Expand them into the matching canonical
+ * 8/16-bit fixed-point byte order, honoring unpack layout, PBOs and 3D images. */
+static int dx_packed_upload(unsigned ifmt, int w, int h, int d, unsigned fmt, unsigned ty,
+                            const void* px, unsigned char** out_buf,
+                            unsigned* out_fmt, unsigned* out_type) {
+    if ((ty != 0x8035 && ty != 0x8367) || (fmt != 0x1908 && fmt != 0x80E1)) return 0;
+    if (!dx_emulated() || w <= 0 || h <= 0 || d <= 0) return 0;
+    int bits = dx_ifmt_fixed_bits(ifmt);
+    if (!bits && !ifmt) bits = 8;                       /* unknown internal format: assume RGBA8 */
+    if (bits != 8 && bits != 16) return 0;
+    if (dx_ifmt_base_comps(ifmt) != 0 && dx_ifmt_base_comps(ifmt) != 4) return 0;
+    dx_unpack_saved st;
+    dx_unpack_save(&st);
+    int align = st.align > 0 ? st.align : 4;
+    int rowlen = st.rowlen > 0 ? st.rowlen : w;
+    int skiprows = st.skiprows > 0 ? st.skiprows : 0;
+    int skippix = st.skippix > 0 ? st.skippix : 0;
+    int imgh = st.image_height > 0 ? st.image_height : h;
+    int skipim = st.skip_images > 0 ? st.skip_images : 0;
+    if (align <= 0 || rowlen <= 0 || imgh <= 0) return 0;
+    size_t row_bytes, stride, img_stride, skip, skpix, simg, span, total;
+    size_t hspan;
+    if (__builtin_mul_overflow((size_t)rowlen, (size_t)4u, &row_bytes) ||
+        __builtin_add_overflow(row_bytes, (size_t)align - 1u, &stride) ||
+        __builtin_mul_overflow(stride / (size_t)align, (size_t)align, &stride) ||
+        __builtin_mul_overflow((size_t)skiprows, stride, &skip) ||
+        __builtin_mul_overflow((size_t)skippix, (size_t)4u, &skpix) ||
+        __builtin_add_overflow(skip, skpix, &skip) ||
+        __builtin_mul_overflow((size_t)imgh, stride, &img_stride) ||
+        __builtin_mul_overflow((size_t)skipim, img_stride, &simg) ||
+        __builtin_add_overflow(skip, simg, &skip) ||
+        __builtin_mul_overflow((size_t)(h - 1), stride, &hspan) ||
+        __builtin_mul_overflow((size_t)(d - 1), img_stride, &span) ||
+        __builtin_add_overflow(span, hspan, &span) ||
+        __builtin_add_overflow(span, (size_t)w * 4u, &span) ||
+        __builtin_add_overflow(skip, span, &total)) return 0;
+    *out_fmt = 0x1908;
+    *out_type = bits == 8 ? 0x1401 : 0x1403;
+    if (!px && !st.pbo) { *out_buf = NULL; return 1; }
+    const unsigned char* src = (const unsigned char*)px;
+    void* mapped = NULL;
+    if (st.pbo) {
+        uintptr_t offset = (uintptr_t)px;
+        if (offset > (uintptr_t)LONG_MAX || total > (size_t)LONG_MAX - (size_t)offset) return 0;
+        typedef void* (*F_mapr)(unsigned, long, long, unsigned);
+        mapped = RP(glMapBufferRange, F_mapr)(0x88EC, (long)offset, (long)total, 0x0001);
+        if (!mapped) return 0;
+        src = (const unsigned char*)mapped;
+    }
+    size_t out_bpc = bits == 16 ? 2u : 1u;
+    size_t out_pix = 4u * out_bpc;
+    size_t out_row = (size_t)w * out_pix;
+    size_t out_slice, out_total;
+    if (__builtin_mul_overflow((size_t)h, out_row, &out_slice) ||
+        __builtin_mul_overflow((size_t)d, out_slice, &out_total)) {
+        if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+        return 0;
+    }
+    unsigned char* dst = malloc(out_total);
+    if (!dst) {
+        if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+        return 0;
+    }
+    for (int z = 0; z < d; z++) {
+        for (int y = 0; y < h; y++) {
+            const unsigned char* srow = src + skip + (size_t)z * img_stride + (size_t)y * stride;
+            unsigned char* drow = dst + (size_t)z * out_slice + (size_t)y * out_row;
+            for (int x = 0; x < w; x++) {
+                unsigned r, g, b, a, v;
+                memcpy(&v, srow + (size_t)x * 4u, 4);
+                if (ty == 0x8035) {                 /* first component in bits 31..24 */
+                    if (fmt == 0x1908) { r = (v >> 24) & 0xFF; g = (v >> 16) & 0xFF; b = (v >> 8) & 0xFF; a = v & 0xFF; }
+                    else               { b = (v >> 24) & 0xFF; g = (v >> 16) & 0xFF; r = (v >> 8) & 0xFF; a = v & 0xFF; }
+                } else {                            /* _REV: first component in bits 7..0 */
+                    if (fmt == 0x1908) { r = v & 0xFF; g = (v >> 8) & 0xFF; b = (v >> 16) & 0xFF; a = (v >> 24) & 0xFF; }
+                    else               { b = v & 0xFF; g = (v >> 8) & 0xFF; r = (v >> 16) & 0xFF; a = (v >> 24) & 0xFF; }
+                }
+                unsigned char* dp = drow + (size_t)x * out_pix;
+                if (bits == 8) {
+                    dp[0] = (unsigned char)r; dp[1] = (unsigned char)g;
+                    dp[2] = (unsigned char)b; dp[3] = (unsigned char)a;
+                } else {
+                    unsigned short c[4] = { (unsigned short)(r * 257u), (unsigned short)(g * 257u),
+                                            (unsigned short)(b * 257u), (unsigned short)(a * 257u) };
+                    memcpy(dp, c, 8);
+                }
+            }
+        }
+    }
+    if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+    *out_buf = dst;
     return 1;
 }
 
@@ -1262,8 +1371,17 @@ GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f,
      * (QML/Qt Quick creates its BGRA texture atlas through this path).
      * Convert the pixel data to RGBA/RGB in software, matching
      * glTexSubImage2D, and allocate ordinary RGBA/RGB storage. */
-    if (f == 0x80E1 && ty == 0x8367) ty = 0x1401;                /* UNSIGNED_INT_8_8_8_8_REV -> UNSIGNED_BYTE */
     unsigned char* swap = NULL;
+    if (ty == 0x8035 || ty == 0x8367) {
+        unsigned char* pk = NULL;
+        unsigned pf = f, pt = ty;
+        if (dx_packed_upload((unsigned)i, w, h, 1, f, ty, p, &pk, &pf, &pt) && (pk || !p)) {
+            swap = pk;
+            if (pk) p = pk;
+            f = pf; ty = pt;
+        }
+    }
+    if (f == 0x80E1 && ty == 0x8367) ty = 0x1401;                /* UNSIGNED_INT_8_8_8_8_REV -> UNSIGNED_BYTE */
     if ((f == 0x80E1 || f == 0x80E0) && ty == 0x1401) {
         int swapped = p ? dx_bgr_swap_upload(f, w, h, p, &swap) : 0;
         if (swapped || !p) {
@@ -1462,6 +1580,22 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
             }
         }
     }
+    if (ty == 0x8035 || ty == 0x8367) {
+        int ifmt0 = 0;
+        RP(glGetTexLevelParameteriv, void (*)(unsigned, int, unsigned, int*))(
+            t1d(t), l, 0x1003, &ifmt0);
+        unsigned char* pk = NULL;
+        unsigned pf = f, pt = ty;
+        if (dx_packed_upload((unsigned)ifmt0, w, h, 1, f, ty, p, &pk, &pf, &pt) && (pk || !p)) {
+            dx_unpack_saved pst;
+            dx_unpack_save(&pst);
+            dx_unpack_tight_begin(&pst);
+            RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, pf, pt, pk);
+            dx_unpack_restore(&pst);
+            free(pk);
+            return;
+        }
+    }
     if (f == 0x80E1 && ty == 0x8367) ty = 0x1401;
     int ifmt = 0;
     if (dx_ifmt_fixed_bits(0x8058)) {
@@ -1512,6 +1646,26 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
         RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, f, ty, p);
     }
     if (t == 0x0DE1) ad_dump(0x0DE1, l, xo, yo, 0, w, h, f);
+}
+GLC void glTexSubImage3D(unsigned tgt, int lvl, int xo, int yo, int zo,
+                         int w, int h, int d, unsigned f, unsigned ty, const void* p) {
+    int ifmt = 0;
+    RP(glGetTexLevelParameteriv, void (*)(unsigned, int, unsigned, int*))(
+        t1d(tgt), lvl, 0x1003, &ifmt);
+    if (ty == 0x8035 || ty == 0x8367) {
+        unsigned char* pk = NULL;
+        unsigned pf = f, pt = ty;
+        if (dx_packed_upload((unsigned)ifmt, w, h, d, f, ty, p, &pk, &pf, &pt) && (pk || !p)) {
+            dx_unpack_saved st;
+            dx_unpack_save(&st);
+            dx_unpack_tight_begin(&st);
+            RP(glTexSubImage3D, F_tsi3)(tgt, lvl, xo, yo, zo, w, h, d, pf, pt, pk);
+            dx_unpack_restore(&st);
+            free(pk);
+            return;
+        }
+    }
+    RP(glTexSubImage3D, F_tsi3)(tgt, lvl, xo, yo, zo, w, h, d, f, ty, p);
 }
 /* GL 4.3 texture/buffer invalidate hints. ES has no equivalent; they are
  * hints, so a no-op is legal. */

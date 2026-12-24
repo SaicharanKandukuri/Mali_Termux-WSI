@@ -523,9 +523,11 @@ the reported version up to GL 4.6.
 - **Desktop texture upload conversions:** Mali's GLES backend rejects
   `GL_BGRA`/`GL_BGR` uploads into ordinary fixed-point textures and enforces
   the narrower ES format/type/internalformat table even for `NULL` uploads.
-  `glTexImage2D` and `glTexSubImage2D` convert those uploads to RGBA/RGB in
-  software, honor unpack alignment, row length, skip rows/pixels and PBO
-  offsets, and normalize desktop color combinations to ES-valid ones:
+  `glTexImage2D`, `glTexSubImage2D` and `glTexSubImage3D` (including texture
+  arrays) convert those uploads to RGBA/RGB in software, honor unpack
+  alignment, row length, skip rows/pixels, image height/skip images and PBO
+  offsets, expand packed 32-bit `GL_UNSIGNED_INT_8_8_8_8`/`_REV` pixels to
+  canonical bytes, and normalize desktop color combinations to ES-valid ones:
   component selection/dropping/expansion (`RGBA`↔`RGB`, `RGB`→`RGBA` with
   alpha 1, `RGBA`→`R8`/`RG8` etc.), `R8`/16-bit fixed-point type conversion,
   and `GL_BGRA_EXT`/`GL_BGR_EXT` internal formats to ordinary RGBA8/RGB8

@@ -1971,12 +1971,19 @@ static void glx_rt_bind_raw(unsigned t, unsigned fb) {
         glx_p_fb_read = glx_a_fb_read = fb; glx_p_fb_read_g = glx_a_fb_read_g = g;
     }
 }
-/* Redirect framebuffer 0 -> app FBO while a pixmap is current */
+/* Redirect framebuffer 0 -> app FBO while a pixmap/window is current */
+extern unsigned shim_x11_default_fbo(void);
 GLC void glBindFramebuffer(unsigned t, unsigned fb) {
     if (shim_p_on()) shim_p_bindfb++;
     if (!glx_rt_load()) return;
     glx_rt* r = (glx_rt*)T_glx.rt;
-    if (!fb && r) fb = r->app_fbo;
+    if (!fb) {
+        if (r) fb = r->app_fbo;
+        else {
+            unsigned edf = shim_x11_default_fbo();
+            if (edf) fb = edf;
+        }
+    }
     int dup = 0;
     unsigned gen = glx_fbo_gen_of(fb);
     if (t == 0x8D40) {

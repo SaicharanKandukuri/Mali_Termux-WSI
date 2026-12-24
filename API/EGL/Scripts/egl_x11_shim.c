@@ -1357,6 +1357,7 @@ static void dmabuf_teardown(shim_surf* s, int with_gl) {
     s->dmabuf_inited = 0;
     s->current_slot = 0;
     s->no_idle = 0;
+    s->inflight = 0;       /* old PresentIdleNotify events die with s->ec */
     s->want_lazy = 0;
 }
 
@@ -1559,9 +1560,9 @@ static int build_slot(shim_surf* s, int idx, int fmt, int verbose,
     if (fd < 0) { if (verbose) DBG("[shim] dmabuf: Cannot find dma-buf fd\n"); goto fail; }
     if (verbose) DBG("[shim] dmabuf: using fd %d of %d\n", fd, nh->numFds);
 
-    int dfd = dup(fd);
-        if (dfd < 0) goto fail;
     if (s->kind == KIND_WL) {
+        int dfd = dup(fd);
+        if (dfd < 0) goto fail;
         if (swl_create_buf(s, idx, dfd, s->w, s->h, stride)) {
             if (verbose) DBG("[shim] dmabuf: wl_buffer creation failed (slot %d)\n", idx);
             goto fail;
@@ -1922,6 +1923,16 @@ static int dmabuf_init(shim_surf* s, int ver) {
 static int dmabuf_resize(shim_surf* s, int nw, int nh) {
     int ver = ctx_ver(s->ctx);
     int ow = s->w, oh = s->h;
+    /* Resizing the back buffer must not clobber application GL viewport/scissor
+     * state: desktop apps such as picom rely on their viewport surviving a
+     * window resize (GL only sets the initial viewport when a context/surface
+     * is first made current). */
+    int saved_vp[4] = {0, 0, 0, 0}, saved_sc[4] = {0, 0, 0, 0};
+    int have_state = gl_state_loaded > 0;
+    if (have_state) {
+        GL.getIntegerv(C_VIEWPORT, saved_vp);
+        GL.getIntegerv(0x0C10 /* GL_SCISSOR_BOX */, saved_sc);
+    }
     DBG("[shim] resize %dx%d -> %dx%d\n", ow, oh, nw, nh);
     /* The app drew this frame into app_tex before calling swap. Preserve it:
      * present it once at the new size while the next target is allocated. */
@@ -1937,11 +1948,24 @@ static int dmabuf_resize(shim_surf* s, int nw, int nh) {
     s->pend_w = s->pend_h = 0;
     s->w = nw; s->h = nh;
     s->want_lazy = 1;
-    if (dmabuf_init(s, ver) == 0) { s->want_lazy = 0; return 0; }
+    if (dmabuf_init(s, ver) == 0) {
+        s->want_lazy = 0;
+        if (have_state) {
+            GL.viewport(saved_vp[0], saved_vp[1], saved_vp[2], saved_vp[3]);
+            GL.scissor(saved_sc[0], saved_sc[1], saved_sc[2], saved_sc[3]);
+        }
+        return 0;
+    }
     s->want_lazy = 0;
     DBG("[shim] resize failed, restoring old size\n");
     s->w = ow; s->h = oh;
-    if (dmabuf_init(s, ver) == 0) return 0;
+    if (dmabuf_init(s, ver) == 0) {
+        if (have_state) {
+            GL.viewport(saved_vp[0], saved_vp[1], saved_vp[2], saved_vp[3]);
+            GL.scissor(saved_sc[0], saved_sc[1], saved_sc[2], saved_sc[3]);
+        }
+        return 0;
+    }
     s->dmabuf_failed = 1;
     DBG("[shim] resize: could not restore the old buffers, presenting disabled\n");
     return -1;

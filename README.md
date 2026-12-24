@@ -465,7 +465,7 @@ the reported version up to GL 4.6.
 | `GLX_ES`, `GLX_GL`, `GLX_DEFAULT_ES` | ES version / reported GL version (see above) |
 | `GLX_ARGB_VISUAL=0x..` | Override the auto-detected 32-bit ARGB visual id |
 | `GLX_FORCE_DEPTH24` | Disable the ARGB variants (debug only) |
-| `GLX_LORIE_AHB` | TFP zero-copy via Lorie's private DRI3 AHB export: unset = auto-detect, `1` = force, `0` = disable |
+| `GLX_LORIE_AHB` | TFP zero-copy via Lorie's private DRI3 AHB export: unset or `0` = disabled (default, stock server), `1` = enable (patched server only) |
 | `GLX_TFP_RAW=0` | Disable native `GL_BGRA_EXT` staging upload; always convert to RGBA |
 | `GLX_TFP_DAMAGE=0` | Disable XDamage-based partial CPU TFP updates (full readback each frame) |
 | `GLX_TFP_STATS=1` | Print per-second CPU TFP fetch/upload/pre-draw statistics |
@@ -606,12 +606,12 @@ the reported version up to GL 4.6.
   misbehaves.
 - Do not load this together with `libGLESv2.so.2` in the same process.
 - `GLX_EXT_texture_from_pixmap`: `glXBindTexImageEXT` first attempts the
-  shim's `EGL_KHR_image_pixmap` / DRI3 `BuffersFromPixmap` zero-copy import
-  and automatically uses Lorie's private DRI3 AHB export when the server
-  supports it (`GLX_LORIE_AHB=0` disables, `=1` forces; auto probes once).
-  A patched Termux:X11 server with the Lorie AHB export request is required
-  for zero-copy TFP on redirected window pixmaps; if the server cannot export
-  the pixmap, the shim falls back to reading the X pixmap. The CPU readback
+  shim's `EGL_KHR_image_pixmap` / DRI3 `BuffersFromPixmap` zero-copy import.
+  Lorie's private DRI3 AHB export is disabled by default because stock
+  Termux:X11 does not implement that request and rejects it without consuming
+  the transferred fd, which would desynchronise the X connection's fd stream;
+  set `GLX_LORIE_AHB=1` only with a patched server that supports it. Otherwise
+  the shim falls back to reading the X pixmap. The CPU readback
   uses MIT-SHM (`xcb_shm_get_image` into a per-pixmap memfd) when the server
   supports it, copies the packed rows into a persistent staging buffer, and
   uploads standard little-endian 24/32-bit BGRX/BGRA pixmap data directly as

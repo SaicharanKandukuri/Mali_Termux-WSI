@@ -1598,7 +1598,13 @@ static int glx_tfp_ahb_mode(void) {
     static int v = -1;
     if (v < 0) {
         const char* e = getenv("GLX_LORIE_AHB");
-        v = (e && e[0] && e[0] != '0') ? 1 : (e && e[0] == '0' ? 0 : 2);
+        /* DRI3 AHardwareBufferFromPixmap (opcode 200) is a private Lorie
+         * extension.  Stock Termux:X11 rejects it with BadRequest before
+         * reading the passed fd, which leaves a stray fd in the connection's
+         * fd queue and desynchronises every later DRI3 pixmap (black frames
+         * after a resize).  Only use it when explicitly requested against a
+         * server that implements it. */
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
     }
     return v;
 }
@@ -1630,7 +1636,45 @@ static int glx_tfp_ready(void) {
     return ok;
 }
 
+/* The private AHardwareBuffer export request carries an fd.  If the server does
+ * not know that opcode (stock Termux:X11 returns BadRequest before reading the
+ * fd), the fd stays in the connection's recv queue and shifts every following
+ * DRI3 fd by one (stale/black pixmaps after resize).  Consume the stray fd with
+ * a raw PixmapFromBuffer request that sends no fd of its own. */
+static void glx_tfp_drain_fd_queue(xcb_connection_t* conn) {
+    if (!conn || xcb_connection_has_error(conn)) return;
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(conn));
+    xcb_window_t root = it.rem ? it.data->root : 0;
+    if (!root) return;
+    struct {
+        uint8_t major, minor;
+        uint16_t length;
+        uint32_t pixmap, drawable, size;
+        uint16_t width, height, stride;
+        uint8_t depth, bpp;
+    } req = {
+        .pixmap = xcb_generate_id(conn),
+        .drawable = root,
+        .size = 4,
+        .width = 1, .height = 1, .stride = 4,
+        .depth = 24, .bpp = 32,
+    };
+    struct iovec vec = { &req, sizeof(req) };
+    static const xcb_protocol_request_t protocol = {
+        .count = 1, .ext = &xcb_dri3_id, .opcode = 2, .isvoid = 1
+    };
+    xcb_void_cookie_t cookie = {.sequence = xcb_send_request_with_fds(conn,
+        XCB_REQUEST_CHECKED, &vec, &protocol, 0, NULL)};
+    xcb_flush(conn);
+    xcb_generic_error_t* err = xcb_request_check(conn, cookie);
+    free(err);
+    if (!err) { xcb_free_pixmap(conn, req.pixmap); xcb_flush(conn); }
+    if (glx_debug_enabled())
+        fprintf(stderr, "[glx] drained stray fd on X connection\n");
+}
+
 static void* glx_tfp_export(void* dpy, glx_xid pixmap) {
+    if (!glx_tfp_ahb_wanted() || glx_lore_ahb_supported < 0) return NULL;
     xcb_connection_t* conn = glx_xcb(dpy);
     int sockets[2] = {-1, -1};
     void* buffer = NULL;
@@ -1650,7 +1694,8 @@ static void* glx_tfp_export(void* dpy, glx_xid pixmap) {
         xcb_generic_error_t* error = xcb_request_check(conn, cookie);
         if (!error) glx_ahb_recv(sockets[1], &buffer);
         else {
-            if (glx_tfp_ahb_mode() == 2) glx_lore_ahb_supported = -1;
+            glx_lore_ahb_supported = -1;
+            glx_tfp_drain_fd_queue(conn);
             if (glx_debug_enabled())
                 fprintf(stderr, "[glx] AHB export of pixmap 0x%lx failed: X error %u\n",
                         (unsigned long)pixmap, error->error_code);

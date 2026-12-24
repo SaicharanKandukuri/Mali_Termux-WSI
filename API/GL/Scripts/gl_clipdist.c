@@ -167,6 +167,7 @@ GLC void glLinkProgram(unsigned prog) {
     }
     double pf_l1 = pf_on() ? pf_now_ms() : 0.0;
     double pf_r0 = pf_now_ms();
+    ud_link_program(prog);
     RP(glLinkProgram, F_ui)(prog);
     double pf_l2 = pf_now_ms();
     img_program_linked(prog);

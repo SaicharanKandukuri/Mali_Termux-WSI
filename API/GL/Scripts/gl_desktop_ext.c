@@ -939,6 +939,10 @@ GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f,
             if (swapped) p = swap;
         }
     }
+    /* Format/type are ignored for a NULL upload, but ES still validates that
+     * the pixel format matches the sized internal format (picom creates R8
+     * mask textures with GL_BGRA + NULL). */
+    if (i == 0x8229 && !p && (f == 0x1908 || f == 0x1907)) f = 0x1903;
     unsigned char* conv = NULL;
     unsigned conv_type = ty;
     dx_unpack_saved st;

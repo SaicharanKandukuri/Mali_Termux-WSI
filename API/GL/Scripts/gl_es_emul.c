@@ -460,7 +460,7 @@ static void* glc_resolve_gl_sym(const char* name) {
 static int emu_ver(void) { return (T_glx.ctx && !T_glx.ctx->es_native) ? T_glx.ctx->ver : 0; }
 
 /* ===== A) OpenGL 4.3 Spoofing Check ===== */
-static const int gl_emu_valid[] = { 11, 12, 13, 14, 15, 20, 21, 30, 32, 33, 40, 41, 42, 43, 44, 45, 46 };
+static const int gl_emu_valid[] = { 11, 12, 13, 14, 15, 20, 21, 30, 31, 32, 33, 40, 41, 42, 43, 44, 45, 46 };
 #define GL_EMU_COMPAT_ES1  15      /* ES1 ctx -> "1.5" */
 #define GL_EMU_COMPAT_ES2  21      /* ES2 ctx -> "2.1" */
 #define GL_EMU_COMPAT_ES3  32
@@ -523,6 +523,7 @@ static const char* gl_glsl_for(int g) {
         case 20:  return "1.10";
         case 21:  return "1.20";
         case 30:  return "1.30";
+        case 31:  return "1.40";
         case 32:  return "1.50";
         case 33:  return "3.30";
         case 40:  return "4.00";

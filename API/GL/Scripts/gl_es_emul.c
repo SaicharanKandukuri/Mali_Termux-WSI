@@ -4965,9 +4965,13 @@ static void cd_note(unsigned sh, int n);
 
 /* ===== Uniform initializers (desktop GLSL 4.30) -> glUniform at first use ===== */
 typedef struct { unsigned sh; char type[16], name[48], val[96]; } ud_ent;
+typedef struct { char type[16], name[48], val[96]; } ud_init;
+#define UD_MAX_PROG 4096
 static ud_ent ud_tab[256];
 static int ud_n;
-static unsigned char ud_done[4096];
+static ud_init* ud_prog[UD_MAX_PROG];
+static unsigned char ud_prog_n[UD_MAX_PROG];
+static unsigned char ud_done[UD_MAX_PROG];
 typedef void (*UD_f1)(int, float);
 typedef void (*UD_f3)(int, float, float, float);
 typedef void (*UD_f4)(int, float, float, float, float);
@@ -5014,7 +5018,7 @@ static void ud_strip(unsigned sh, char* b) {
     }
 }
 
-static void ud_apply_one(unsigned prog, const ud_ent* u) {
+static void ud_apply_one(unsigned prog, const ud_init* u) {
     int loc = RP(glGetUniformLocation, CC_gul)(prog, u->name);
     if (loc < 0) return;
     float f[4] = {0, 0, 0, 0}; int nf = 0;
@@ -5152,13 +5156,19 @@ static char* gl_es_splice_continuations(char* t) {
 }
 
 static void ud_apply(unsigned prog) {
-    if (!ud_n || prog >= sizeof ud_done || ud_done[prog]) return;
+    if (prog >= UD_MAX_PROG || ud_done[prog]) return;
     ud_done[prog] = 1;
-    unsigned sh[8]; int cnt = 0;
-    RP(glGetAttachedShaders, UD_gas)(prog, 8, &cnt, sh);
-    for (int i = 0; i < cnt; i++)
-        for (int k = 0; k < ud_n; k++)
-            if (ud_tab[k].sh == sh[i]) ud_apply_one(prog, &ud_tab[k]);
+    ud_init* arr = ud_prog[prog];
+    int cnt = ud_prog_n[prog];
+    for (int k = 0; k < cnt; k++) ud_apply_one(prog, &arr[k]);
+}
+
+static void ud_program_deleted(unsigned prog) {
+    if (prog >= UD_MAX_PROG) return;
+    free(ud_prog[prog]);
+    ud_prog[prog] = NULL;
+    ud_prog_n[prog] = 0;
+    ud_done[prog] = 0;
 }
 
 static unsigned char* glx_sh_mw;
@@ -5683,6 +5693,40 @@ static cm_prog* cm_prog_get(unsigned prog) {
     return &cm_pr[prog];
 }
 
+/* Snapshot uniform initializers at link time: applications may detach and
+ * delete shader objects after linking, so glGetAttachedShaders() cannot be
+ * used at first glUseProgram(). */
+static void ud_link_program(unsigned prog) {
+    if (prog >= UD_MAX_PROG) return;
+    free(ud_prog[prog]);
+    ud_prog[prog] = NULL;
+    ud_prog_n[prog] = 0;
+    ud_done[prog] = 0;
+    if (!ud_n) return;
+    cm_prog* P = cm_prog_get(prog);
+    unsigned sh[32];
+    int nsh = 0;
+    if (P) for (int i = 0; i < P->n && nsh < 32; i++) sh[nsh++] = P->att[i];
+    int cnt = 0;
+    for (int i = 0; i < nsh; i++)
+        for (int k = 0; k < ud_n; k++)
+            if (ud_tab[k].sh == sh[i]) cnt++;
+    if (!cnt) return;
+    ud_init* arr = calloc((size_t)cnt, sizeof *arr);
+    if (!arr) return;
+    int ci = 0;
+    for (int i = 0; i < nsh; i++)
+        for (int k = 0; k < ud_n; k++)
+            if (ud_tab[k].sh == sh[i] && ci < cnt) {
+                memcpy(arr[ci].type, ud_tab[k].type, sizeof arr[ci].type);
+                memcpy(arr[ci].name, ud_tab[k].name, sizeof arr[ci].name);
+                memcpy(arr[ci].val, ud_tab[k].val, sizeof arr[ci].val);
+                ci++;
+            }
+    ud_prog[prog] = arr;
+    ud_prog_n[prog] = (unsigned char)cnt;
+}
+
 static int cm_shader_type(unsigned sh) {
     int ty = 0;
     RP(glGetShaderiv, void (*)(unsigned, unsigned, int*))(sh, 0x8B4F, &ty);
@@ -5718,105 +5762,329 @@ static void cm_program_deleted(unsigned prog) {
     P->n = 0;
 }
 
-static void cm_append(char* d, size_t cap, size_t* n, const char* s, size_t l) {
-    if (*n + l + 1 > cap) return;
-    memcpy(d + *n, s, l);
-    *n += l;
-    d[*n] = 0;
+typedef struct {
+    char* s;
+    size_t n;
+    char* key;      /* declared variable name for cross-object dedup */
+    int has_layout;
+} cm_chunk;
+
+typedef struct {
+    cm_chunk* v;
+    int n, cap;
+} cm_chunks;
+
+static int cm_is_ident(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
 }
 
-static int cm_trim_eq(const char* a, size_t al, const char* b, size_t bl) {
-    while (al && (a[al-1]=='\n' || a[al-1]=='\r' || a[al-1]==' ' || a[al-1]=='\t')) al--;
-    while (al && (*a==' ' || *a=='\t')) { a++; al--; }
-    while (bl && (b[bl-1]=='\n' || b[bl-1]=='\r' || b[bl-1]==' ' || b[bl-1]=='\t')) bl--;
-    while (bl && (*b==' ' || *b=='\t')) { b++; bl--; }
-    return al == bl && !memcmp(a, b, al);
+static int cm_has_word(const char* s, size_t n, const char* w) {
+    size_t wl = strlen(w);
+    for (size_t i = 0; i + wl <= n; i++)
+        if (!memcmp(s + i, w, wl) &&
+            (i == 0 || !cm_is_ident(s[i - 1])) &&
+            (i + wl == n || !cm_is_ident(s[i + wl]))) return 1;
+    return 0;
+}
+
+static int cm_starts_word(const char* s, size_t n, const char* w) {
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    size_t wl = strlen(w);
+    return i + wl <= n && !memcmp(s + i, w, wl) &&
+           (i + wl == n || !cm_is_ident(s[i + wl]));
+}
+
+static char* cm_dup_key(const char* s, size_t n) {
+    char* k = malloc(n + 1);
+    if (!k) return NULL;
+    memcpy(k, s, n);
+    k[n] = 0;
+    return k;
+}
+
+static void cm_chunks_free(cm_chunks* c) {
+    for (int i = 0; i < c->n; i++) {
+        free(c->v[i].s);
+        free(c->v[i].key);
+    }
+    free(c->v);
+    c->v = NULL;
+    c->n = c->cap = 0;
+}
+
+static int cm_chunk_push(cm_chunks* c, const char* s, size_t n, char* key, int has_layout) {
+    if (c->n >= c->cap) {
+        int nc = c->cap ? c->cap * 2 : 16;
+        cm_chunk* nv = realloc(c->v, (size_t)nc * sizeof *nv);
+        if (!nv) { free(key); return 0; }
+        c->v = nv;
+        c->cap = nc;
+    }
+    char* d = malloc(n + 1);
+    if (!d) { free(key); return 0; }
+    memcpy(d, s, n);
+    d[n] = 0;
+    c->v[c->n].s = d;
+    c->v[c->n].n = n;
+    c->v[c->n].key = key;
+    c->v[c->n].has_layout = has_layout;
+    c->n++;
+    return 1;
+}
+
+static int cm_same_text(const cm_chunk* c, const char* s, size_t n) {
+    size_t al = c->n, bl = n;
+    while (al && (c->s[al-1]=='\n' || c->s[al-1]=='\r' || c->s[al-1]==' ' || c->s[al-1]=='\t')) al--;
+    while (bl && (s[bl-1]=='\n' || s[bl-1]=='\r' || s[bl-1]==' ' || s[bl-1]=='\t')) bl--;
+    size_t ai = 0, bi = 0;
+    while (ai < al && (c->s[ai]==' ' || c->s[ai]=='\t')) ai++;
+    while (bi < bl && (s[bi]==' ' || s[bi]=='\t')) bi++;
+    return al - ai == bl - bi && !memcmp(c->s + ai, s + bi, al - ai);
+}
+
+static int cm_add_unique_text(cm_chunks* c, const char* s, size_t n) {
+    for (int i = 0; i < c->n; i++)
+        if (cm_same_text(&c->v[i], s, n)) return 1;
+    return cm_chunk_push(c, s, n, NULL, 0);
+}
+
+static size_t cm_skip_layout(const char* s, size_t n, size_t i) {
+    size_t j = i + 6;
+    while (j < n && (s[j]==' ' || s[j]=='\t' || s[j]=='\r' || s[j]=='\n')) j++;
+    if (j < n && s[j] == '(') {
+        int d = 1;
+        j++;
+        while (j < n && d) {
+            if (s[j] == '(') d++;
+            else if (s[j] == ')') d--;
+            j++;
+        }
+    }
+    return j;
+}
+
+/* A top-level declaration with a non-layout '(' is a function prototype. */
+static int cm_is_proto(const char* s, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        if (s[i]=='/' && i+1<n && s[i+1]=='/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (s[i]=='/' && i+1<n && s[i+1]=='*') {
+            i += 2;
+            while (i+1<n && !(s[i]=='*' && s[i+1]=='/')) i++;
+            i = i+1<n ? i+2 : n;
+            continue;
+        }
+        if (s[i]=='l' && i+6<=n && !memcmp(s+i, "layout", 6) &&
+            (i==0 || !cm_is_ident(s[i-1])) && (i+6==n || !cm_is_ident(s[i+6]))) {
+            i = cm_skip_layout(s, n, i);
+            continue;
+        }
+        if (s[i] == '(') return 1;
+        i++;
+    }
+    return 0;
+}
+
+static char* cm_decl_key(const char* s, size_t n) {
+    size_t e = n;
+    while (e && (s[e-1]==';' || s[e-1]==' ' || s[e-1]=='\t' || s[e-1]=='\r' || s[e-1]=='\n')) e--;
+    if (e && s[e-1] == ']') {
+        size_t b = e - 1;
+        while (b && s[b] != '[') b--;
+        if (b) {
+            e = b;
+            while (e && (s[e-1]==' ' || s[e-1]=='\t')) e--;
+        }
+    }
+    size_t b = e;
+    while (b && cm_is_ident(s[b-1])) b--;
+    if (b == e || (s[b] >= '0' && s[b] <= '9')) return NULL;
+    return cm_dup_key(s + b, e - b);
+}
+
+static int cm_add_decl(cm_chunks* body, const char* s, size_t n) {
+    int has_brace = 0;
+    for (size_t i = 0; i < n; ) {
+        if (s[i]=='/' && i+1<n && s[i+1]=='/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (s[i]=='/' && i+1<n && s[i+1]=='*') {
+            i += 2;
+            while (i+1<n && !(s[i]=='*' && s[i+1]=='/')) i++;
+            i = i+1<n ? i+2 : n;
+            continue;
+        }
+        if (s[i] == '{') { has_brace = 1; break; }
+        i++;
+    }
+    if (has_brace || cm_starts_word(s, n, "precision") || cm_starts_word(s, n, "invariant"))
+        return cm_add_unique_text(body, s, n);
+    if (cm_is_proto(s, n))
+        return cm_add_unique_text(body, s, n);
+
+    char* key = cm_decl_key(s, n);
+    if (!key) return cm_add_unique_text(body, s, n);
+    int has_layout = cm_has_word(s, n, "layout");
+    for (int i = 0; i < body->n; i++) {
+        if (body->v[i].key && !strcmp(body->v[i].key, key)) {
+            if (has_layout && !body->v[i].has_layout) {
+                char* d = malloc(n + 1);
+                if (d) {
+                    memcpy(d, s, n);
+                    d[n] = 0;
+                    free(body->v[i].s);
+                    body->v[i].s = d;
+                    body->v[i].n = n;
+                    body->v[i].has_layout = 1;
+                }
+            }
+            free(key);
+            return 1;
+        }
+    }
+    return cm_chunk_push(body, s, n, key, has_layout);
+}
+
+/* Split a GLSL source into top-level declarations/definitions. Shader objects
+ * can be minified (all declarations on one line), so a line-based pass cannot
+ * deduplicate declarations when multiple same-stage objects are merged. */
+static int cm_scan_source(const char* src, cm_chunks* headers, cm_chunks* body) {
+    const char* p = src;
+    const char* e = src + strlen(src);
+    int bol = 1;
+    while (p < e) {
+        for (;;) {
+            if (p >= e) break;
+            char c = *p;
+            if (c == '\n') { bol = 1; p++; continue; }
+            if (c == ' ' || c == '\t' || c == '\r') { p++; continue; }
+            if (c == '/' && p+1 < e && p[1] == '/') {
+                while (p < e && *p != '\n') p++;
+                continue;
+            }
+            if (c == '/' && p+1 < e && p[1] == '*') {
+                p += 2;
+                while (p+1 < e && !(*p == '*' && p[1] == '/')) {
+                    if (*p == '\n') bol = 1;
+                    p++;
+                }
+                if (p+1 < e) p += 2;
+                continue;
+            }
+            break;
+        }
+        if (p >= e) break;
+        if (bol && *p == '#') {
+            const char* q = p;
+            while (q < e && *q != '\n') {
+                if (*q == '\\' && q+1 < e && q[1] == '\n') q += 2;
+                else q++;
+            }
+            size_t ll = (size_t)(q - p);
+            const char* t = p + 1;
+            while (t < q && (*t == ' ' || *t == '\t')) t++;
+            int is_ver = t + 7 <= q && !memcmp(t, "version", 7) &&
+                         (t + 7 == q || !cm_is_ident(t[7]));
+            int is_ext = t + 9 <= q && !memcmp(t, "extension", 9) &&
+                         (t + 9 == q || !cm_is_ident(t[9]));
+            if (!cm_add_unique_text((is_ver || is_ext) ? headers : body, p, ll))
+                return 0;
+            p = q;
+            if (p < e && *p == '\n') p++;
+            bol = 1;
+            continue;
+        }
+        const char* cs = p;
+        int brace = 0, paren = 0, brack = 0;
+        while (p < e) {
+            char c = *p;
+            if (c == '/' && p+1 < e && p[1] == '/') {
+                while (p < e && *p != '\n') p++;
+                continue;
+            }
+            if (c == '/' && p+1 < e && p[1] == '*') {
+                p += 2;
+                while (p+1 < e && !(*p == '*' && p[1] == '/')) p++;
+                if (p+1 < e) p += 2;
+                continue;
+            }
+            if (c == '"') {
+                p++;
+                while (p < e && *p != '"') {
+                    if (*p == '\\' && p+1 < e) p++;
+                    p++;
+                }
+                if (p < e) p++;
+                continue;
+            }
+            if (c == '(') paren++;
+            else if (c == ')' && paren > 0) paren--;
+            else if (c == '[') brack++;
+            else if (c == ']' && brack > 0) brack--;
+            else if (c == '{' && paren == 0 && brack == 0) brace++;
+            else if (c == '}' && paren == 0 && brack == 0) {
+                if (brace > 0) brace--;
+                if (brace == 0) {
+                    p++;
+                    const char* q = p;
+                    while (q < e && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+                    if (q < e && *q == ';') p = q + 1;
+                    break;
+                }
+            } else if (c == ';' && brace == 0 && paren == 0 && brack == 0) {
+                p++;
+                break;
+            }
+            p++;
+        }
+        size_t cl = (size_t)(p - cs);
+        if (cl && !cm_add_decl(body, cs, cl)) return 0;
+        bol = 0;
+    }
+    return 1;
 }
 
 static unsigned cm_merge_group(unsigned prog, unsigned* grp, int ng) {
-    char* srcs[8] = {0};
-    size_t total = 1024;
+    cm_chunks headers = {0}, body = {0};
     for (int i = 0; i < ng && i < 8; i++) {
-        srcs[i] = sh_get_dup(grp[i]);
-        if (srcs[i]) total += strlen(srcs[i]) * 2 + 16;
+        char* src = sh_get_dup(grp[i]);
+        if (!src) continue;
+        int ok = cm_scan_source(src, &headers, &body);
+        free(src);
+        if (!ok) {
+            cm_chunks_free(&headers);
+            cm_chunks_free(&body);
+            return 0;
+        }
     }
-    char* headers = malloc(total);
-    char* layouts = malloc(total);
-    char* bodies  = malloc(total);
-    if (!headers || !layouts || !bodies) {
-        free(headers); free(layouts); free(bodies);
-        for (int i = 0; i < ng && i < 8; i++) free(srcs[i]);
+    size_t total = 1;
+    for (int i = 0; i < headers.n; i++) total += headers.v[i].n + 1;
+    for (int i = 0; i < body.n; i++) total += body.v[i].n + 1;
+    char* comb = malloc(total);
+    if (!comb) {
+        cm_chunks_free(&headers);
+        cm_chunks_free(&body);
         return 0;
     }
-    size_t hn = 0, ln = 0, bn = 0;
-    headers[0] = layouts[0] = bodies[0] = 0;
-    int version_seen = 0;
-    for (int i = 0; i < ng && i < 8; i++) {
-        if (!srcs[i]) continue;
-        int depth = 0;
-        const char* p = srcs[i];
-        while (*p) {
-            const char* e = strchr(p, '\n');
-            size_t ll = e ? (size_t)(e - p) + 1 : strlen(p);
-            const char* q = p;
-            while (q < p + ll && (*q == ' ' || *q == '\t')) q++;
-            if (ll >= 8 && !memcmp(q, "#version", 8)) {
-                if (!version_seen) { cm_append(headers, total, &hn, p, ll); version_seen = 1; }
-            } else if (ll >= 10 && !memcmp(q, "#extension", 10)) {
-                int dup = 0;
-                for (size_t z = 0; z + ll <= hn; z++)
-                    if (!memcmp(headers + z, p, ll)) { dup = 1; break; }
-                if (!dup) cm_append(headers, total, &hn, p, ll);
-            } else {
-                int is_local_layout = 0;
-                if (ll >= 11 && (memmem(p, ll, "local_size_", 11) != NULL) &&
-                    (memmem(p, ll, "layout", 6) != NULL)) is_local_layout = 1;
-                if (is_local_layout) {
-                    int dup = 0;
-                    for (size_t z = 0; z + ll <= ln; z++)
-                        if (!memcmp(layouts + z, p, ll)) { dup = 1; break; }
-                    if (!dup) cm_append(layouts, total, &ln, p, ll);
-                } else {
-                    int dup = 0;
-                    if (depth == 0) {
-                        /* skip identical top-level declarations repeated across
-                         * separately compiled shader objects */
-                        size_t qe = ll;
-                        while (qe && (p[qe-1] == '\n' || p[qe-1] == '\r' ||
-                                      p[qe-1] == ' ' || p[qe-1] == '\t')) qe--;
-                        int is_decl = qe > 0 && p[qe-1] == ';' &&
-                                      memchr(p, '{', ll) == NULL && memchr(p, '}', ll) == NULL;
-                        if (is_decl) {
-                            size_t pos = 0;
-                            while (pos < bn) {
-                                const char* be = memchr(bodies + pos, '\n', bn - pos);
-                                size_t bl = be ? (size_t)(be - (bodies + pos)) + 1 : bn - pos;
-                                if (cm_trim_eq(bodies + pos, bl, p, ll)) { dup = 1; break; }
-                                pos += bl;
-                            }
-                        }
-                    }
-                    if (!dup) cm_append(bodies, total, &bn, p, ll);
-                }
-            }
-            /* update brace depth after this line */
-            for (const char* z = p; z < p + ll; z++) {
-                if (*z == '{') depth++;
-                else if (*z == '}' && depth > 0) depth--;
-            }
-            p += ll;
-        }
-        free(srcs[i]);
-    }
-    size_t cn = hn + ln + bn + 4;
-    char* comb = malloc(cn);
-    if (!comb) { free(headers); free(layouts); free(bodies); return 0; }
     size_t on = 0;
-    comb[0] = 0;
-    cm_append(comb, cn, &on, headers, hn);
-    cm_append(comb, cn, &on, layouts, ln);
-    cm_append(comb, cn, &on, bodies, bn);
-    free(headers); free(layouts); free(bodies);
+    for (int i = 0; i < headers.n; i++) {
+        memcpy(comb + on, headers.v[i].s, headers.v[i].n);
+        on += headers.v[i].n;
+        comb[on++] = '\n';
+    }
+    for (int i = 0; i < body.n; i++) {
+        memcpy(comb + on, body.v[i].s, body.v[i].n);
+        on += body.v[i].n;
+        comb[on++] = '\n';
+    }
+    comb[on] = 0;
+    cm_chunks_free(&headers);
+    cm_chunks_free(&body);
 
     int ty = cm_shader_type(grp[0]);
     unsigned ns = RP(glCreateShader, unsigned (*)(unsigned))(ty ? (unsigned)ty : 0x8B30);
@@ -5891,7 +6159,7 @@ static void xb_forget(unsigned p);
 GLC void glDeleteProgram(unsigned p) {
     xb_forget(p);
     glx_bitbuf_set(&glx_pr_mw, &glx_pr_mw_cap, p, 0);
-    if (p < sizeof ud_done) ud_done[p] = 0;
+    ud_program_deleted(p);
     cm_program_deleted(p);
     mrt_program_deleted(p);
     img_program_deleted(p);

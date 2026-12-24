@@ -256,6 +256,60 @@ static int dx_normalize_upload(unsigned ifmt, int w, int h, unsigned fmt, unsign
     return 1;
 }
 
+/* Convert a BGR/BGRA upload into RGB/RGBA channel order, honoring
+ * UNPACK_ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / ALIGNMENT and a bound PBO.
+ * Mali's GLES backend rejects GL_BGRA uploads into ordinary RGBA8 textures
+ * (KWin decoration/shadow QImage updates use that combination). */
+static int dx_bgr_swap_upload(unsigned fmt, int w, int h, const void* px,
+                              unsigned char** out) {
+    if ((fmt != 0x80E1 && fmt != 0x80E0) || w <= 0 || h <= 0) return 0;
+    dx_unpack_saved st;
+    dx_unpack_save(&st);
+    if (!px && !st.pbo) return 0;
+    int comps = fmt == 0x80E1 ? 4 : 3;
+    int align = st.align > 0 ? st.align : 4;
+    int rowlen = st.rowlen > 0 ? st.rowlen : w;
+    int skiprows = st.skiprows > 0 ? st.skiprows : 0;
+    int skippix = st.skippix > 0 ? st.skippix : 0;
+    if (align <= 0 || rowlen <= 0 || skiprows < 0 || skippix < 0) return 0;
+    size_t row_bytes = (size_t)rowlen * (size_t)comps;
+    size_t stride = (row_bytes + (size_t)align - 1u) / (size_t)align * (size_t)align;
+    size_t skip = (size_t)skiprows * stride + (size_t)skippix * (size_t)comps;
+    size_t span = (size_t)(h - 1) * stride + (size_t)w * (size_t)comps;
+    size_t total = skip + span;
+    if (total < span) return 0;
+    const unsigned char* src = (const unsigned char*)px;
+    void* mapped = NULL;
+    if (st.pbo) {
+        uintptr_t offset = (uintptr_t)px;
+        if (offset > (uintptr_t)LONG_MAX || total > (size_t)LONG_MAX - (size_t)offset) return 0;
+        typedef void* (*F_mapr)(unsigned, long, long, unsigned);
+        mapped = RP(glMapBufferRange, F_mapr)(0x88EC, (long)offset, (long)total, 0x0001);
+        if (!mapped) return 0;
+        src = (const unsigned char*)mapped;
+    }
+    size_t out_row = (size_t)w * (size_t)comps;
+    unsigned char* dst = malloc(out_row * (size_t)h);
+    if (!dst) {
+        if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+        return 0;
+    }
+    const unsigned char* in = src + skip;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* srow = in + (size_t)y * stride;
+        unsigned char* drow = dst + (size_t)y * out_row;
+        for (int x = 0; x < w; x++) {
+            const unsigned char* sp = srow + (size_t)x * (size_t)comps;
+            unsigned char* dp = drow + (size_t)x * (size_t)comps;
+            dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0];
+            if (comps == 4) dp[3] = sp[3];
+        }
+    }
+    if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+    *out = dst;
+    return 1;
+}
+
 GLC void glGetTexImage(unsigned target, int level, unsigned fmt, unsigned type, void* px);
 
 /* Track mutable textures created with glTexImage2D so glBindImageTexture can
@@ -867,26 +921,51 @@ GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f,
     /* --- desktop formats rejected by ES (picom: default_mask, masks, brightness, high-bit pixmap) --- */
     if (i == 0x1903 && ty == 0x1401) i = 0x8229;                 /* GL_RED + UBYTE -> R8 */
     if (i == 0x8229 && f == 0x1908 && !p) f = 0x1903;            /* R8 + RGBA -> RED (masks, gl_new_image) */
-    if (i == 0x8051 && f == 0x80E0) f = 0x1907;                  /* RGB8 + BGR -> RGB (brightness) */
     if (i == 0x805B && !p) { i = 0x881A; ty = 0x140B; f = 0x1908; } /* RGBA16 -> RGBA16F (high-bit pixmap) */
 
-    if (f == 0x80E1) {                                   /* GL_BGRA */
-        if (ty == 0x8367) ty = 0x1401;                   /* UNSIGNED_INT_8_8_8_8_REV -> UNSIGNED_BYTE */
-        if (i == 0x1908 || i == 0x8058) i = 0x80E1;      /* internal = BGRA_EXT */
+    /* Mali ES rejects GL_BGRA/GL_BGR uploads into ordinary fixed-point
+     * textures, and GL_BGRA_EXT internal storage is not a drop-in either
+     * (QML/Qt Quick creates its BGRA texture atlas through this path).
+     * Convert the pixel data to RGBA/RGB in software, matching
+     * glTexSubImage2D, and allocate ordinary RGBA/RGB storage. */
+    if (f == 0x80E1 && ty == 0x8367) ty = 0x1401;                /* UNSIGNED_INT_8_8_8_8_REV -> UNSIGNED_BYTE */
+    unsigned char* swap = NULL;
+    if ((f == 0x80E1 || f == 0x80E0) && ty == 0x1401) {
+        int swapped = p ? dx_bgr_swap_upload(f, w, h, p, &swap) : 0;
+        if (swapped || !p) {
+            if (i == 0x80E1) i = 0x8058;                         /* BGRA_EXT -> RGBA8 */
+            else if (i == 0x80E0) i = 0x8051;                    /* BGR_EXT -> RGB8 */
+            f = f == 0x80E1 ? 0x1908 : 0x1907;
+            if (swapped) p = swap;
+        }
     }
+    /* Format/type are ignored for a NULL upload, but ES still validates that
+     * the pixel format matches the sized internal format (picom creates R8
+     * mask textures with GL_BGRA + NULL). */
+    if (i == 0x8229 && !p && (f == 0x1908 || f == 0x1907)) f = 0x1903;
     unsigned char* conv = NULL;
     unsigned conv_type = ty;
     dx_unpack_saved st;
-    int converted = dx_normalize_upload((unsigned)i, w, h, f, ty, p, &conv, &conv_type);
-    if (converted) {
+    int have_st = 0;
+    if (swap) {
         dx_unpack_save(&st);
         dx_unpack_tight_begin(&st);
+        have_st = 1;
+    }
+    int converted = dx_normalize_upload((unsigned)i, w, h, f, ty, p, &conv, &conv_type);
+    if (converted) {
+        if (!have_st) {
+            dx_unpack_save(&st);
+            dx_unpack_tight_begin(&st);
+            have_st = 1;
+        }
         RP(glTexImage2D, F_teximg)(t1d(t), l, i, w, h, b, f, conv_type, conv);
-        dx_unpack_restore(&st);
         free(conv);
     } else {
         RP(glTexImage2D, F_teximg)(t1d(t), l, i, w, h, b, f, ty, p);
     }
+    if (have_st) dx_unpack_restore(&st);
+    free(swap);
     dx_tex_record_image2d(t, l, i, w, h, p);
     if (t == 0x84F5 && l == 0 && dx_emulated()) {
         RP(glTexParameteri, F_da)(0x0DE1, 0x2801, 0x2601);
@@ -1040,6 +1119,20 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
     if (dx_ifmt_fixed_bits(0x8058)) {
         RP(glGetTexLevelParameteriv, void (*)(unsigned, int, unsigned, int*))(
             t1d(t), l, 0x1003, &ifmt);
+    }
+    if ((f == 0x80E1 || f == 0x80E0) && ty == 0x1401 && ifmt != 0x80E1) {
+        unsigned char* swapped = NULL;
+        if (dx_bgr_swap_upload(f, w, h, p, &swapped)) {
+            dx_unpack_saved st;
+            dx_unpack_save(&st);
+            dx_unpack_tight_begin(&st);
+            unsigned tf = f == 0x80E1 ? 0x1908 : 0x1907;
+            RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, tf, 0x1401, swapped);
+            dx_unpack_restore(&st);
+            free(swapped);
+            if (t == 0x0DE1) ad_dump(0x0DE1, l, xo, yo, 0, w, h, tf);
+            return;
+        }
     }
     unsigned char* conv = NULL;
     unsigned conv_type = ty;

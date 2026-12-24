@@ -3555,6 +3555,19 @@ EXPORT void* eglCreateContext(void* d, void* cfg, void* share, const int* at) {
             DBG("[shim] ctx attr 0x2097 = 0x%x (RELEASE_BEHAVIOR validated & ignored)\n", a[1]);
             continue;
         }
+        if (a[0] == 0x31B0 || a[0] == 0x31B1) {
+            /* EGL_CONTEXT_OPENGL_DEBUG / EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE:
+             * this shim backs desktop GL with an ES context, where Mali rejects
+             * the desktop-only attribute.  ES KHR_debug does not need a context
+             * flag, and the exported GL 3.3 core emulation has no deprecated
+             * compatibility functionality to disable. */
+            if (a[1] != 0 && a[1] != 1) {
+                SET_ERR(E_BAD_ATTRIBUTE);
+                return NULL;
+            }
+            DBG("[shim] ctx attr 0x%x = %d validated\n", a[0], a[1]);
+            continue;
+        }
         fil[fk++] = a[0]; fil[fk++] = a[1];
     }
     fil[fk] = E_NONE;

@@ -302,16 +302,50 @@ typedef struct { void* visual; unsigned long visualid; int screen, depth, cls;
                  unsigned long red_mask, green_mask, blue_mask;
                  int colormap_size, bits_per_rgb; } glx_xvi;      /* = XVisualInfo */
 
+#define GLX_MAX_FBCONFIGS 512
+#define GLX_GLX_WINDOW_BIT 0x00000001
+#define GLX_GLX_PIXMAP_BIT 0x00000002
+#define GLX_GLX_PBUFFER_BIT 0x00000004
+
+/* A GLXFBConfig is not an EGLConfig: one EGLConfig can back both a root
+ * (depth-24) and an ARGB32 (depth-32) GLXFBConfig, with different X visuals.
+ * Keep the real EGLConfig and the GLX-visible identity separate. */
+typedef struct glx_fbconfig {
+    void* egl_config;
+    int id;                         /* GLX_FBCONFIG_ID */
+    int egl_id;
+    int red_size, green_size, blue_size, alpha_size;
+    int depth_size, stencil_size;
+    int sample_buffers, samples;
+    int doublebuffer, stereo;
+    int visual_id, visual_depth;
+    int x_renderable;
+    int drawable_type;
+    int bind_rgb, bind_rgba, bind_mipmap;
+    int texture_targets;
+    int y_inverted;
+    int is_argb;
+} glx_fbconfig;
 
 static pthread_mutex_t glx_mu = PTHREAD_MUTEX_INITIALIZER;
 static void* glx_edpy;
 static void* glx_xdpy;
 static void* glx_last_cfg;                    /* last configuration selected by glXChooseVisual */
+static unsigned long glx_root_masks[3] = {0xff0000, 0xff00, 0xff};
+static unsigned long glx_argb_masks[3] = {0xff0000, 0xff00, 0xff};
+static glx_fbconfig glx_cfgs[GLX_MAX_FBCONFIGS];
+static int glx_ncfgs;
+static int glx_cfgs_ready;
+static void* glx_cfgs_edpy;
+static void* glx_cfgs_xdpy;
 
+
+static int glx_swap_interval = 1;                        /* current drawable interval */
 
 #define GLX_VMAP_N 16
 static struct { unsigned long vid; void* cfg; } glx_vmap[GLX_VMAP_N];
 static int glx_vmap_next;
+static glx_fbconfig* glx_cfg_for_visual(unsigned long vid, int need_drawable);
 
 static void glx_vmap_put(unsigned long vid, void* cfg) {
     pthread_mutex_lock(&glx_mu);
@@ -326,15 +360,31 @@ static void glx_vmap_put(unsigned long vid, void* cfg) {
 
 static void* glx_vmap_get(unsigned long vid) {
     void* c = NULL;
+    int found = 0;
     pthread_mutex_lock(&glx_mu);
     for (int i = 0; i < GLX_VMAP_N && vid; i++)
-        if (glx_vmap[i].vid == vid) { c = glx_vmap[i].cfg; break; }
-    if (!c) c = glx_last_cfg;              /* fallback actual */
+        if (glx_vmap[i].vid == vid) { c = glx_vmap[i].cfg; found = 1; break; }
+    if (!found) c = glx_last_cfg;          /* fallback actual */
     pthread_mutex_unlock(&glx_mu);
+    if (!found && vid) {
+        glx_fbconfig* vc = glx_cfg_for_visual(vid, 0);
+        if (vc) c = vc;
+    }
     return c;
 }
 
-static struct { glx_xid id; void* surf; int is_pix, w, h; unsigned gc; int depth; } glx_surfs[64];
+typedef struct {
+    glx_xid id;
+    void* surf;
+    void* cfg;              /* GLXFBConfig wrapper used to create the surface */
+    int is_pix, is_pb, w, h, depth;
+    unsigned gc;
+    int swap_interval;      /* requested 0/1 (GLX max interval is 1) */
+    int swap_applied;       /* last value pushed to EGL for this surface */
+    int preserved;          /* GLX_PRESERVED_CONTENTS */
+    int largest;            /* GLX_LARGEST_PBUFFER */
+} glx_surf;
+static glx_surf glx_surfs[64];
 static glx_xid glx_next_pb = 0x7e000000UL;
 static __thread struct { glx_ctx* ctx; glx_xid draw, read; void* dpy; int is_pix; void* rt; } T_glx;
 static int glx_fbattr(void* ed, void* cfg, int attr, int* v);
@@ -866,6 +916,7 @@ static struct {
     unsigned long (*XVisualIDFromVisual)(void*);
     void* (*XGetVisualInfo)(void*, long, void*, int*);
     int (*XDefaultScreen)(void*);
+    int (*XSync)(void*, int);
     int (*XFree)(void*);          
     int ok;
 } GX;
@@ -879,12 +930,13 @@ static int glx_xlib(void) {
     *(void**)&GX.XVisualIDFromVisual  = dlsym(h, "XVisualIDFromVisual");
     *(void**)&GX.XGetVisualInfo       = dlsym(h, "XGetVisualInfo");
     *(void**)&GX.XDefaultScreen       = dlsym(h, "XDefaultScreen");
+    *(void**)&GX.XSync                = dlsym(h, "XSync");
     *(void**)&GX.XFree = dlsym(h, "XFree");  
     GX.ok = GX.XDefaultVisual && GX.XVisualIDFromVisual && GX.XGetVisualInfo && GX.XDefaultScreen;
     return GX.ok;
 }
 
-/* Single visual: root visual (same reported by libEGL shim). Released with XFree. */
+/* ---------- X11 visual / GLX FBConfig table ---------- */
 static void* glx_root_vi(void* xdpy, int screen) {
     if (!glx_xlib()) return NULL;
     if (screen < 0) screen = GX.XDefaultScreen(xdpy);
@@ -894,29 +946,234 @@ static void* glx_root_vi(void* xdpy, int screen) {
     return GX.XGetVisualInfo(xdpy, 1 /*VisualIDMask*/, &t, &n);
 }
 
-static void* glx_vi_depth(void* xdpy, int depth) {
-    if (!glx_xlib()) return NULL;
+static glx_xvi* glx_visual_by_id(void* xdpy, unsigned long vid)
+{
+    if (!glx_xlib() || !vid) return NULL;
     glx_xvi t; memset(&t, 0, sizeof t);
-    t.screen = GX.XDefaultScreen(xdpy);
-    t.depth = depth; t.cls = 4;
+    t.visualid = vid;
     int n = 0;
-    glx_xvi* l = GX.XGetVisualInfo(xdpy, 2|4|8, &t, &n);
-    if (!l || n < 1 || depth != 32) return l;
-    const char* e = getenv("GLX_ARGB_VISUAL");       /* ex: 0x44 */
-    unsigned long want = e ? strtoul(e, NULL, 0) : 0;
-    for (int i = 0; i < n; i++) {
-        int ok = want ? l[i].visualid == want
-                      : (l[i].red_mask == 0xff0000 && l[i].green_mask == 0xff00 &&
-                         l[i].blue_mask == 0xff);
-        if (ok) { glx_xvi s = l[0]; l[0] = l[i]; l[i] = s; break; }
+    glx_xvi* l = GX.XGetVisualInfo(xdpy, 1 /*VisualIDMask*/, &t, &n);
+    if (!l || n < 1) {
+        if (l && GX.XFree) GX.XFree(l);
+        return NULL;
     }
     return l;
 }
 
-static int glx_cfg_depth(void* ed, void* cfg) {
-    if (getenv("GLX_FORCE_DEPTH24")) return 24;
-    int a = 0;
-    return (eglGetConfigAttrib(ed, cfg, 0x3021, &a) && a > 0) ? 32 : 24;
+static glx_fbconfig* glx_find_cfg(void* cfg)
+{
+    if (!cfg) return NULL;
+    for (int i = 0; i < glx_ncfgs; i++)
+        if ((void*)&glx_cfgs[i] == cfg) return &glx_cfgs[i];
+    return NULL;
+}
+
+/* Underlying EGLConfig for a GLXFBConfig wrapper.  Internal EGL calls must
+ * use this, never the wrapper pointer itself. */
+static void* glx_egl_config(void* ed, void* cfg)
+{
+    (void)ed;
+    glx_fbconfig* c = glx_find_cfg(cfg);
+    return c ? c->egl_config : NULL;
+}
+
+static int glx_cfg_id(void* cfg)
+{
+    glx_fbconfig* c = glx_find_cfg(cfg);
+    return c ? c->id : 0;
+}
+
+static glx_fbconfig* glx_cfg_for_visual(unsigned long vid, int need_drawable)
+{
+    glx_fbconfig* best = NULL;
+    if (!vid) return NULL;
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < glx_ncfgs; i++) {
+        glx_fbconfig* c = &glx_cfgs[i];
+        if ((unsigned long)c->visual_id != vid) continue;
+        if (need_drawable && !(c->drawable_type & need_drawable)) continue;
+        if (!best) best = c;
+        if (!c->is_argb && (c->drawable_type & need_drawable)) { best = c; break; }
+    }
+    pthread_mutex_unlock(&glx_mu);
+    return best;
+}
+
+static int glx_cfg_has_drawable(void* cfg, int bit)
+{
+    glx_fbconfig* c = glx_find_cfg(cfg);
+    return c && (c->drawable_type & bit);
+}
+
+static void glx_clear_vmap_locked(void)
+{
+    memset(glx_vmap, 0, sizeof glx_vmap);
+    glx_vmap_next = 0;
+}
+
+/* Build GLXFBConfig wrappers from EGLConfigs.  Each EGLConfig gets a root
+ * (default X visual) GLXFBConfig; alpha-capable configs also get an ARGB32
+ * variant bound to the depth-32 TrueColor visual.  This is what lets one GLX
+ * process expose both root depth-24 and ARGB depth-32 window configs. */
+static void glx_build_configs(void* ed, void* xdpy)
+{
+    glx_clear_vmap_locked();
+    glx_ncfgs = 0;
+    glx_cfgs_ready = 0;
+    glx_cfgs_edpy = ed;
+    glx_cfgs_xdpy = xdpy;
+
+    glx_xvi root; memset(&root, 0, sizeof root);
+    int have_root = 0;
+    glx_xvi* rv = glx_root_vi(xdpy, -1);
+    if (rv) {
+        root = *(glx_xvi*)rv; have_root = 1;
+        glx_root_masks[0] = root.red_mask; glx_root_masks[1] = root.green_mask;
+        glx_root_masks[2] = root.blue_mask;
+        if (GX.XFree) GX.XFree(rv);
+    }
+    if (!have_root) {
+        /* Minimal fallback if the Xlib lookup is unavailable: keep EGL
+         * context/surfaceless paths working, but no X visual is claimed. */
+        root.screen = 0;
+        root.depth = 0;
+        root.red_mask = 0xff0000; root.green_mask = 0xff00; root.blue_mask = 0xff;
+    }
+
+    glx_xvi argb; memset(&argb, 0, sizeof argb);
+    int have_argb = 0;
+    if (have_root && !getenv("GLX_FORCE_DEPTH24") && glx_xlib()) {
+        glx_xvi t; memset(&t, 0, sizeof t);
+        t.screen = root.screen; t.depth = 32; t.cls = 4;
+        int n = 0;
+        glx_xvi* vs = GX.XGetVisualInfo(xdpy, 2 /*screen*/ | 4 /*depth*/ | 8 /*class*/, &t, &n);
+        if (vs && n > 0) {
+            const char* e = getenv("GLX_ARGB_VISUAL");
+            unsigned long want = e ? strtoul(e, NULL, 0) : 0;
+            int best = -1, fallback = -1;
+            for (int i = 0; i < n; i++) {
+                if (want) {
+                    if (vs[i].visualid == want) { best = i; break; }
+                } else if (vs[i].red_mask == root.red_mask &&
+                           vs[i].green_mask == root.green_mask &&
+                           vs[i].blue_mask == root.blue_mask) {
+                    best = i; break;
+                } else if (fallback < 0 &&
+                           vs[i].red_mask == 0xff0000 &&
+                           vs[i].green_mask == 0xff00 &&
+                           vs[i].blue_mask == 0x0000ff) {
+                    fallback = i;
+                }
+            }
+            if (best < 0 && !want) best = fallback;
+            if (best >= 0) {
+                argb = vs[best]; have_argb = 1;
+                glx_argb_masks[0] = argb.red_mask; glx_argb_masks[1] = argb.green_mask;
+                glx_argb_masks[2] = argb.blue_mask;
+            }
+            if (GX.XFree) GX.XFree(vs);
+        }
+    }
+
+    void* ecfgs[256];
+    int ne = 0;
+    if (!eglGetConfigs(ed, ecfgs, 256, &ne) || ne <= 0)
+        return;
+
+    const int tfp = glx_tfp_enabled();
+    for (int ei = 0; ei < ne && glx_ncfgs < GLX_MAX_FBCONFIGS; ei++) {
+        void* ec = ecfgs[ei];
+        int eid = 0, st = 0, r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
+        int sb = 0, ss = 0;
+        eglGetConfigAttrib(ed, ec, 0x3028 /*EGL_CONFIG_ID*/, &eid);
+        eglGetConfigAttrib(ed, ec, 0x3033 /*EGL_SURFACE_TYPE*/, &st);
+        eglGetConfigAttrib(ed, ec, 0x3024 /*EGL_RED_SIZE*/, &r);
+        eglGetConfigAttrib(ed, ec, 0x3023 /*EGL_GREEN_SIZE*/, &g);
+        eglGetConfigAttrib(ed, ec, 0x3022 /*EGL_BLUE_SIZE*/, &b);
+        eglGetConfigAttrib(ed, ec, 0x3021 /*EGL_ALPHA_SIZE*/, &a);
+        eglGetConfigAttrib(ed, ec, 0x3025 /*EGL_DEPTH_SIZE*/, &d);
+        eglGetConfigAttrib(ed, ec, 0x3026 /*EGL_STENCIL_SIZE*/, &s);
+        eglGetConfigAttrib(ed, ec, 0x3032 /*EGL_SAMPLE_BUFFERS*/, &sb);
+        eglGetConfigAttrib(ed, ec, 0x3031 /*EGL_SAMPLES*/, &ss);
+
+        int drawable = 0;
+        if (st & 0x4) drawable |= GLX_GLX_WINDOW_BIT;      /* EGL_WINDOW_BIT */
+        if (st & 0x1) drawable |= GLX_GLX_PBUFFER_BIT | GLX_GLX_PIXMAP_BIT;
+        if (tfp && (st & 0x4)) drawable |= GLX_GLX_PIXMAP_BIT; /* TFP pixmaps */
+        if (!drawable) continue;
+
+        int vis = (have_root && (drawable & GLX_GLX_WINDOW_BIT)) ? (int)root.visualid : 0;
+        int vdepth = vis ? root.depth : 0;
+
+        glx_fbconfig* c = &glx_cfgs[glx_ncfgs++];
+        memset(c, 0, sizeof *c);
+        c->egl_config = ec;
+        c->id = glx_ncfgs;             /* unique GLX_FBCONFIG_ID */
+        c->egl_id = eid;
+        c->red_size = r; c->green_size = g; c->blue_size = b; c->alpha_size = a;
+        c->depth_size = d; c->stencil_size = s;
+        c->sample_buffers = sb; c->samples = ss;
+        c->doublebuffer = 1; c->stereo = 0;
+        c->visual_id = vis;
+        c->visual_depth = vdepth;
+        c->x_renderable = vis ? 1 : 0;
+        c->drawable_type = drawable;
+        c->bind_rgb = tfp && vis && (vdepth == 24);
+        c->bind_rgba = tfp && vis && (vdepth == 32);
+        c->bind_mipmap = 0;
+        c->texture_targets = tfp ? 2 /* GLX_TEXTURE_2D_BIT_EXT */ : 0;
+        c->y_inverted = tfp ? 1 : 0;
+        c->is_argb = 0;
+
+        if (have_argb && (a > 0) && (drawable & GLX_GLX_WINDOW_BIT) &&
+            glx_ncfgs < GLX_MAX_FBCONFIGS) {
+            c = &glx_cfgs[glx_ncfgs++];
+            memset(c, 0, sizeof *c);
+            c->egl_config = ec;
+            c->id = glx_ncfgs;
+            c->egl_id = eid;
+            c->red_size = r; c->green_size = g; c->blue_size = b; c->alpha_size = a;
+            c->depth_size = d; c->stencil_size = s;
+            c->sample_buffers = sb; c->samples = ss;
+            c->doublebuffer = 1; c->stereo = 0;
+            c->visual_id = (int)argb.visualid;
+            c->visual_depth = 32;
+            c->x_renderable = 1;
+            c->drawable_type = drawable;
+            c->bind_rgb = 0;
+            c->bind_rgba = tfp ? 1 : 0;
+            c->bind_mipmap = 0;
+            c->texture_targets = tfp ? 2 : 0;
+            c->y_inverted = tfp ? 1 : 0;
+            c->is_argb = 1;
+        }
+    }
+    if (!glx_ncfgs) return;
+
+    glx_cfgs_ready = 1;
+    /* Default selection: prefer a root-visual, window+pbuffer, RGB8 config. */
+    glx_last_cfg = &glx_cfgs[0];
+    for (int i = 0; i < glx_ncfgs; i++) {
+        glx_fbconfig* c = &glx_cfgs[i];
+        if (!c->is_argb && c->visual_id && (c->drawable_type & GLX_GLX_WINDOW_BIT) &&
+            c->red_size >= 8 && c->green_size >= 8 && c->blue_size >= 8 &&
+            (c->drawable_type & GLX_GLX_PBUFFER_BIT)) {
+            glx_last_cfg = c;
+            break;
+        }
+    }
+    if (glx_edpy && glx_xdpy && glx_debug_enabled())
+        fprintf(stderr, "[glx] built %d GLXFBConfigs (root=0x%lx depth=%d, argb=0x%lx%s)\n",
+                glx_ncfgs, (unsigned long)root.visualid, root.depth,
+                (unsigned long)argb.visualid, have_argb ? "" : " absent");
+}
+
+static void glx_ensure_configs(void* ed)
+{
+    pthread_mutex_lock(&glx_mu);
+    if (!(glx_cfgs_ready && glx_cfgs_edpy == ed && glx_cfgs_xdpy == glx_xdpy))
+        glx_build_configs(ed, glx_xdpy);
+    pthread_mutex_unlock(&glx_mu);
 }
 
 /* ---------- Display / Configurations ---------- */
@@ -928,114 +1185,240 @@ static void* glx_display(void* xdpy) {
     if (d && eglInitialize(d, &a, &b)) {
         eglBindAPI(0x30A0);                       /* OPENGL_ES_API */
         glx_edpy = d; glx_xdpy = xdpy;
+        glx_build_configs(d, xdpy);
     } else d = NULL;
     pthread_mutex_unlock(&glx_mu);
     return d;
 }
 
-/* GLX attributes -> EGL. fb=1: key-value list (FBConfig); fb=0: glXChooseVisual style (booleans without values) */
-static int glx_attribs(const int* a, int fb, int* o) {
-    int n = 0, rgb = 0, surf = 0, depth = 0;
-#define PUT(k, v) do { if (n < 56) { o[n++] = (k); o[n++] = (v); } } while (0)
-    while (a && *a) {
-        int k = *a++;
-        if (!fb && (k == 1 || k == 4 || k == 5 || k == 6)) continue;   /* USE_GL, RGBA, DOUBLEBUFFER, STEREO */
-        int v = *a++;
-        switch (k) {
-        case 2:  PUT(0x3020, v); break;                  /* BUFFER_SIZE */
-        case 8:  PUT(0x3024, v); rgb = 1; break;         /* RED */
-        case 9:  PUT(0x3023, v); rgb = 1; break;         /* GREEN */
-        case 10: PUT(0x3022, v); rgb = 1; break;         /* BLUE */
-        case 11: PUT(0x3021, v); break;                  /* ALPHA */
-        case 12: PUT(0x3025, v); depth = 1; break;       /* DEPTH */
-        case 13: PUT(0x3026, v); break;                  /* STENCIL */
-        case 100000: PUT(0x3032, v); break;              /* SAMPLE_BUFFERS */
-        case 100001: PUT(0x3031, v); break;              /* SAMPLES */
-        case 0x8010: {                                   /* DRAWABLE_TYPE */
-            int s = ((v & 1) ? 4 : 0) | ((v & 6) ? 1 : 0);   /* WINDOW->EGL_WINDOW, PIXMAP/PBUFFER->EGL_PBUFFER */
-            if (s) { PUT(0x3033, s); surf = 1; }
-            break; }
-        default: break;
-        }
-    }
-    if (!rgb) { PUT(0x3024, 8); PUT(0x3023, 8); PUT(0x3022, 8); }
-    if (!surf) PUT(0x3033, 4);                           /* EGL_WINDOW_BIT */
-    if (fb && !depth) PUT(0x3025, 24);                   /* prefer a usable depth buffer when unconstrained */
-    PUT(0x3040, 0x5);                                    /* RENDERABLE_TYPE: ES1 | ES2 */
-    o[n] = 0x3038;
-#undef PUT
-    return n;
+/* ---------- GLX FBConfig selection (spec/GLX 1.4 matching + sorting) ---------- */
+static int glx_is_dont_care(int v)
+{
+    return (unsigned)v == 0xFFFFFFFFu;
 }
 
-static int glx_choose(void* ed, const int* a, int fb, void** out, int max) {
-    int at[64], n = 0;
-    if (!a || !*a) {                                     /* no constraints: all configurations */
-        if (!eglGetConfigs(ed, out, max, &n)) return 0;
-        return n;
+static int glx_cfg_attr_match(const glx_fbconfig* c, int k, int v)
+{
+    if (glx_is_dont_care(v)) return 1;
+    switch (k) {
+    case 2:  return (c->red_size + c->green_size + c->blue_size + c->alpha_size) >= v; /* GLX_BUFFER_SIZE */
+    case 3:  return v == 0;                             /* GLX_LEVEL */
+    case 5:  return c->doublebuffer == (v != 0);        /* GLX_DOUBLEBUFFER */
+    case 6:  return c->stereo == (v != 0);              /* GLX_STEREO */
+    case 7:  return v <= 0;                             /* GLX_AUX_BUFFERS */
+    case 8:  return c->red_size >= v;
+    case 9:  return c->green_size >= v;
+    case 10: return c->blue_size >= v;
+    case 11: return c->alpha_size >= v;
+    case 12: return c->depth_size >= v;
+    case 13: return c->stencil_size >= v;
+    case 14: case 15: case 16: case 17: return v <= 0;  /* GLX_ACCUM_* */
+    case 0x20: return v == 0x8000;                      /* GLX_CONFIG_CAVEAT == GLX_NONE */
+    case 0x22: return v == 0x8002;                      /* GLX_X_VISUAL_TYPE == TRUE_COLOR */
+    case 0x23: return v == 0x8000 || v == 0;            /* GLX_TRANSPARENT_TYPE == NONE */
+    case 0x8010:                                        /* GLX_DRAWABLE_TYPE */
+        return (v == 0) || ((v & ~c->drawable_type) == 0);
+    case 0x8011: return (v & ~1) == 0;                  /* GLX_RENDER_TYPE: RGBA_BIT only */
+    case 0x8012: return c->x_renderable == (v != 0);    /* GLX_X_RENDERABLE */
+    case 0x8013: return c->id == v;                     /* GLX_FBCONFIG_ID */
+    case 0x20B2: return v == 0;                         /* sRGB capable: unsupported */
+    case 0x20D0: return v ? (c->bind_rgb != 0) : 1;     /* GLX_BIND_TO_TEXTURE_RGB_EXT */
+    case 0x20D1: return v ? (c->bind_rgba != 0) : 1;    /* GLX_BIND_TO_TEXTURE_RGBA_EXT */
+    case 0x20D2: return v ? (c->bind_mipmap != 0) : 1;  /* GLX_BIND_TO_MIPMAP_TEXTURE_EXT */
+    case 0x20D3: return (v & ~c->texture_targets) == 0; /* GLX_BIND_TO_TEXTURE_TARGETS_EXT */
+    case 0x20D4: return v ? (c->y_inverted != 0) : 1;   /* GLX_Y_INVERTED_EXT */
+    case 100000: return c->sample_buffers >= v;
+    case 100001: return c->samples >= v;
+    default: return 1;
     }
-    int m = glx_attribs(a, fb, at);
-    if (eglChooseConfig(ed, at, out, max, &n) && n) return n;
-    for (int i = 0; i < m; i += 2)
-        if (at[i]==0x3021 || at[i]==0x3025 || at[i]==0x3026 || at[i]==0x3031 || at[i]==0x3032)
-            at[i+1] = 0;   /* alpha, depth, stencil, samples */
-    if (eglChooseConfig(ed, at, out, max, &n) && n) return n;
+}
+
+static int glx_cfg_match_list(const glx_fbconfig* c, const int* a, int fb)
+{
+    if (!a) return 1;
+    for (int i = 0; a[i]; ) {
+        int k = a[i++];
+        if (!fb) {
+            if (k == 1 || k == 4) continue;             /* GLX_USE_GL, GLX_RGBA tokens */
+            if (k == 5) { if (!c->doublebuffer) return 0; continue; } /* GLX_DOUBLEBUFFER token */
+            if (k == 6) { if (!c->stereo) return 0; continue; }       /* GLX_STEREO token */
+        }
+        int v = a[i++];
+        if (!glx_cfg_attr_match(c, k, v)) return 0;
+    }
+    return 1;
+}
+
+/* GLX 1.4 best-match ordering (mirrors mesa/src/glx/glxcmds.c:fbconfig_compare
+ * precedence order; ties keep build order so root configs stay before ARGB). */
+static int glx_prefer_larger_or_zero(int a, int b)
+{
+    if (a == b) return 0;
+    if (a == 0) return -1;
+    if (b == 0) return 1;
+    return a > b ? -1 : 1;
+}
+
+static int glx_cfg_cmp(const glx_fbconfig* a, const glx_fbconfig* b)
+{
+    int r, ga, gb;
+    r = glx_prefer_larger_or_zero(a->red_size, b->red_size);   if (r) return r;
+    r = glx_prefer_larger_or_zero(a->green_size, b->green_size); if (r) return r;
+    r = glx_prefer_larger_or_zero(a->blue_size, b->blue_size); if (r) return r;
+    r = glx_prefer_larger_or_zero(a->alpha_size, b->alpha_size); if (r) return r;
+    ga = a->red_size + a->green_size + a->blue_size;
+    gb = b->red_size + b->green_size + b->blue_size;
+    if (ga != gb) return ga < gb ? -1 : 1;
+    if (a->doublebuffer != b->doublebuffer) return a->doublebuffer ? 1 : -1;
+    if (a->sample_buffers != b->sample_buffers)
+        return a->sample_buffers < b->sample_buffers ? -1 : 1;
+    if (a->samples != b->samples) return a->samples < b->samples ? -1 : 1;
+    r = glx_prefer_larger_or_zero(a->depth_size, b->depth_size); if (r) return r;
+    if (a->stencil_size != b->stencil_size)
+        return a->stencil_size < b->stencil_size ? -1 : 1;
     return 0;
 }
 
-/* GLX_* (attribute) -> value, from an EGL configuration. 0 = ok, 2 = GLX_BAD_ATTRIBUTE */
+static int glx_choose(void* ed, const int* a, int fb, void** out, int max)
+{
+    glx_ensure_configs(ed);
+    if (!out || max <= 0 || !glx_cfgs_ready) return 0;
+
+    int only_id = -1;
+    if (a) {
+        for (int i = 0; a[i]; ) {
+            int k = a[i++];
+            if (!fb && (k == 1 || k == 4 || k == 5 || k == 6)) continue;
+            int v = a[i++];
+            if (k == 0x8013) { only_id = v; break; }    /* GLX_FBCONFIG_ID ignores other attrs */
+        }
+    }
+
+    glx_fbconfig* m[GLX_MAX_FBCONFIGS];
+    int n = 0, ncfgs = 0;
+    pthread_mutex_lock(&glx_mu);
+    if (glx_cfgs_ready) ncfgs = glx_ncfgs;
+    for (int i = 0; i < ncfgs; i++) {
+        glx_fbconfig* c = &glx_cfgs[i];
+        if (!fb && !c->visual_id) continue;              /* glXChooseVisual needs a visual */
+        if (only_id >= 0) {
+            if (c->id != only_id) continue;
+        } else if (a && !glx_cfg_match_list(c, a, fb)) {
+            continue;
+        }
+        m[n++] = c;
+    }
+    pthread_mutex_unlock(&glx_mu);
+    if (!n) return 0;
+
+    if (a) {
+        for (int i = 1; i < n; i++) {
+            glx_fbconfig* key = m[i];
+            int j = i - 1;
+            while (j >= 0 && glx_cfg_cmp(m[j], key) > 0) {
+                m[j + 1] = m[j];
+                j--;
+            }
+            m[j + 1] = key;
+        }
+    }
+    int cnt = n < max ? n : max;
+    for (int i = 0; i < cnt; i++) out[i] = m[i];
+    return cnt;
+}
+
+/* GLX_* (attribute) -> value, from the per-config wrapper. 0 = ok, 2 = BAD_ATTRIBUTE */
 static int glx_fbattr(void* ed, void* cfg, int attr, int* v) {
-    int e = 0;
-#define EGLA(code) (eglGetConfigAttrib(ed, cfg, (code), &e) ? (*v = e, 0) : 2)
+    (void)ed;
+    glx_fbconfig* c = glx_find_cfg(cfg);
+    if (!c || !v) return 2;
     switch (attr) {
     case 1: *v = 1; return 0;                            /* USE_GL */
-    case 2: return EGLA(0x3020);                         /* BUFFER_SIZE */
+    case 2: *v = c->red_size + c->green_size + c->blue_size + c->alpha_size; return 0;
     case 3: *v = 0; return 0;                            /* LEVEL */
     case 4: *v = 1; return 0;                            /* RGBA */
-    case 5: *v = 1; return 0;                            /* DOUBLEBUFFER */
-    case 6: case 7: *v = 0; return 0;                    /* STEREO, AUX_BUFFERS */
-    case 8:  return EGLA(0x3024);
-    case 9:  return EGLA(0x3023);
-    case 10: return EGLA(0x3022);
-    case 11: return EGLA(0x3021);
-    case 12: return EGLA(0x3025);
-    case 13: return EGLA(0x3026);
+    case 5: *v = c->doublebuffer; return 0;
+    case 6: *v = c->stereo; return 0;
+    case 7: *v = 0; return 0;                            /* AUX_BUFFERS */
+    case 8: *v = c->red_size; return 0;
+    case 9: *v = c->green_size; return 0;
+    case 10: *v = c->blue_size; return 0;
+    case 11: *v = c->alpha_size; return 0;
+    case 12: *v = c->depth_size; return 0;
+    case 13: *v = c->stencil_size; return 0;
     case 14: case 15: case 16: case 17: *v = 0; return 0;        /* ACCUM_* */
     case 0x20: *v = 0x8000; return 0;                    /* CONFIG_CAVEAT = GLX_NONE */
     case 0x22: *v = 0x8002; return 0;                    /* X_VISUAL_TYPE = TRUE_COLOR */
     case 0x23: *v = 0x8000; return 0;                    /* TRANSPARENT_TYPE = NONE */
-case 0x800B: {
-    glx_xvi* vi = glx_vi_depth(glx_xdpy, glx_cfg_depth(ed, cfg));
-    if (!vi) return 2;
-    *v = (int)vi->visualid;
-    if (GX.XFree) GX.XFree(vi);
-    return 0;
-}
-    case 0x800C: *v = 0; return 0;                        /* GLX_SCREEN */
+    case 0x800B: *v = c->visual_id; return 0;            /* GLX_VISUAL_ID */
+    case 0x800C: *v = 0; return 0;                       /* GLX_SCREEN */
     case 0x25: case 0x26: case 0x27: case 0x28: *v = 0; return 0;  /* TRANSPARENT_*_VALUE */
-    case 0x8010: *v = 1 | 2 | 4; return 0;               /* DRAWABLE_TYPE: WINDOW | PIXMAP | PBUFFER */
+    case 0x8010: *v = c->drawable_type; return 0;
     case 0x8011: *v = 1; return 0;                       /* RENDER_TYPE = RGBA_BIT */
-    case 0x8012: *v = 1; return 0;                       /* X_RENDERABLE */
-    case 0x8013: return EGLA(0x3028);                    /* FBCONFIG_ID */
-    case 0x8016: case 0x8017: *v = 4096; return 0;       /* MAX_PBUFFER_WIDTH/HEIGHT */
-    case 0x8018: *v = 4096 * 4096; return 0;             /* MAX_PBUFFER_PIXELS */
+    case 0x8012: *v = c->x_renderable; return 0;
+    case 0x8013: *v = c->id; return 0;                   /* GLX_FBCONFIG_ID */
+    case 0x8016: case 0x8017: *v = 4096; return 0;
+    case 0x8018: *v = 4096 * 4096; return 0;
     case 0x20B2: *v = 0; return 0;                       /* FRAMEBUFFER_SRGB_CAPABLE */
-    case 0x20D0: *v = glx_tfp_enabled() && glx_cfg_depth(ed, cfg) == 24; return 0; /* BIND_TO_TEXTURE_RGB */
-    case 0x20D1: *v = glx_tfp_enabled() && glx_cfg_depth(ed, cfg) == 32; return 0; /* BIND_TO_TEXTURE_RGBA */
-    case 0x20D2: *v = 0; return 0;                       /* BIND_TO_MIPMAP_TEXTURE */
-    case 0x20D3: *v = glx_tfp_enabled() ? 2 : 0; return 0; /* TEXTURE_2D_BIT */
-    case 0x20D4: *v = glx_tfp_enabled() ? 1 : 0; return 0; /* Y_INVERTED for AHB-backed pixmaps */
-    case 100000: return EGLA(0x3032);                    /* SAMPLE_BUFFERS */
-    case 100001: return EGLA(0x3031);                    /* SAMPLES */
+    case 0x20D0: *v = c->bind_rgb; return 0;             /* BIND_TO_TEXTURE_RGB */
+    case 0x20D1: *v = c->bind_rgba; return 0;            /* BIND_TO_TEXTURE_RGBA */
+    case 0x20D2: *v = c->bind_mipmap; return 0;
+    case 0x20D3: *v = c->texture_targets; return 0;
+    case 0x20D4: *v = c->y_inverted; return 0;
+    case 100000: *v = c->sample_buffers; return 0;
+    case 100001: *v = c->samples; return 0;
     default: if (glx_debug_enabled()) fprintf(stderr,"[glx] FBattr 0x%x unsupported\n",attr); return 2;
     }
-#undef EGLA
 }
 
 static void* glx_default_cfg(void* ed) {
-    static const int at[] = { 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3033, 4, 0x3040, 0x5, 0x3038 };
-    void* c = NULL; int n = 0;
-    if (eglChooseConfig(ed, at, &c, 1, &n) && n) return c;
-    return NULL;
+    glx_ensure_configs(ed);
+    if (!glx_cfgs_ready) return NULL;
+    glx_fbconfig* best = NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < glx_ncfgs; i++) {
+            glx_fbconfig* c = &glx_cfgs[i];
+            if (c->is_argb || !c->visual_id || !(c->drawable_type & GLX_GLX_WINDOW_BIT))
+                continue;
+            if (pass == 0 && c->depth_size < 24) continue;
+            if (c->red_size >= 8 && c->green_size >= 8 && c->blue_size >= 8 &&
+                (c->drawable_type & GLX_GLX_PBUFFER_BIT)) {
+                return c;
+            }
+            if (!best) best = c;
+        }
+        if (best) return best;
+    }
+    for (int i = 0; i < glx_ncfgs; i++)
+        if (glx_cfgs[i].drawable_type & GLX_GLX_WINDOW_BIT) return &glx_cfgs[i];
+    return &glx_cfgs[0];
+}
+
+static void glx_surface_apply_interval(void* ed, glx_xid id)
+{
+    if (!ed || !id) return;
+    void* surf = NULL;
+    int want = 1, cur = 1;
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < 64; i++) {
+        if (glx_surfs[i].id != id) continue;
+        want = glx_surfs[i].swap_interval;
+        cur = glx_surfs[i].swap_applied;
+        surf = glx_surfs[i].surf;
+        break;
+    }
+    pthread_mutex_unlock(&glx_mu);
+    if (!surf || want == cur) return;
+    if (eglSwapInterval(ed, want)) {
+        pthread_mutex_lock(&glx_mu);
+        for (int i = 0; i < 64; i++)
+            if (glx_surfs[i].id == id || glx_surfs[i].surf == surf) {
+                glx_surfs[i].swap_applied = want;
+                if (glx_surfs[i].id == id) break;
+            }
+        pthread_mutex_unlock(&glx_mu);
+        glx_swap_interval = want;
+    }
 }
 
 /* ---------- Drawables: Window XID -> EGLSurface (created on first use) ---------- */
@@ -1046,10 +1429,17 @@ static void* glx_surface(void* ed, glx_xid id, void* cfg) {
     pthread_mutex_unlock(&glx_mu);
     if (s) return s;
     if (!cfg) cfg = glx_default_cfg(ed);
-    s = eglCreateWindowSurface(ed, cfg, id, NULL);
+    void* ecfg = glx_egl_config(ed, cfg);
+    if (!ecfg) return NULL;
+    s = eglCreateWindowSurface(ed, ecfg, id, NULL);
     if (!s) return NULL;
     pthread_mutex_lock(&glx_mu);
-    for (int i = 0; i < 64; i++) if (!glx_surfs[i].id) { glx_surfs[i].id = id; glx_surfs[i].surf = s; break; }
+    for (int i = 0; i < 64; i++) if (!glx_surfs[i].id) {
+        glx_surfs[i] = (glx_surf){0};
+        glx_surfs[i].id = id; glx_surfs[i].surf = s; glx_surfs[i].cfg = cfg;
+        glx_surfs[i].swap_interval = 1;
+        break;
+    }
     pthread_mutex_unlock(&glx_mu);
     return s;
 }
@@ -1065,7 +1455,11 @@ static void* glx_surface_find(glx_xid id) {
 static void* glx_surface_drop(glx_xid id) {
     void* s = NULL;
     pthread_mutex_lock(&glx_mu);
-    for (int i = 0; i < 64; i++) if (glx_surfs[i].id == id) { s = glx_surfs[i].surf; glx_surfs[i].id = 0; glx_surfs[i].surf = NULL; break; }
+    for (int i = 0; i < 64; i++) if (glx_surfs[i].id == id) {
+        s = glx_surfs[i].surf;
+        memset(&glx_surfs[i], 0, sizeof glx_surfs[i]);
+        break;
+    }
     pthread_mutex_unlock(&glx_mu);
     return s;
 }
@@ -1085,14 +1479,21 @@ static xcb_connection_t* glx_xcb(void* xdpy) {
 
 /* Lorie's private DRI3 request exports the backing AHardwareBuffer to a socket FD. */
 typedef struct { unsigned char major, minor; unsigned short length; unsigned pixmap; } glx_ahb_request;
+/* GLX_EXT_texture_from_pixmap does not restrict a color buffer to one GL
+ * texture.  Track every texture that bound the pixmap so release detaches
+ * all of them and destroys the shared EGLImage once. */
+#define GLX_TFP_MAX_BINDS 16
+typedef struct {
+    glx_ctx* ctx;
+    unsigned texture, unit;
+} glx_tfp_bind;
 typedef struct {
     glx_xid id, pixmap;
     void* ahb;
     void* image;
-    glx_ctx* bound_ctx;
-    unsigned bound_texture, bound_unit;
-    int width, height, depth, format;
-    int bound;
+    int width, height, depth, format, cfg_id;
+    glx_tfp_bind binds[GLX_TFP_MAX_BINDS];
+    int nbind;
 } glx_texpix;
 static glx_texpix glx_texpixmaps[64];
 static int (*glx_ahb_recv)(int, void**);
@@ -1151,15 +1552,34 @@ static void* glx_tfp_export(void* dpy, glx_xid pixmap) {
 }
 
 static glx_texpix* glx_tfp_find(glx_xid id) {
+    if (!id) return NULL;
     for (int i = 0; i < 64; i++)
         if (glx_texpixmaps[i].id == id) return &glx_texpixmaps[i];
     return NULL;
 }
 
-static glx_xid glx_tfp_create(void* dpy, glx_xid pixmap, const int* attrs) {
+static void glx_tfp_add_bind(glx_texpix* t, glx_ctx* ctx, unsigned tex, unsigned unit)
+{
+    for (int i = 0; i < t->nbind; i++) {
+        if (t->binds[i].ctx == ctx && t->binds[i].texture == tex &&
+            t->binds[i].unit == unit)
+            return;
+    }
+    if (t->nbind >= GLX_TFP_MAX_BINDS) {
+        if (glx_debug_enabled())
+            fprintf(stderr, "[glx] TFP bind limit (%d) reached for pixmap 0x%lx\n",
+                    GLX_TFP_MAX_BINDS, (unsigned long)t->pixmap);
+        return;
+    }
+    t->binds[t->nbind++] = (glx_tfp_bind){ctx, tex, unit};
+}
+
+static glx_xid glx_tfp_create(void* dpy, void* cfgb, glx_xid pixmap, const int* attrs) {
     void* ed = glx_display(dpy);
     xcb_connection_t* conn = glx_xcb(dpy);
     if (!ed || !conn || !glx_tfp_enabled()) return 0;
+    glx_fbconfig* fbc = glx_find_cfg(cfgb);
+    if (!fbc) return 0;
     int format = 0, target = 0, mipmap = 0;
     for (const int* a = attrs; a && a[0]; a += 2) {
         if (a[0] == 0x20D5) format = a[1];
@@ -1167,15 +1587,23 @@ static glx_xid glx_tfp_create(void* dpy, glx_xid pixmap, const int* attrs) {
         else if (a[0] == 0x20D7) mipmap = a[1];
         else return 0;
     }
-    if ((format != 0x20D9 && format != 0x20DA) ||
-        (target && target != 0x20DC) || mipmap) return 0;
+    if (mipmap || (target && target != 0x20DC)) return 0;
     xcb_get_geometry_reply_t* geometry = xcb_get_geometry_reply(conn,
         xcb_get_geometry(conn, (xcb_drawable_t)pixmap), NULL);
     if (!geometry) return 0;
     int width = geometry->width, height = geometry->height, depth = geometry->depth;
     free(geometry);
-    if (!width || !height || (depth == 24 ? format != 0x20D9 :
-                             depth == 32 ? format != 0x20DA : 1)) return 0;
+    if (!width || !height) return 0;
+    if (!format) format = depth == 24 ? 0x20D9 : depth == 32 ? 0x20DA : 0;
+    if (format != 0x20D9 && format != 0x20DA) return 0;
+    if (fbc) {
+        if (format == 0x20D9 && !fbc->bind_rgb) return 0;
+        if (format == 0x20DA && !fbc->bind_rgba) return 0;
+        if (target == 0x20DC && !(fbc->texture_targets & 2)) return 0;
+    }
+    if (!(depth == 24 ? format == 0x20D9 : depth == 32 ? format == 0x20DA : 0))
+        return 0;
+    int cfg_id = fbc ? fbc->id : 0;
 
     void* buffer = NULL;                                
     if (glx_tfp_ahb_wanted() && glx_tfp_ready()) {
@@ -1195,7 +1623,8 @@ static glx_xid glx_tfp_create(void* dpy, glx_xid pixmap, const int* attrs) {
     for (int i = 0; i < 64; i++) if (!glx_texpixmaps[i].id) {
         id = glx_next_pb++;
         glx_texpixmaps[i] = (glx_texpix){.id = id, .pixmap = pixmap, .ahb = buffer,
-            .width = width, .height = height, .depth = depth, .format = format};
+            .width = width, .height = height, .depth = depth, .format = format,
+            .cfg_id = cfg_id};
         break;
     }
     pthread_mutex_unlock(&glx_mu);
@@ -1250,9 +1679,45 @@ static glx_xid glx_pixmap_create(void* dpy, void* cfg, glx_xid pix) {
         }
     }
 
-    if (!cfg) cfg = glx_last_cfg ? glx_last_cfg : glx_default_cfg(ed);
+    if (!cfg) {
+        glx_ensure_configs(ed);
+        pthread_mutex_lock(&glx_mu);
+        glx_fbconfig* pick = NULL;
+        for (int i = 0; i < glx_ncfgs; i++) {
+            glx_fbconfig* c = &glx_cfgs[i];
+            if (!(c->drawable_type & GLX_GLX_PBUFFER_BIT)) continue;
+            if (c->red_size < 8 || c->green_size < 8 || c->blue_size < 8) continue;
+            if (c->visual_depth != pd) continue;
+            if (!pick || ((c->is_argb && pd == 32) || (!c->is_argb && pd == 24)))
+                pick = c;
+            if ((c->is_argb && pd == 32) || (!c->is_argb && pd == 24)) break;
+        }
+        if (pick) { cfg = pick; pthread_mutex_unlock(&glx_mu); }
+        else { pthread_mutex_unlock(&glx_mu); cfg = glx_default_cfg(ed); }
+    }
+    glx_fbconfig* fbc = glx_find_cfg(cfg);
+    if (!fbc) return 0;
+    if (!(fbc->drawable_type & GLX_GLX_PBUFFER_BIT)) {
+        /* The application FBConfig lacks EGL_PBUFFER_BIT; render through a
+         * pbuffer-capable EGLConfig while preserving the drawable identity. */
+        glx_fbconfig* alt = NULL;
+        pthread_mutex_lock(&glx_mu);
+        for (int i = 0; i < glx_ncfgs; i++) {
+            glx_fbconfig* c = &glx_cfgs[i];
+            if ((c->drawable_type & GLX_GLX_PBUFFER_BIT) &&
+                c->red_size >= 8 && c->green_size >= 8 && c->blue_size >= 8) {
+                alt = c;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&glx_mu);
+        if (!alt) return 0;
+        cfg = alt;
+    }
+    void* ecfg = glx_egl_config(ed, cfg);
+    if (!ecfg) return 0;
     const int ea[] = { 0x3057, w, 0x3056, h, 0x3038 };
-    void* s = eglCreatePbufferSurface(ed, cfg, ea);
+    void* s = eglCreatePbufferSurface(ed, ecfg, ea);
     if (!s) {
         int e1 = eglGetError();
         /* Application config might lack EGL_PBUFFER_BIT: try one that has it */
@@ -1276,9 +1741,11 @@ static glx_xid glx_pixmap_create(void* dpy, void* cfg, glx_xid pix) {
     pthread_mutex_lock(&glx_mu);
     for (int i = 0; i < 64; i++)
         if (!glx_surfs[i].id) {
+            glx_surfs[i] = (glx_surf){0};
             glx_surfs[i].id = pix; glx_surfs[i].surf = s; glx_surfs[i].is_pix = 1;
             glx_surfs[i].w = w; glx_surfs[i].h = h; glx_surfs[i].gc = gc;
-            glx_surfs[i].depth = pd;
+            glx_surfs[i].depth = pd; glx_surfs[i].cfg = cfg;
+            glx_surfs[i].swap_interval = 1; glx_surfs[i].preserved = 1;
             break;
         }
     pthread_mutex_unlock(&glx_mu);
@@ -1547,7 +2014,8 @@ for (int y = 0; y < h; y++) {
 
 /* ---------- Contexts ---------- */
 /* Select ES version: GLX_ES (env) > requested by app at creation > imported by app > default ES2 */
-static int glx_es_version(int major, int profile, int have_attribs) {
+static int glx_es_version_ex(int major, int profile, int have_attribs,
+                             int robust, int reset) {
     const char* e = getenv("GLX_ES");
     if (e && *e) { int v = atoi(e); return v < 1 ? 1 : (v > 3 ? 3 : v); }          /* manual override */
     int v = 2, a = 0;
@@ -1565,7 +2033,8 @@ static int glx_es_version(int major, int profile, int have_attribs) {
         v = 1; why = "app requested GL 1.x";
     } else if (have_attribs && major >= 3) {
         v = 3; why = "app requested GL 3.x+";
-    } else if ((a = ae_detect()) == 1) {
+    } else if ((a = ae_detect()) == 1 &&
+               !(have_attribs && major >= 2 && (robust || reset))) {
         v = 1; why = "app imports fixed-function calls only";
     } else if (a == 2) {
         v = 2; why = "app imports shader functions";
@@ -1581,29 +2050,40 @@ static int glx_es_version(int major, int profile, int have_attribs) {
     return v;
 }
 
-static void* glx_make_ctx_ex(void* xdpy, void* cfg, void* share, int ver, int robust, int reset) {
+static int glx_es_version(int major, int profile, int have_attribs) {
+    return glx_es_version_ex(major, profile, have_attribs, 0, 0);
+}
+
+static void* glx_make_ctx_ex(void* xdpy, void* cfg, void* share, int ver,
+                             int robust, int reset, int flags) {
     void* ed = glx_display(xdpy);
     if (!ed) return NULL;
     if (!cfg) cfg = glx_default_cfg(ed);
     if (!cfg) return NULL;
+    void* ecfg = glx_egl_config(ed, cfg);
+    if (!ecfg) return NULL;
     glx_ctx* sh = (glx_ctx*)share;
     if (sh && sh->reset != reset) {                      /* spec: BadMatch */
         if (glx_debug_enabled())
             fprintf(stderr, "[glx] share_context has a different reset notification strategy\n");
         return NULL;
     }
-    int at[9], n = 0;
+    int at[17], n = 0;
     at[n++] = 0x3098; at[n++] = ver;
+    if (flags & 0x1) { at[n++] = 0x31B0; at[n++] = 1; }  /* EGL_CONTEXT_OPENGL_DEBUG */
+    if (flags & 0x2) { at[n++] = 0x31B1; at[n++] = 1; }  /* EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE */
     if (robust) { at[n++] = 0x30BF; at[n++] = 1; }       /* EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT */
     if (reset)  { at[n++] = 0x3138; at[n++] = reset; }   /* EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT */
     at[n] = 0x3038;
-    void* ec = eglCreateContext(ed, cfg, sh ? sh->ectx : NULL, at);
-    if (!ec && (robust || reset)) {                      /* driver refuses robustness: continue without it */
+    void* ec = eglCreateContext(ed, ecfg, sh ? sh->ectx : NULL, at);
+    int accepted = flags;
+    if (!ec && (robust || reset || flags)) {             /* driver refuses attrs: continue without them */
         if (glx_debug_enabled())
-            fprintf(stderr, "[glx] robust context refused (EGL 0x%x), retrying without\n", eglGetError());
-        robust = reset = 0;
+            fprintf(stderr, "[glx] context attrs 0x%x refused (EGL 0x%x), retrying base ES%d\n",
+                    flags | (robust ? 4 : 0), eglGetError(), ver);
+        robust = reset = 0; accepted = 0;
         const int at2[] = { 0x3098, ver, 0x3038 };
-        ec = eglCreateContext(ed, cfg, sh ? sh->ectx : NULL, at2);
+        ec = eglCreateContext(ed, ecfg, sh ? sh->ectx : NULL, at2);
     }
     if (!ec) return NULL;
     glx_ctx* c = calloc(1, sizeof *c);
@@ -1611,26 +2091,25 @@ static void* glx_make_ctx_ex(void* xdpy, void* cfg, void* share, int ver, int ro
     c->shim_id = glx_ctx_next_id++;
     c->profile_mask = 2;
     c->ectx = ec; c->cfg = cfg; c->ver = ver;
-    c->robust = robust; c->reset = reset;
+    c->robust = robust; c->reset = reset; c->flags = accepted;
     c->es_native = ae_is_es();
     return c;
 }
 
 static void* glx_make_ctx(void* xdpy, void* cfg, void* share, int ver) {
-    return glx_make_ctx_ex(xdpy, cfg, share, ver, 0, 0);
+    return glx_make_ctx_ex(xdpy, cfg, share, ver, 0, 0, 0);
 }
 
 /* ================= GLX API ================= */
 GLX_EXPORT void* glXChooseVisual(void* dpy, int screen, int* attribs) {
     void* ed = glx_display(dpy);
     if (!ed) return NULL;
-    void* cfgs[64];
-    int n = glx_choose(ed, attribs, 0, cfgs, 64);
+    glx_fbconfig* cfgs[256];
+    int n = glx_choose(ed, attribs, 0, (void**)cfgs, 256);
     if (!n) return NULL;
-    int depth = glx_cfg_depth(ed, cfgs[0]);
-    glx_xvi* vi = glx_vi_depth(dpy, depth);
-    if (vi) glx_vmap_put(vi->visualid, cfgs[0]);
-    else { pthread_mutex_lock(&glx_mu); glx_last_cfg = cfgs[0]; pthread_mutex_unlock(&glx_mu); }
+    glx_xvi* vi = glx_visual_by_id(dpy, (unsigned long)cfgs[0]->visual_id);
+    if (!vi) return NULL;
+    glx_vmap_put(vi->visualid, cfgs[0]);
     return vi;
 }
 
@@ -1656,8 +2135,10 @@ GLX_EXPORT void* glXCreateContextAttribsARB(void* dpy, void* cfg, void* share, i
         else if (at[0] == 0x8256)                        /* CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB */
             strat = (at[1] == 0x8252) ? 0x31BF : 0;      /* LOSE_CONTEXT_ON_RESET_ARB -> EGL_LOSE_CONTEXT_ON_RESET; NO_RESET_NOTIFICATION_ARB -> 0 */
     }
-    glx_ctx* gc = glx_make_ctx_ex(dpy, cfg, share, glx_es_version(major, profile, 1),
-                                  (flags & 0x4) != 0, strat);
+    int robust = (flags & 0x4) != 0;
+    glx_ctx* gc = glx_make_ctx_ex(dpy, cfg, share,
+                                  glx_es_version_ex(major, profile, 1, robust, strat != 0),
+                                  robust, strat, flags);
     if (gc && (profile & 0x4)) gc->es_native = 1;       /* explicit ES profile requested */
     if (gc) {
         gc->want4 = (major >= 4) && !gc->es_native;
@@ -1665,7 +2146,6 @@ GLX_EXPORT void* glXCreateContextAttribsARB(void* dpy, void* cfg, void* share, i
         if (profile & 1)      gc->profile_mask = 1;
         else if (profile & 2) gc->profile_mask = 2;
         else                  gc->profile_mask = 0;
-        gc->flags = flags;
     }
     return gc;
 }
@@ -1718,6 +2198,7 @@ GLX_EXPORT int glXMakeContextCurrent(void* dpy, glx_xid draw, glx_xid read, void
     T_glx.ctx = c; T_glx.draw = draw; T_glx.read = read ? read : draw; T_glx.dpy = dpy;
     T_glx.is_pix = glx_is_pixmap(draw);
     T_glx.rt = NULL;
+    glx_surface_apply_interval(ed, draw);
     glx_fb_state_load(c);
     glx_es_state_load(c);
     if (T_glx.is_pix) {
@@ -1772,7 +2253,11 @@ GLX_EXPORT void glXSwapBuffers(void* dpy, glx_xid draw) {
     void* ed = glx_display(dpy);
     void* s = glx_surface_find(draw);
     if (glx_is_pixmap(draw)) { if (T_glx.draw == draw) glx_pixmap_sync_current(); shim_p_swap_end(p_enter); return; }
-    if (ed && s) { dl_swap(); eglSwapBuffers(ed, s); }
+    if (ed && s) {
+        glx_surface_apply_interval(ed, draw);
+        dl_swap();
+        eglSwapBuffers(ed, s);
+    }
     shim_p_swap_end(p_enter);
 }
 
@@ -1782,7 +2267,19 @@ GLX_EXPORT glx_xid glXGetCurrentReadDrawable(void)   { return T_glx.read; }
 GLX_EXPORT void* glXGetCurrentDisplay(void)          { return T_glx.dpy; }
 GLX_EXPORT int glXIsDirect(void* dpy, void* ctx)     { (void)dpy; (void)ctx; return 1; }
 GLX_EXPORT void glXWaitGL(void)                      { eglWaitClient(); if (T_glx.is_pix) glx_pixmap_sync_current(); }
-GLX_EXPORT void glXWaitX(void)                       { }
+GLX_EXPORT void glXWaitX(void) {
+    /* GLX 1.4: prior X rendering calls must execute before subsequent GL
+     * calls; ignored when no GLX context is current.  WSI has one XCB
+     * connection shared with Xlib (XGetXCBConnection), so flush the Xlib
+     * queue and round-trip through XSync. */
+    if (!T_glx.ctx || !T_glx.dpy) return;
+    if (glx_xlib() && GX.XSync) {
+        GX.XSync(T_glx.dpy, 0);
+        return;
+    }
+    xcb_connection_t* c = glx_xcb(T_glx.dpy);
+    if (c) xcb_flush(c);
+}
 GLX_EXPORT void glXCopyContext(void* d, void* s, void* t, unsigned long m) { (void)d; (void)s; (void)t; (void)m; }
 GLX_EXPORT void glXUseXFont(unsigned long font, int first, int count, int list) {
     (void)font; (void)first; (void)count; (void)list;
@@ -1836,11 +2333,13 @@ GLX_EXPORT void** glXGetFBConfigs(void* dpy, int screen, int* n) {
     void* ed = glx_display(dpy);
     if (n) *n = 0;
     if (!ed) return NULL;
-    void* tmp[128]; int cnt = 0;
-    if (!eglGetConfigs(ed, tmp, 128, &cnt) || !cnt) return NULL;
-    void** r = malloc(cnt * sizeof(void*));
-    memcpy(r, tmp, cnt * sizeof(void*));
-    if (n) *n = cnt;
+    glx_ensure_configs(ed);
+    pthread_mutex_lock(&glx_mu);
+    int cnt = glx_cfgs_ready ? glx_ncfgs : 0;
+    void** r = cnt ? malloc((size_t)cnt * sizeof(void*)) : NULL;
+    if (r) for (int i = 0; i < cnt; i++) r[i] = &glx_cfgs[i];
+    pthread_mutex_unlock(&glx_mu);
+    if (r && n) *n = cnt;
     return r;
 }
 
@@ -1849,11 +2348,12 @@ GLX_EXPORT void** glXChooseFBConfig(void* dpy, int screen, const int* attribs, i
     void* ed = glx_display(dpy);
     if (n) *n = 0;
     if (!ed) return NULL;
-    void* tmp[128];
-    int cnt = glx_choose(ed, attribs, 1, tmp, 128);
+    void* tmp[GLX_MAX_FBCONFIGS];
+    int cnt = glx_choose(ed, attribs, 1, tmp, GLX_MAX_FBCONFIGS);
     if (!cnt) return NULL;
-    void** r = malloc(cnt * sizeof(void*));
-    memcpy(r, tmp, cnt * sizeof(void*));
+    void** r = malloc((size_t)cnt * sizeof(void*));
+    if (!r) return NULL;
+    memcpy(r, tmp, (size_t)cnt * sizeof(void*));
     if (n) *n = cnt;
     return r;
 }
@@ -1864,16 +2364,25 @@ GLX_EXPORT int glXGetFBConfigAttrib(void* dpy, void* cfg, int attr, int* v) {
 }
 
 GLX_EXPORT void* glXGetVisualFromFBConfig(void* dpy, void* cfg) {
-    void* ed = glx_display(dpy);
-    glx_xvi* vi = glx_vi_depth(dpy, ed ? glx_cfg_depth(ed, cfg) : 24);
-    if (vi && cfg) glx_vmap_put(vi->visualid, cfg);
+    glx_fbconfig* c = glx_find_cfg(cfg);
+    if (glx_debug_enabled())
+        fprintf(stderr, "[glx] GetVisualFromFBConfig cfg=%p found=%d vid=0x%x\n",
+                cfg, c != NULL, c ? c->visual_id : 0);
+    if (!c || !c->visual_id) return NULL;
+    glx_xvi* vi = glx_visual_by_id(dpy, (unsigned long)c->visual_id);
+    if (!vi && glx_debug_enabled())
+        fprintf(stderr, "[glx] GetVisualFromFBConfig: XGetVisualInfo failed for 0x%x\n",
+                c->visual_id);
+    if (!vi) return NULL;
+    glx_vmap_put(vi->visualid, cfg);
     return vi;
 }
 
 GLX_EXPORT glx_xid glXCreateWindow(void* dpy, void* cfg, glx_xid win, const int* at) {
     (void)at;
     void* ed = glx_display(dpy);
-    return (ed && glx_surface(ed, win, cfg)) ? win : 0;
+    if (!ed || !win || !glx_cfg_has_drawable(cfg, GLX_GLX_WINDOW_BIT)) return 0;
+    return glx_surface(ed, win, cfg) ? win : 0;
 }
 GLX_EXPORT void glXDestroyWindow(void* dpy, glx_xid win) {
     void* ed = glx_display(dpy);
@@ -1887,57 +2396,88 @@ GLX_EXPORT void glXDestroyWindow(void* dpy, glx_xid win) {
 GLX_EXPORT glx_xid glXCreatePbuffer(void* dpy, void* cfg, const int* at) {
     void* ed = glx_display(dpy);
     if (!ed) return 0;
-    int w = 1, h = 1;
+    if (!cfg) cfg = glx_default_cfg(ed);
+    if (!glx_cfg_has_drawable(cfg, GLX_GLX_PBUFFER_BIT)) return 0;
+    void* ecfg = glx_egl_config(ed, cfg);
+    if (!ecfg) return 0;
+    int w = 1, h = 1, preserved = 1, largest = 0;
     for (; at && *at; at += 2) {
         if (at[0] == 0x8041) w = at[1];                  /* PBUFFER_WIDTH */
         else if (at[0] == 0x8040) h = at[1];             /* PBUFFER_HEIGHT */
+        else if (at[0] == 0x801B) preserved = at[1] != 0; /* PRESERVED_CONTENTS */
+        else if (at[0] == 0x801C) largest = at[1] != 0;   /* LARGEST_PBUFFER */
     }
+    if (w <= 0 || h <= 0) return 0;
     const int ea[] = { 0x3057, w, 0x3056, h, 0x3038 };
-    void* s = eglCreatePbufferSurface(ed, cfg, ea);
+    void* s = eglCreatePbufferSurface(ed, ecfg, ea);
     if (!s) return 0;
     pthread_mutex_lock(&glx_mu);
     glx_xid id = glx_next_pb++;
-    for (int i = 0; i < 64; i++) if (!glx_surfs[i].id) { glx_surfs[i].id = id; glx_surfs[i].surf = s; break; }
+    for (int i = 0; i < 64; i++) if (!glx_surfs[i].id) {
+        glx_surfs[i] = (glx_surf){0};
+        glx_surfs[i].id = id; glx_surfs[i].surf = s; glx_surfs[i].cfg = cfg;
+        glx_surfs[i].is_pb = 1; glx_surfs[i].w = w; glx_surfs[i].h = h;
+        glx_surfs[i].swap_interval = 1; glx_surfs[i].preserved = preserved;
+        glx_surfs[i].largest = largest;
+        break;
+    }
     pthread_mutex_unlock(&glx_mu);
     return id;
 }
 GLX_EXPORT void glXDestroyPbuffer(void* dpy, glx_xid pb) { glXDestroyWindow(dpy, pb); }
 
-GLX_EXPORT glx_xid glXCreateGLXPixmap(void* d, void* v, unsigned long p) { (void)v; return glx_pixmap_create(d, NULL, p); }
+GLX_EXPORT glx_xid glXCreateGLXPixmap(void* d, void* v, unsigned long p) {
+    if (!v) return 0;
+    glx_xvi* vi = (glx_xvi*)v;
+    void* cfg = glx_cfg_for_visual(vi->visualid, GLX_GLX_PIXMAP_BIT);
+    if (!cfg) return 0;
+    return glx_pixmap_create(d, cfg, p);
+}
 
 GLX_EXPORT glx_xid glXCreatePixmap(void* d, void* c, unsigned long p, const int* a) {
+    int has_tfp = 0;
     for (const int* attr = a; attr && attr[0]; attr += 2)
-        if (attr[0] == 0x20D5 && attr[1] != 0x20D8) return glx_tfp_create(d, p, a);
+        if (attr[0] == 0x20D5 || attr[0] == 0x20D6 || attr[0] == 0x20D7) has_tfp = 1;
+    if (a && a[0]) return has_tfp ? glx_tfp_create(d, c, p, a) : 0;
     return glx_pixmap_create(d, c, p);
 }
 
 GLX_EXPORT void glXDestroyGLXPixmap(void* d, glx_xid p) { glXDestroyWindow(d, p); }
 
 /* Release the GL texture's image, not just the EGLImage handle.  GLX TFP makes
- * the texture image NULL at Release; eglDestroyImageKHR alone leaves it live. */
+ * all bound texture images NULL at Release; eglDestroyImageKHR alone leaves
+ * the texture image live.  Multiple textures may bind one color buffer. */
 static int glx_tfp_detach(glx_texpix* texture) {
-    if (!texture->bound) return 1;
-    if (!T_glx.ctx || T_glx.ctx != texture->bound_ctx) {
+    if (!texture->nbind) return 1;
+    if (!T_glx.ctx || !p_glActiveTexture) {
         fprintf(stderr, "[glx] TFP release needs the context used at bind (pixmap 0x%lx)\n",
                 (unsigned long)texture->id);
         return 0;
     }
-    int old_unit = 0, old_texture = 0;
-    glGetIntegerv(0x84E0, &old_unit);       /* GL_ACTIVE_TEXTURE */
-    if (!p_glActiveTexture) {
-        fprintf(stderr, "[glx] TFP release cannot select the bound texture unit (pixmap 0x%lx)\n",
-                (unsigned long)texture->id);
-        return 0;
+    for (int i = 0; i < texture->nbind; i++) {
+        if (texture->binds[i].ctx != T_glx.ctx) {
+            fprintf(stderr, "[glx] TFP release needs the context used at bind (pixmap 0x%lx)\n",
+                    (unsigned long)texture->id);
+            return 0;
+        }
     }
-    ((void (*)(unsigned))p_glActiveTexture)(texture->bound_unit);
-    glGetIntegerv(0x8069, &old_texture);    /* GL_TEXTURE_BINDING_2D */
-    if ((unsigned)old_texture != texture->bound_texture)
-        glBindTexture(0x0DE1, texture->bound_texture);
-    glTexImage2D(0x0DE1, 0, 0x1908, 0, 0, 0, 0x1908, 0x1401, NULL);
-    if ((unsigned)old_texture != texture->bound_texture)
-        glBindTexture(0x0DE1, (unsigned)old_texture);
+    int old_unit = 0;
+    glGetIntegerv(0x84E0, &old_unit);       /* GL_ACTIVE_TEXTURE */
+    for (int i = 0; i < texture->nbind; i++) {
+        glx_tfp_bind* b = &texture->binds[i];
+        if (!b->texture || !p_glIsTexture ||
+            !((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) continue;
+        ((void (*)(unsigned))p_glActiveTexture)(b->unit);
+        int old_texture = 0;
+        glGetIntegerv(0x8069, &old_texture);    /* GL_TEXTURE_BINDING_2D */
+        if ((unsigned)old_texture != b->texture)
+            glBindTexture(0x0DE1, b->texture);
+        glTexImage2D(0x0DE1, 0, 0x1908, 0, 0, 0, 0x1908, 0x1401, NULL);
+        if ((unsigned)old_texture != b->texture)
+            glBindTexture(0x0DE1, (unsigned)old_texture);
+    }
     ((void (*)(unsigned))p_glActiveTexture)((unsigned)old_unit);
-    texture->bound = 0;
+    texture->nbind = 0;
     return 1;
 }
 
@@ -1947,14 +2487,47 @@ GLX_EXPORT void glXDestroyPixmap(void* d, glx_xid p) {
     /* Keep the backing AHB alive if the importing context cannot detach it.
      * The caller can retry destruction with that context current. */
     if (!glx_tfp_detach(texture)) return;
-    if (texture->image) eglDestroyImageKHR(glx_display(d), texture->image);
-    ahb_release(texture->ahb);
+    if (texture->image) {
+        void* ed = glx_display(d);
+        if (ed) eglDestroyImageKHR(ed, texture->image);
+        texture->image = NULL;
+    }
+    if (texture->ahb) ahb_release(texture->ahb);
     pthread_mutex_lock(&glx_mu);
     memset(texture, 0, sizeof(*texture));
     pthread_mutex_unlock(&glx_mu);
 }
 
-/* Fallback without AHB: copy pixmap X to bound texture (CPU) */
+static uint32_t glx_tfp_decode_pixel(const uint8_t* p, int bpp, int msb)
+{
+    if (bpp == 32)
+        return msb ? ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                     ((uint32_t)p[2] << 8) | p[3]
+                   : ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) |
+                     ((uint32_t)p[1] << 8) | p[0];
+    if (bpp == 24)
+        return msb ? ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2]
+                   : ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
+    if (bpp == 16)
+        return msb ? ((uint32_t)p[0] << 8) | p[1]
+                   : ((uint32_t)p[1] << 8) | p[0];
+    if (bpp == 8) return p[0];
+    return 0;
+}
+
+static uint8_t glx_tfp_channel(uint32_t px, unsigned long mask)
+{
+    if (!mask) return 0;
+    int shift = __builtin_ctzll(mask);
+    int bits = __builtin_popcountll(mask);
+    uint32_t v = (uint32_t)(((unsigned long)px & mask) >> shift);
+    if (bits >= 8) return (uint8_t)(v >> (bits - 8));
+    return (uint8_t)((v * 255u) / ((1u << bits) - 1u));
+}
+
+/* Fallback without AHB: copy X pixmap into bound texture (CPU).  Uses the
+ * server's image byte order, pixmap format bpp/padding and the visual masks
+ * instead of assuming little-endian 32-bit BGRA. */
 static int glx_tfp_upload(void* dpy, glx_texpix* t) {
     xcb_connection_t* c = glx_xcb(dpy);
     if (!c) return 0;
@@ -1962,16 +2535,43 @@ static int glx_tfp_upload(void* dpy, glx_texpix* t) {
         xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, (xcb_drawable_t)t->pixmap,
                       0, 0, (uint16_t)t->width, (uint16_t)t->height, ~0u), NULL);
     if (!r) return 0;
+    const xcb_setup_t* setup = xcb_get_setup(c);
+    int bpp = 0, pad = 0;
+    xcb_format_iterator_t fit = xcb_setup_pixmap_formats_iterator(setup);
+    for (; fit.rem; xcb_format_next(&fit)) {
+        if (fit.data->depth == t->depth) {
+            bpp = fit.data->bits_per_pixel;
+            pad = fit.data->scanline_pad;
+            break;
+        }
+    }
+    if (!bpp) { bpp = 32; pad = 32; }
+    if (pad < 8) pad = 8;
+    size_t row_bits = (size_t)t->width * (size_t)bpp;
+    size_t stride = ((row_bits + (size_t)pad - 1) / (size_t)pad) * (size_t)(pad / 8);
     size_t n = (size_t)t->width * (size_t)t->height;
     const uint8_t* s = xcb_get_image_data(r);
-    if ((size_t)xcb_get_image_data_length(r) < n * 4) { free(r); return 0; }
+    if ((size_t)xcb_get_image_data_length(r) < stride * (size_t)t->height ||
+        !s) { free(r); return 0; }
+    int msb = setup->image_byte_order == XCB_IMAGE_ORDER_MSB_FIRST;
+    unsigned long rm = t->depth == 32 ? glx_argb_masks[0] : glx_root_masks[0];
+    unsigned long gm = t->depth == 32 ? glx_argb_masks[1] : glx_root_masks[1];
+    unsigned long bm = t->depth == 32 ? glx_argb_masks[2] : glx_root_masks[2];
+    uint32_t all = bpp >= 32 ? 0xffffffffu : ((1u << bpp) - 1u);
+    unsigned long am = (t->depth == 32) ? (all & ~(rm | gm | bm)) : 0;
     uint8_t* o = malloc(n * 4);
     if (!o) { free(r); return 0; }
-    for (size_t i = 0; i < n; i++) {                     /* BGRA(X) -> RGBA */
-        o[4*i]   = s[4*i + 2];
-        o[4*i+1] = s[4*i + 1];
-        o[4*i+2] = s[4*i];
-        o[4*i+3] = t->depth == 32 ? s[4*i + 3] : 0xff;
+    int bytes = bpp / 8;
+    for (size_t y = 0; y < (size_t)t->height; y++) {
+        const uint8_t* row = s + y * stride;
+        uint8_t* dst = o + y * (size_t)t->width * 4;
+        for (size_t x = 0; x < (size_t)t->width; x++) {
+            uint32_t px = glx_tfp_decode_pixel(row + x * (size_t)bytes, bpp, msb);
+            dst[4 * x]     = glx_tfp_channel(px, rm);
+            dst[4 * x + 1] = glx_tfp_channel(px, gm);
+            dst[4 * x + 2] = glx_tfp_channel(px, bm);
+            dst[4 * x + 3] = (t->depth == 32 && am) ? glx_tfp_channel(px, am) : 0xff;
+        }
     }
     free(r);
     glTexImage2D(0x0DE1, 0, 0x1908, t->width, t->height, 0, 0x1908, 0x1401, o);
@@ -1986,9 +2586,9 @@ GLX_EXPORT void glXBindTexImageEXT(void* dpy, glx_xid drawable, int buffer, cons
     int unit = 0, name = 0;
     glGetIntegerv(0x84E0, &unit);       /* GL_ACTIVE_TEXTURE */
     glGetIntegerv(0x8069, &name);       /* GL_TEXTURE_BINDING_2D */
+    if (!name) return;
 
     if (!texture->ahb) {                /* CPU fallback, allows re-bind */
-        if (!name) return;
         if (!glx_tfp_upload(dpy, texture)) {
             if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP upload failed (pixmap 0x%lx)\n", (unsigned long)drawable);
             return;
@@ -1996,41 +2596,27 @@ GLX_EXPORT void glXBindTexImageEXT(void* dpy, glx_xid drawable, int buffer, cons
         glTexParameteri(0x0DE1, 0x2801, 0x2601); /* MIN_FILTER=LINEAR (no mipmap) */
         if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP bind 0x%lx %dx%d tex=%d unit=%d\n",
                 (unsigned long)drawable, texture->width, texture->height, name, unit - 0x84C0);
-        texture->bound_ctx = T_glx.ctx;
-        texture->bound_texture = (unsigned)name;
-        texture->bound_unit = (unsigned)unit;
-        texture->bound = 1;
-        return;
-    }
-
-    if (texture->bound) {
-        /* shortcut: Multiple simultaneous TFP texture siblings need a registry. */
-        fprintf(stderr, "[glx] TFP bind without release is unsupported (pixmap 0x%lx)\n",
-                (unsigned long)drawable);
+        glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
         return;
     }
 
     void* ed = glx_display(dpy);
-    void* client = glx_native_client_buffer(texture->ahb);
-    static const int image_attrs[] = {0x3038};
-    void* image = client ? eglCreateImageKHR(ed, NULL, 0x3140, client, image_attrs) : NULL;
-    if (!image) {
-        if (glx_debug_enabled()) fprintf(stderr, "[glx] EGLImage import failed: 0x%x\n", eglGetError());
-        return;
+    if (!texture->image) {
+        void* client = glx_native_client_buffer(texture->ahb);
+        static const int image_attrs[] = {0x3038};
+        texture->image = client ? eglCreateImageKHR(ed, NULL, 0x3140, client, image_attrs) : NULL;
+        if (!texture->image) {
+            if (glx_debug_enabled()) fprintf(stderr, "[glx] EGLImage import failed: 0x%x\n", eglGetError());
+            return;
+        }
     }
-    glx_image_target(0x0DE1, image);
+    glx_image_target(0x0DE1, texture->image);
     if (texture->depth == 24) {
         glTexParameteri(0x0DE1, 0x8E42, 0x1905); /* swizzle R <- B */
         glTexParameteri(0x0DE1, 0x8E44, 0x1903); /* swizzle B <- R */
         glTexParameteri(0x0DE1, 0x8E45, 1);      /* XRGB alpha = 1 */
     }
-    /* A pending GL error may predate this GLX call; it cannot diagnose the image bind. */
-    if (texture->image) eglDestroyImageKHR(ed, texture->image);
-    texture->image = image;
-    texture->bound_ctx = T_glx.ctx;
-    texture->bound_texture = (unsigned)name;
-    texture->bound_unit = (unsigned)unit;
-    texture->bound = 1;
+    glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
 }
 
 GLX_EXPORT void glXReleaseTexImageEXT(void* dpy, glx_xid drawable, int buffer) {
@@ -2047,52 +2633,135 @@ GLX_EXPORT void glFlush(void)  { glx_fb_flush_pending(); ((F_v)p_glFlush)();  if
 GLX_EXPORT void glFinish(void) { glx_fb_flush_pending(); ((F_v)p_glFinish)(); if (T_glx.is_pix) glx_pixmap_sync_current(); }
 
 GLX_EXPORT void glXQueryDrawable(void* dpy, glx_xid d, int attr, unsigned* v) {
-    (void)dpy;
-  glx_texpix* texture = glx_tfp_find(d);
+    if (!v) return;
+    *v = 0;
+    if (!d) return;
+    glx_texpix* texture = glx_tfp_find(d);
     if (texture) {
-        if (attr == 0x801D) *v = texture->width;
-        else if (attr == 0x801E) *v = texture->height;
-        else if (attr == 0x20D5) *v = texture->format;
-        else if (attr == 0x20D6) *v = 0x20DC;
-        else if (attr == 0x20D7) *v = 0;
-        else *v = 0;
+        if (attr == 0x801D) *v = (unsigned)texture->width;       /* GLX_WIDTH */
+        else if (attr == 0x801E) *v = (unsigned)texture->height; /* GLX_HEIGHT */
+        else if (attr == 0x8013) *v = (unsigned)texture->cfg_id; /* GLX_FBCONFIG_ID */
+        else if (attr == 0x20D5) *v = (unsigned)texture->format; /* GLX_TEXTURE_FORMAT_EXT */
+        else if (attr == 0x20D6) *v = 0x20DC;                    /* GLX_TEXTURE_2D_EXT */
+        else if (attr == 0x20D7) *v = 0;                         /* GLX_MIPMAP_TEXTURE_EXT */
         return;
     }
-    void* ed = glx_edpy;
+    void* ed = glx_display(dpy);
     void* s = glx_surface_find(d);
+    int found = 0;
+    glx_surf meta;
+    memset(&meta, 0, sizeof meta);
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < 64; i++)
+        if (glx_surfs[i].id == d) {
+            meta = glx_surfs[i];
+            found = 1;
+            break;
+        }
+    pthread_mutex_unlock(&glx_mu);
+    if (!ed || !s || !found) return;
     int e = 0;
-    *v = 0;
-    if (!ed || !s) return;
-      /* shortcut: Force full redraw; validate preserved backbuffers before reporting age 1. */
-    if (attr == 0x20F4) return; /* GLX_BACK_BUFFER_AGE_EXT */
-    if (attr == 0x801D && eglQuerySurface(ed, s, 0x3057, &e)) *v = (unsigned)e;      /* GLX_WIDTH */
-    else if (attr == 0x801E && eglQuerySurface(ed, s, 0x3056, &e)) *v = (unsigned)e; /* GLX_HEIGHT */
+    switch (attr) {
+    case 0x801D: /* GLX_WIDTH */
+        if (eglQuerySurface(ed, s, 0x3057, &e)) *v = (unsigned)e;
+        break;
+    case 0x801E: /* GLX_HEIGHT */
+        if (eglQuerySurface(ed, s, 0x3056, &e)) *v = (unsigned)e;
+        break;
+    case 0x801B: /* GLX_PRESERVED_CONTENTS (pbuffers) */
+        *v = meta.is_pb ? (unsigned)(meta.preserved != 0) : 0;
+        break;
+    case 0x801C: /* GLX_LARGEST_PBUFFER */
+        *v = meta.is_pb ? (unsigned)(meta.largest != 0) : 0;
+        break;
+    case 0x8013: /* GLX_FBCONFIG_ID */
+        *v = (unsigned)glx_cfg_id(meta.cfg);
+        break;
+    case 0x20F1: /* GLX_SWAP_INTERVAL_EXT */
+        *v = (unsigned)(meta.swap_interval < 0 ? -meta.swap_interval : meta.swap_interval);
+        break;
+    case 0x20F2: /* GLX_MAX_SWAP_INTERVAL_EXT: WSI has one-vblank vsync */
+        *v = 1;
+        break;
+    case 0x20F3: /* GLX_LATE_SWAPS_TEAR_EXT: not supported */
+        *v = 0;
+        break;
+    case 0x20F4: /* GLX_BACK_BUFFER_AGE_EXT */
+        /* WSI cannot guarantee preserved back-buffer content; 0 requests a
+         * full repaint as allowed by GLX_EXT_buffer_age.  Spec requires the
+         * drawable to be current for this query. */
+        if (T_glx.ctx && (T_glx.draw == d || T_glx.read == d)) *v = 0;
+        else if (glx_debug_enabled())
+            fprintf(stderr, "[glx] GLX_BACK_BUFFER_AGE_EXT on non-current drawable 0x%lx\n",
+                    (unsigned long)d);
+        break;
+    default:
+        break;
+    }
 }
 
 GLX_EXPORT int glXQueryContext(void* dpy, void* ctx, int attr, int* v) {
     (void)dpy;
     glx_ctx* c = ctx;
-    if (!c) return 2;
+    if (!c || !v) return 2;
     if (attr == 0x8011) { *v = 0x8014; return 0; }       /* RENDER_TYPE = GLX_RGBA_TYPE */
     if (attr == 0x800C) { *v = 0; return 0; }            /* SCREEN */
+    if (attr == 0x8013) { *v = glx_cfg_id(c->cfg); return 0; } /* GLX_FBCONFIG_ID */
     if (attr == 0x9126) { *v = c->profile_mask; return 0; }
     return 2;
 }
 GLX_EXPORT void glXSelectEvent(void* d, glx_xid w, unsigned long m) { (void)d; (void)w; (void)m; }
 GLX_EXPORT void glXGetSelectedEvent(void* d, glx_xid w, unsigned long* m) { (void)d; (void)w; if (m) *m = 0; }
 
-/* Swap interval -> eglSwapInterval (EGL shim applies it to the current surface) */
-static int glx_swap_interval = 1;                        /* GLX default: vsync on */
-
+/* Swap interval is per drawable, like GLX_EXT_swap_control requires.  WSI's
+ * EGL shim supports interval 0 (async/mailbox) and 1 (vsync); larger values
+ * are clamped to the advertised maximum of 1.  The tear extension is not
+ * advertised, so a negative interval is rejected. */
 GLX_EXPORT void glXSwapIntervalEXT(void* dpy, glx_xid d, int interval) {
-    (void)d;
+    if (!d || interval < 0) {
+        if (glx_debug_enabled())
+            fprintf(stderr, "[glx] glXSwapIntervalEXT invalid drawable/interval (0x%lx, %d)\n",
+                    (unsigned long)d, interval);
+        return;
+    }
+    if (interval > 1) interval = 1;
     void* ed = glx_display(dpy);
-    if (ed && eglSwapInterval(ed, interval)) glx_swap_interval = interval;
+    if (!ed) return;
+    int found = 0, is_other = 0;
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < 64; i++)
+        if (glx_surfs[i].id == d) {
+            found = 1; is_other = glx_surfs[i].is_pb || glx_surfs[i].is_pix;
+            glx_surfs[i].swap_interval = interval;
+            break;
+        }
+    pthread_mutex_unlock(&glx_mu);
+    if (!found || is_other) {
+        if (glx_debug_enabled())
+            fprintf(stderr, "[glx] glXSwapIntervalEXT: drawable 0x%lx is not a GLX window\n",
+                    (unsigned long)d);
+        return;
+    }
+    glx_surface_apply_interval(ed, d);
+    if (T_glx.ctx && (T_glx.draw == d || T_glx.read == d))
+        glx_swap_interval = interval;
 }
 GLX_EXPORT int glXSwapIntervalMESA(unsigned interval) {
     if (!glx_edpy) return 1;
-    if (!eglSwapInterval(glx_edpy, (int)interval)) return 1;
-    glx_swap_interval = (int)interval;
+    if ((int)interval < 0) return 1;
+    int iv = interval > 1 ? 1 : (int)interval;
+    if (!eglSwapInterval(glx_edpy, iv)) return 1;
+    if (T_glx.draw) {
+        pthread_mutex_lock(&glx_mu);
+        for (int i = 0; i < 64; i++)
+            if (glx_surfs[i].id == T_glx.draw) {
+                glx_surfs[i].swap_interval = iv;
+                glx_surfs[i].swap_applied = iv;
+                break;
+            }
+        pthread_mutex_unlock(&glx_mu);
+    }
+    glx_swap_interval = iv;
     return 0;
 }
 GLX_EXPORT int glXGetSwapIntervalMESA(void) { return glx_swap_interval; }
@@ -2319,9 +2988,8 @@ static unsigned glx_qr_hex(const char* path) {
 }
 
 static void glx_qr_fill(void* ed) {
-    static const int pa[] = { 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3033, 1, 0x3040, 0x5, 0x3038 };
-    void* cfg = NULL; int n = 0;
-    if (!(eglChooseConfig(ed, pa, &cfg, 1, &n) && n)) cfg = glx_default_cfg(ed);
+    void* wcfg = glx_default_cfg(ed);
+    void* cfg = wcfg ? glx_egl_config(ed, wcfg) : NULL;
     if (!cfg) return;
 
     char ve[128], re[128], gv[160], tv[128], tr[128], g1[160];

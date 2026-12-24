@@ -411,7 +411,8 @@ SPIRV-Cross.
 - `Include/gl_astc_desktop.h` – ASTC → BC1–BC7/BC6H on the GPU (experimental):
   hardware ASTC decode, then the encoder from `gl_desktop_texture.h`
 - `Scripts/gl_es_alias.c`, `Include/gl_alias.h` – ARB/EXT/OES/KHR aliases, DSA wrappers
-- `Scripts/gl_desktop_ext.c` – `glPolygonMode`, multi-draw, BGRA uploads
+- `Scripts/gl_desktop_ext.c` – `glPolygonMode`, multi-draw, BGRA/BGR→RGBA/RGB
+  upload conversion for `glTexImage2D`/`glTexSubImage2D`
 - `Scripts/gl_dsb.c` – dual-source blending via `GL_ARM_shader_framebuffer_fetch`
 - `Scripts/gl_clipdist.c` – `gl_ClipDistance` emulation
 - `Scripts/gl_litfix.c` – int→float literal repair for GLSL ES
@@ -433,7 +434,7 @@ It is linked into `libGL.so.1` and its symbols are not exported.
 
 ### Build
 
-    make gl                # build/libGL.so.1 (also builds build/gl/gl_dt_bridge.o)
+    make gl                # build/libGL.so.1 (+ libGL/libGLX/libOpenGL aliases)
 
 SPIRV-Cross is linked statically by default (`SPV_LIBS` in the makefile). To
 link the shared library instead:
@@ -450,8 +451,8 @@ link the shared library instead:
 |---|---|
 | `GLX_ES=1\|2\|3` | forced |
 | `GLX_GL` (e.g. `21`, `33`, `46`) | `<20` → ES1, `>=30` → ES3 |
-| `glXCreateContextAttribsARB` | ES profile, or major 1 → ES1, major ≥3 → ES3 |
-| Imported symbols of the app | fixed-function only → ES1, shaders → ES2/3 |
+| `glXCreateContextAttribsARB` | ES profile; major 1 → ES1; major 2 → ES2 (EGL shim upgrades to ES3); major ≥3 → ES3; explicit major ≥2 with robust/reset skips the ES1 heuristics (fixes Qt/KWin share contexts) |
+| Imported symbols of the app | fixed-function only → ES1 (legacy/no-version contexts), shaders → ES2/3 |
 | Fallback | ES2 (`GLX_DEFAULT_ES=3` for ES3) |
 
 Fixed-function applications run on ES1; shader applications on ES3, with
@@ -462,8 +463,8 @@ the reported version up to GL 4.6.
 | Variable | Effect |
 |---|---|
 | `GLX_ES`, `GLX_GL`, `GLX_DEFAULT_ES` | ES version / reported GL version (see above) |
-| `GLX_ARGB_VISUAL=0x..` | Visual id for 32-bit windows |
-| `GLX_FORCE_DEPTH24` | Always report 24-bit visuals |
+| `GLX_ARGB_VISUAL=0x..` | Override the auto-detected 32-bit ARGB visual id |
+| `GLX_FORCE_DEPTH24` | Disable the ARGB variants (debug only) |
 | `GLX_HIDE_EXT="A,B"` | Hide extensions from the application |
 | `GLX_NO_GPU_BC=1` | Disable GPU BC decoding, use the CPU decoder (bcdec) for all formats |
 | `GLX_NO_LITFIX=1` | Disable the int→float literal repair |
@@ -515,6 +516,18 @@ the reported version up to GL 4.6.
   data: BC1 RGB (opaque, `0x83F0` / `0x8C4C`), RGTC (BC4/BC5), non-array
   cubemaps, allocations without data, and any GPU failure. ETC/EAC pass
   through; `TEXTURE_1D` uses a height-1 2D texture.
+- **BGRA/BGR pixel uploads:** Mali's GLES backend rejects `GL_BGRA`/`GL_BGR`
+  uploads into ordinary fixed-point textures. `glTexImage2D` and
+  `glTexSubImage2D` convert those uploads to RGBA/RGB in software, honoring
+  unpack alignment, row length, skip rows/pixels and PBO offsets, and
+  allocate ordinary RGBA/RGB storage instead of `GL_BGRA_EXT` internal
+  formats.
+- **GLVND aliases:** `libGL.so`, `libGLX.so`, `libGLX.so.0`, `libOpenGL.so`
+  and `libOpenGL.so.0` are symlinks to the single `libGL.so.1` (for every
+  ABI), not copies. Processes that load both `libGLX.so.0` and
+  `libOpenGL.so.0` then share one GLX config/context table; separate copies
+  each keep private GLX state and can make `glXGetVisualFromFBConfig` fail
+  in the library copy that did not create the configs.
 - **Queries:** `GL_VERSION`, extensions and many limits are spoofed;
   `GLX_MESA_query_renderer` is probed from the driver.
 - **ASTC:** `GL_COMPRESSED_*_ASTC_*` uploads are not touched by the shim; the
@@ -560,31 +573,60 @@ the reported version up to GL 4.6.
   misbehaves.
 - Do not load this together with `libGLESv2.so.2` in the same process.
 - `GLX_EXT_texture_from_pixmap`: Mali has no `EGL_KHR_image_pixmap`, so
-  `glXBindTexImageEXT` reads the X pixmap back with `xcb_get_image` and
-  uploads it with `glTexImage2D` (a copy on every bind, not zero-copy).
-  Only `GL_TEXTURE_2D` is supported: no `GL_TEXTURE_RECTANGLE` or 1D targets,
-  no mipmapped pixmaps (`GLX_BIND_TO_MIPMAP_TEXTURE_EXT` is 0) and no
-  `GLX_FRONT_RIGHT/BACK/AUX` buffers. Rendering to a GLX pixmap while it is
-  bound is not reflected until the next bind.
+  `glXBindTexImageEXT` normally reads the X pixmap back with `xcb_get_image`
+  and uploads it with `glTexImage2D` (a copy, not zero-copy; optional Lorie
+  DRI3 AHB export can provide zero-copy when `GLX_LORIE_AHB` is enabled and
+  the server supports it). The readback honors the server image byte order,
+  the pixmap depth's xcb format (bits per pixel / scanline padding) and the
+  visual's RGB masks (and alpha mask for depth 32), rather than assuming
+  little-endian BGRA. Multiple textures may bind the same pixmap without an
+  intervening release; release detaches all bound textures and destroys the
+  shared EGLImage. Only `GL_TEXTURE_2D` and `GLX_FRONT_LEFT_EXT` are
+  supported: no `GL_TEXTURE_RECTANGLE` or 1D targets, no mipmapped pixmaps
+  (`GLX_BIND_TO_MIPMAP_TEXTURE_EXT` is 0) and no `GLX_FRONT_RIGHT/BACK/AUX`
+  buffers. Rendering to a GLX pixmap while it is bound is not reflected
+  until the next bind.
 - GLX pixmaps are EGL pbuffers copied back to the X pixmap with `xcb_put_image`
   on `glFlush`/`glFinish`/`glXWaitGL`/`glXSwapBuffers`/context switch.
   This is slow for large pixmaps and not suited to per-frame use.
-- `GLX_EXT_buffer_age` is reported only on the dmabuf present path (age 1,
-  since the swap acts as a copy). The legacy WSI fallback, pixmaps and
-  pbuffers report 0, so applications redraw the whole frame. Querying a
-  drawable that is not current returns 0 instead of raising `GLXBadDrawable`.
-- `GLX_EXT_swap_control_tear` is advertised but adaptive vsync does not exist:
-  a negative interval behaves as plain vsync. The swap interval applies to the
-  current surface, not to the drawable passed to `glXSwapIntervalEXT`, so call
-  it with the context current. `GLX_MAX_SWAP_INTERVAL_EXT` is a nominal value;
-  intervals above 1 behave as 1.
+- `GLX_EXT_buffer_age` reports 0 for every drawable (the WSI equivalent of
+  "contents undefined", requesting a full repaint); it does not claim age 1
+  on any path. Querying a drawable that is not current also leaves the age
+  at 0 instead of raising `GLXBadDrawable`, because WSI cannot inject X
+  protocol errors from these void entry points.
+- `GLX_EXT_swap_control` is per-drawable: its interval is stored per GLX
+  window/surface and applied when that drawable is made current or swapped.
+  `GLX_MAX_SWAP_INTERVAL_EXT` is 1; larger intervals are clamped to 1.
+  Interval 0 selects the async/mailbox present path in the EGL shim.
+  `GLX_EXT_swap_control_tear` is not advertised, so a negative interval is
+  rejected and `GLX_LATE_SWAPS_TEAR_EXT` is 0.
 - `GLX_SGIX_fbconfig` entry points are aliases of the GLX 1.3 ones.
   `GLX_ARB_create_context_no_error` and `GLX_ARB_context_flush_control` are
-  advertised only; their attributes are ignored.
-- GLX always exposes one visual (the root visual, or a 32-bit ARGB one) and
-  one screen. `glXCopyContext` and `glXSelectEvent` are no-ops, and
-  `GLX_DRAWABLE_TYPE` always reports window, pixmap and pbuffer, even for
-  configs that lack `EGL_PBUFFER_BIT`.
+  advertised only; their attributes are ignored. `GLX_CONTEXT_DEBUG_BIT_ARB`
+  and `GLX_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB` are accepted and validated
+  (and passed to EGL); the ES-backed EGL shim cannot toggle a native desktop
+  debug/forward-compatible context flag, and the exported GL 3.3 core
+  emulation has no deprecated compatibility profile to disable.
+- Each EGL config is exposed through separate GLXFBConfig wrappers for the
+  root 24-bit visual and, for alpha-capable configs, the 32-bit ARGB visual
+  detected from the X server. `GLX_VISUAL_ID`, `glXGetVisualFromFBConfig`,
+  `glXChooseVisual` and `glXCreateWindow` use each wrapper's visual, and
+  `glXChooseFBConfig` sorts matches using the GLX 1.4 precedence rules.
+  `GLX_FBCONFIG_ID` is unique per wrapper. `GLX_DRAWABLE_TYPE` is derived
+  from the EGL config's surface type (window/pbuffer/pixmap; TFP adds pixmap
+  support to window configs). `GLX_ARGB_VISUAL` can override the detected
+  ARGB visual id and `GLX_FORCE_DEPTH24` disables the ARGB variants for
+  debugging. `GLX_ARGB_VISUAL`/`GLX_FORCE_DEPTH24` are no longer required
+  for KWin/Qt mixed depth-24/depth-32 operation. `glXWaitX` synchronizes the
+  application's Xlib connection with `XSync`; `glXCopyContext` and
+  `glXSelectEvent` remain no-ops. `glXQueryDrawable` reports
+  `GLX_WIDTH`, `GLX_HEIGHT`, `GLX_FBCONFIG_ID`, `GLX_PRESERVED_CONTENTS`,
+  `GLX_LARGEST_PBUFFER`, the swap interval attributes and TFP texture
+  attributes. `glXQueryContext` implements `GLX_FBCONFIG_ID`,
+  `GLX_RENDER_TYPE`, `GLX_SCREEN` and the profile mask. The GL build also
+  creates `libOpenGL.so`/`libOpenGL.so.0` and `libGL`/`libGLX`/`libGLX.so.0`
+  aliases for GLVND-based Qt/KWin, all as symlinks to the same `libGL.so.1`
+  so every load shares one GLX config table.
 - Mailbox / no-vsync presenting (`SHIM_MAILBOX=1`, or swap interval 0 with
   `EGL_SWAP_TEARING_HINT_VSYNC_EXT`) does not limit the frame rate by itself.
   The application keeps rendering as fast as the GPU allows, and every frame

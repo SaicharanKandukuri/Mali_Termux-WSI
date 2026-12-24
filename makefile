@@ -406,9 +406,11 @@ $(BUILD)/gl_ext/%.o: $(GL_EXT_DIR)/Scripts/%.c
 $(GL_OUT): $(GL_SHIM_OBJ) $(GL_EXT_OBJ) $(GL_BRIDGE_OBJ) $(GL_GLSLANG_OBJ) | $(EGL_OUT)
 	@mkdir -p $(BUILD)
 	$(CXX) $(LDFLAGS) -shared -Wl,-soname,libGL.so.1 $^ -o $@ $(GL_LIBS)
-	cp $(GL_OUT) $(BUILD)/libGL.so
-	cp $(GL_OUT) $(BUILD)/libGLX.so
-	cp $(GL_OUT) $(BUILD)/libGLX.so.0
+	ln -sf libGL.so.1 $(BUILD)/libGL.so
+	ln -sf libGL.so.1 $(BUILD)/libGLX.so
+	ln -sf libGL.so.1 $(BUILD)/libGLX.so.0
+	ln -sf libGL.so.1 $(BUILD)/libOpenGL.so
+	ln -sf libGL.so.1 $(BUILD)/libOpenGL.so.0
 
 $(CL_LIST_H) $(CL_MAP): $(CL_SRC)
 	@mkdir -p $(@D)

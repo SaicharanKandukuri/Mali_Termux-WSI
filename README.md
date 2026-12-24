@@ -465,6 +465,10 @@ the reported version up to GL 4.6.
 | `GLX_ES`, `GLX_GL`, `GLX_DEFAULT_ES` | ES version / reported GL version (see above) |
 | `GLX_ARGB_VISUAL=0x..` | Override the auto-detected 32-bit ARGB visual id |
 | `GLX_FORCE_DEPTH24` | Disable the ARGB variants (debug only) |
+| `GLX_LORIE_AHB` | TFP zero-copy via Lorie's private DRI3 AHB export: unset = auto-detect, `1` = force, `0` = disable |
+| `GLX_TFP_RAW=0` | Disable native `GL_BGRA_EXT` staging upload; always convert to RGBA |
+| `GLX_TFP_DAMAGE=0` | Disable XDamage-based partial CPU TFP updates (full readback each frame) |
+| `GLX_TFP_STATS=1` | Print per-second CPU TFP fetch/upload/pre-draw statistics |
 | `GLX_HIDE_EXT="A,B"` | Hide extensions from the application |
 | `GLX_NO_GPU_BC=1` | Disable GPU BC decoding, use the CPU decoder (bcdec) for all formats |
 | `GLX_NO_LITFIX=1` | Disable the int→float literal repair |
@@ -516,12 +520,31 @@ the reported version up to GL 4.6.
   data: BC1 RGB (opaque, `0x83F0` / `0x8C4C`), RGTC (BC4/BC5), non-array
   cubemaps, allocations without data, and any GPU failure. ETC/EAC pass
   through; `TEXTURE_1D` uses a height-1 2D texture.
-- **BGRA/BGR pixel uploads:** Mali's GLES backend rejects `GL_BGRA`/`GL_BGR`
-  uploads into ordinary fixed-point textures. `glTexImage2D` and
-  `glTexSubImage2D` convert those uploads to RGBA/RGB in software, honoring
-  unpack alignment, row length, skip rows/pixels and PBO offsets, and
-  allocate ordinary RGBA/RGB storage instead of `GL_BGRA_EXT` internal
-  formats.
+- **Desktop texture upload conversions:** Mali's GLES backend rejects
+  `GL_BGRA`/`GL_BGR` uploads into ordinary fixed-point textures and enforces
+  the narrower ES format/type/internalformat table even for `NULL` uploads.
+  `glTexImage2D` and `glTexSubImage2D` convert those uploads to RGBA/RGB in
+  software, honor unpack alignment, row length, skip rows/pixels and PBO
+  offsets, and normalize desktop color combinations to ES-valid ones:
+  component selection/dropping/expansion (`RGBA`↔`RGB`, `RGB`→`RGBA` with
+  alpha 1, `RGBA`→`R8`/`RG8` etc.), `R8`/16-bit fixed-point type conversion,
+  and `GL_BGRA_EXT`/`GL_BGR_EXT` internal formats to ordinary RGBA8/RGB8
+  storage. Depth and depth-stencil uploads are normalized to ES3's matching
+  type (`DEPTH_COMPONENT16`/`UNSIGNED_SHORT`, `DEPTH_COMPONENT24`/`UNSIGNED_INT`,
+  `DEPTH_COMPONENT32F`/`FLOAT`, `DEPTH24_STENCIL8`/`UNSIGNED_INT_24_8`),
+  converting desktop float/byte/short/float-32-24-8 sources and mapping
+  unsized `GL_DEPTH_COMPONENT`/`GL_DEPTH_STENCIL` internal formats.
+- **Multiple same-stage shaders:** desktop apps may attach several shader
+  objects of one stage to a program (ES forbids this). `glLinkProgram`
+  combines each same-stage group's declarations/definitions, deduplicating
+  identical text and preferring declarations with layout qualifiers or
+  initializers, compiles one temporary shader and restores the
+  application-visible attachments after linking. Uniform initializers are
+  stripped before ES compilation and applied as link-time defaults (and as
+  program-uniform values on link for `glGetUniform*`/`glProgramUniform*`
+  queries before first use); scalars, vectors, signed/unsigned vectors,
+  bools, matrices and fixed-size arrays are supported with basic constant
+  expressions.
 - **GLVND aliases:** `libGL.so`, `libGLX.so`, `libGLX.so.0`, `libOpenGL.so`
   and `libOpenGL.so.0` are symlinks to the single `libGL.so.1` (for every
   ABI), not copies. Processes that load both `libGLX.so.0` and
@@ -546,8 +569,16 @@ the reported version up to GL 4.6.
   (use `GLX_ES=1` if auto-detection fails).
 - Not recorded in display lists: `glDrawPixels`, `glBitmap`, vertex arrays.
 - No pixel transfer (scale/bias/map), no `GL_UNPACK_ROW_LENGTH` on ES1.
-- `glXUseXFont`, `glClampColor`, `glProvokingVertex(FIRST)`, secondary
-  color, fog coord, double attributes and conditional render are stubs.
+- `glXUseXFont`, `glClampColor`, secondary color, fog coord, double
+  attributes and conditional render are stubs. `glProvokingVertex` emulates
+  `GL_FIRST_VERTEX_CONVENTION` for triangles/strips/fans and lines by
+  rotating/expanding indices at draw time (Mali ES uses the last vertex).
+  `GL_DEPTH_CLAMP` is emulated in the vertex shader for emulated desktop GL
+  contexts (not combined with clip-distance shaders). `glReadPixels`/`glGetTexImage`
+  convert desktop color formats/types (including `_INTEGER`) and read depth,
+  stencil and depth-stencil attachments through shader/stencil bit-plane
+  passes with Z24S8 packing; 24-bit fixed-point depth readback may differ by
+  one least-significant bit due to float sampling.
 - Clip distances are always applied (ignores `glEnable(GL_CLIP_DISTANCEn)`).
 - `glPolygonMode` LINE/POINT only for triangles in emulated ES2/3 contexts.
 - GPU BC decoding: BC6H textures end up as RGBA16F (not RGB16F), and the
@@ -572,28 +603,53 @@ the reported version up to GL 4.6.
   real implementation. Hide them with `GLX_HIDE_EXT` if an application
   misbehaves.
 - Do not load this together with `libGLESv2.so.2` in the same process.
-- `GLX_EXT_texture_from_pixmap`: Mali has no `EGL_KHR_image_pixmap`, so
-  `glXBindTexImageEXT` normally reads the X pixmap back with `xcb_get_image`
-  and uploads it with `glTexImage2D` (a copy, not zero-copy; optional Lorie
-  DRI3 AHB export can provide zero-copy when `GLX_LORIE_AHB` is enabled and
-  the server supports it). The readback honors the server image byte order,
-  the pixmap depth's xcb format (bits per pixel / scanline padding) and the
-  visual's RGB masks (and alpha mask for depth 32), rather than assuming
-  little-endian BGRA. Multiple textures may bind the same pixmap without an
-  intervening release; release detaches all bound textures and destroys the
-  shared EGLImage. Only `GL_TEXTURE_2D` and `GLX_FRONT_LEFT_EXT` are
-  supported: no `GL_TEXTURE_RECTANGLE` or 1D targets, no mipmapped pixmaps
-  (`GLX_BIND_TO_MIPMAP_TEXTURE_EXT` is 0) and no `GLX_FRONT_RIGHT/BACK/AUX`
-  buffers. Rendering to a GLX pixmap while it is bound is not reflected
-  until the next bind.
+- `GLX_EXT_texture_from_pixmap`: `glXBindTexImageEXT` first attempts the
+  shim's `EGL_KHR_image_pixmap` / DRI3 `BuffersFromPixmap` zero-copy import
+  and automatically uses Lorie's private DRI3 AHB export when the server
+  supports it (`GLX_LORIE_AHB=0` disables, `=1` forces; auto probes once).
+  A patched Termux:X11 server with the Lorie AHB export request is required
+  for zero-copy TFP on redirected window pixmaps; if the server cannot export
+  the pixmap, the shim falls back to reading the X pixmap. The CPU readback
+  uses MIT-SHM (`xcb_shm_get_image` into a per-pixmap memfd) when the server
+  supports it, copies the packed rows into a persistent staging buffer, and
+  uploads standard little-endian 24/32-bit BGRX/BGRA pixmap data directly as
+  `GL_BGRA_EXT` storage instead of converting every pixel to RGBA on the CPU
+  (`GLX_TFP_RAW=0` forces the generic RGBA conversion path; non-standard
+  masks, byte orders or non-32bpp formats also use that path). Without
+  MIT-SHM it falls back to `xcb_get_image`. The generic readback honors
+  the server image byte order, the pixmap depth's xcb format (bits per pixel /
+  scanline padding) and the visual's RGB masks (and alpha mask for depth 32),
+  with a fast path for the common little-endian 24/32-bit RGB layout.
+  `GLX_TEXTURE_2D_EXT`,
+  `GLX_TEXTURE_RECTANGLE_EXT` and `GLX_MIPMAP_TEXTURE_EXT` are supported
+  (mipmaps are regenerated after upload; rectangle textures use the shader
+  target translation). Multiple textures may bind the same pixmap without an
+  intervening release; release detaches all bound textures in the current
+  context, defers remaining cross-context detaches until that context next
+  draws, and destroys the shared EGLImage when the last binding is gone.
+  Deleting a bound texture or re-specifying it with `glTexImage2D` releases
+  the color-buffer binding. CPU readback uses the X Damage extension on a
+  private XCB connection: unchanged frames skip readback/upload, damaged
+  frames queue the damage bounding boxes for all damaged pixmaps in the frame
+  and then read them (batched MIT-SHM transfer when available), uploading
+  only the changed rectangles via `glTexSubImage2D`; `GLX_TFP_DAMAGE=0`
+  disables this and falls back to a full readback per frame. `GLX_TFP_RAW=0`
+  disables the native BGRA staging upload and uses the generic RGBA
+  conversion; `GLX_TFP_STATS=1` prints per-second fetch/upload/pre-draw
+  statistics to stderr. `GLX_FRONT_LEFT_EXT` only
+  (no `GLX_FRONT_RIGHT/BACK/AUX` buffers); spec GLX error injection for
+  invalid create/bind/release/query requests is still not provided (invalid
+  calls return quietly rather than raising X protocol errors).
 - GLX pixmaps are EGL pbuffers copied back to the X pixmap with `xcb_put_image`
   on `glFlush`/`glFinish`/`glXWaitGL`/`glXSwapBuffers`/context switch.
   This is slow for large pixmaps and not suited to per-frame use.
-- `GLX_EXT_buffer_age` reports 0 for every drawable (the WSI equivalent of
-  "contents undefined", requesting a full repaint); it does not claim age 1
-  on any path. Querying a drawable that is not current also leaves the age
-  at 0 instead of raising `GLXBadDrawable`, because WSI cannot inject X
-  protocol errors from these void entry points.
+- `GLX_EXT_buffer_age` reports the real EGL surface age: 0 before the first
+  presented frame and after a resize/recreation, and 1 thereafter on the
+  zero-copy dmabuf path because the persistent application FBO preserves the
+  previous frame. The legacy fallback waits until a frame is presented and
+  reports 0. Querying a drawable that is not current leaves the age at 0
+  instead of raising `GLXBadDrawable`, because WSI cannot inject X protocol
+  errors from these void entry points.
 - `GLX_EXT_swap_control` is per-drawable: its interval is stored per GLX
   window/surface and applied when that drawable is made current or swapped.
   `GLX_MAX_SWAP_INTERVAL_EXT` is 1; larger intervals are clamped to 1.
@@ -629,14 +685,15 @@ the reported version up to GL 4.6.
   so every load shares one GLX config table.
 - Mailbox / no-vsync presenting (`SHIM_MAILBOX=1`, or swap interval 0 with
   `EGL_SWAP_TEARING_HINT_VSYNC_EXT`) does not limit the frame rate by itself.
-  The application keeps rendering as fast as the GPU allows, and every frame
-  still costs a GPU blit and a fence wait. Frames are only dropped when all
-  present buffers are still busy, so if the display or the X server cannot
-  consume frames that fast, most of the work is wasted and CPU/GPU load,
-  heat and battery use stay high. The FPS shown by the application counts
+  Paced X11 presentation keeps at most one `PresentPixmap` in flight and uses
+  `PresentIdleNotify`/vblank completion to release the next frame; mailbox
+  then drops older queued frames and presents only the newest (skipped slots
+  are fenced before return). The application still keeps rendering and each
+  accepted frame costs a GPU blit and a fence wait; if no present buffer is
+  free the swap is dropped. The FPS shown by the application counts
   `glXSwapBuffers` calls, including dropped frames, so it can be much higher
-  than what reaches the screen. Use `SHIM_STATS=1` to see the real
-  presented/dropped counts. Cap the frame rate in the application, or keep
+  than what reaches the screen. Use `SHIM_STATS=1` to see app/presented/shown,
+  dropped and skipped counts. Cap the frame rate in the application, or keep
   vsync on, for anything heavy. Swap interval 0 without mailbox presents
   asynchronously and can tear.
 - If a swap or fence wait takes longer than `SHIM_STALL_MS` (default 250 ms),
@@ -1712,7 +1769,7 @@ without an EGL X11 platform in the driver.
 | `SHIM_PRESENT_COPY=1` | Present with the `COPY` option |
 | `SHIM_EVENT_THREAD=0` | No event thread (this also disables resize detection) |
 | `SHIM_OPAQUE=1` | Force alpha to 1 on 32-bit windows |
-| `SHIM_STATS=1` | Print frame statistics (with `EGL_DEBUG=1`) |
+| `SHIM_STATS=1` | Print app/presented/shown FPS, dropped/skipped counts and timing (with `EGL_DEBUG=1`) |
 | `SHIM_GBM=1` | `eglGetDisplay` returns the GBM platform display |
 | `SHIM_ES1=1` | Desktop GL requests create ES 1 contexts |
 | `WSI_NO_UPGRADE=1` | Do not upgrade ES2 contexts to ES3 |
@@ -1737,6 +1794,10 @@ without an EGL X11 platform in the driver.
   `AHardwareBuffer`s, which are shared as DRI3 pixmaps and EGLImages.
   A worker thread waits for the fence and calls `xcb_present_pixmap`.
   `PresentIdleNotify`, read on a separate xcb connection, frees buffers.
+  `eglSwapBuffersWithDamageKHR/EXT` rectangles are clipped, converted from
+  EGL bottom-left to X11 top-left coordinates and passed as the Present
+  update region; ordinary swaps also send an explicit full-window region so
+  the server does not collapse queued vsynced frames.
 - **Resize:** `ConfigureNotify` is handled on the event thread and the
   buffers are rebuilt on the next swap.
 - **Fallback:** if zero-copy fails (or the context is not ES3/ES1-X11), the
@@ -1754,14 +1815,18 @@ without an EGL X11 platform in the driver.
 - **GLES shim:** `libGLESv2` detects `shim_x11_default_fbo` here and
   switches its own WSI off.
 - **Swap pacing:** `eglSwapInterval` and `EGL_SWAP_TEARING_HINT_EXT`
-  (set with `eglSurfaceAttrib` on the current surface) are handled
-  separately. With interval 0, `DEFAULT` and `ASYNC` present with the
-  Present `ASYNC` option; `VSYNC` presents without it and drops frames
-  when no buffer is free (mailbox) instead of blocking. With interval
-  >= 1 the hint is ignored. If a swap or fence wait takes longer than
-  `SHIM_STALL_MS`, the surface switches to `VSYNC` behaviour until it
-  is recreated. The hint is write-only: querying it returns
-  `EGL_BAD_ATTRIBUTE`.
+  (set with `eglSurfaceAttrib` on the current surface) are evaluated per
+  swap. With interval >= 1 (or interval 0 with `VSYNC` hint / mailbox), X11
+  Present requests are serialized: at most one in flight, paced by the
+  server's Present completion/idle events, so app FPS follows the display
+  refresh and reported `presented->idle` is one vblank. In mailbox mode the
+  newest queued frame wins and older queued frames are skipped after their
+  fences complete. Interval 0 with `DEFAULT` presents asynchronously with
+  the Present `ASYNC` option. If a swap or fence wait takes longer than
+  `SHIM_STALL_MS`, the surface switches to `VSYNC` behaviour until it is
+  recreated. `EGL_BUFFER_AGE_EXT` reports 0 before first present/after
+  resize and 1 on the persistent dmabuf surface. The tearing hint is
+  write-only: querying it returns `EGL_BAD_ATTRIBUTE`.
 - **Wayland:** window surfaces (`wl_egl_window`) use the same offscreen FBO and
   GPU pass as X11. `zwp_linux_dmabuf_v1` is bound at v4 when available and its
   format table is parsed; only linear buffers are used because the shim

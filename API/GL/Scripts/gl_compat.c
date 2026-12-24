@@ -440,7 +440,7 @@ static int gl_cap_ignored(unsigned cap) {
     if (!T_glx.ctx || T_glx.ctx->ver < 2 || T_glx.ctx->es_native) return 0;
     switch (cap) {
     case 0x8F9D: case 0x8D69:                                      /* PRIMITIVE_RESTART (ES3: index fix, mereu activ) */
-    case 0x8861: case 0x8642: case 0x864F: case 0x884F:            /* POINT_SPRITE, PROGRAM_POINT_SIZE, DEPTH_CLAMP, CUBE_MAP_SEAMLESS */
+    case 0x8861: case 0x8642: case 0x884F:                         /* POINT_SPRITE, PROGRAM_POINT_SIZE, CUBE_MAP_SEAMLESS */
     case 0x809D: case 0x0B20: case 0x0B41: case 0x0BF2:            /* MULTISAMPLE, LINE_SMOOTH, POLYGON_SMOOTH, COLOR_LOGIC_OP */
     case 0x0DE1: case 0x8513:                                      /* TEXTURE_2D, TEXTURE_CUBE_MAP (legacy compat) */
     case 0x0B50: case 0x0BC0: case 0x0B60: case 0x0B57: case 0x0BA1: /* LIGHTING, ALPHA_TEST, FOG, COLOR_MATERIAL, NORMALIZE */
@@ -460,6 +460,10 @@ static int cm_cap(unsigned cap, int on);
 static int ev_cap(unsigned cap, int on);
 
 GLC void glEnable(unsigned cap) {
+    if (cap == 0x864F) { /* GL_DEPTH_CLAMP: emulated in the vertex shader */
+        if (T_glx.ctx && !T_glx.ctx->es_native) { glx_depth_clamp = 1; cc_apply(); }
+        return;
+    }
     if (gl_cap_ignored(cap)) return;
     cap = gl_cap_xlat(cap);
     if (IM.rec_id) { gl_cmd* c = rec_cmd(OP_ENABLE); c->u[0] = cap; if (REC_SKIP()) return; }
@@ -469,6 +473,10 @@ GLC void glEnable(unsigned cap) {
 }
 
 GLC void glDisable(unsigned cap) {
+    if (cap == 0x864F) {
+        if (T_glx.ctx && !T_glx.ctx->es_native) { glx_depth_clamp = 0; cc_apply(); }
+        return;
+    }
     if (gl_cap_ignored(cap)) return;
     cap = gl_cap_xlat(cap);
     if (IM.rec_id) { gl_cmd* c = rec_cmd(OP_DISABLE); c->u[0] = cap; if (REC_SKIP()) return; }

@@ -18,6 +18,11 @@
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
 #include <xcb/dri3.h>
+#include <xcb/damage.h>
+#include <xcb/xfixes.h>
+#include <xcb/shm.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -401,6 +406,13 @@ static void glx_fbo_note_new(unsigned id) {
     if (id && id < 65536) glx_fbo_gens[id] = ++glx_fbo_gen_next;
 }
 
+static int glx_tfp_internal_upload;
+static int glx_depth_clamp;
+static void cc_apply(void);
+static void glx_tfp_pre_draw(void);
+static void glx_tfp_texture_respecified(unsigned tex);
+static void glx_tfp_texture_deleted(unsigned tex);
+
 #include "../Include/glx_autoes.h"  
 #include "gl_compat.c"      
 #define glNamedRenderbufferStorage glx_ovr_glNamedRenderbufferStorage
@@ -675,13 +687,16 @@ static void glx_deltex_hook(int n, const unsigned* texs) {
         }
         gl_texture_deleted_notify(tex);
         for (int k = 1; k < nd; k++) gl_texture_deleted_notify(dead[k]);
+        glx_tfp_texture_deleted(tex);
     }
     if (glx_real_deltex) glx_real_deltex(n, texs);
 }
 static void (*glx_real_readpixels)(int,int,int,int,unsigned,unsigned,void*);
 static void glx_readpixels_hook(int x,int y,int w,int h,unsigned f,unsigned t,void* d) {
     glx_fb_flush_pending();
-    if (glx_real_readpixels) glx_real_readpixels(x,y,w,h,f,t,d);
+    if (T_glx.ctx && !T_glx.ctx->es_native && (T_glx.ctx->ver >= 2 || f == 0x1908))
+        gti_desktop_readpixels(x, y, w, h, f, t, d);
+    else if (glx_real_readpixels) glx_real_readpixels(x,y,w,h,f,t,d);
 }
 static void (*glx_real_blit)(int,int,int,int,int,int,int,int,unsigned,unsigned);
 static void glx_blit_hook(int sx0,int sy0,int sx1,int sy1,int dx0,int dy0,int dx1,int dy1,unsigned m,unsigned f) {
@@ -816,6 +831,7 @@ static void glx_install_mem_hooks(void) {
     if (p_glReadPixels && !glx_real_readpixels) {
         *(void**)&glx_real_readpixels = p_glReadPixels; p_glReadPixels = (void*)glx_readpixels_hook;
     }
+    if (glx_real_readpixels) gti_raw_readpixels = glx_real_readpixels;
     if (p_glBlitFramebuffer && !glx_real_blit) {
         *(void**)&glx_real_blit = p_glBlitFramebuffer; p_glBlitFramebuffer = (void*)glx_blit_hook;
     }
@@ -1120,8 +1136,8 @@ static void glx_build_configs(void* ed, void* xdpy)
         c->drawable_type = drawable;
         c->bind_rgb = tfp && vis && (vdepth == 24);
         c->bind_rgba = tfp && vis && (vdepth == 32);
-        c->bind_mipmap = 0;
-        c->texture_targets = tfp ? 2 /* GLX_TEXTURE_2D_BIT_EXT */ : 0;
+        c->bind_mipmap = tfp ? 1 : 0;
+        c->texture_targets = tfp ? (2 /* GLX_TEXTURE_2D_BIT_EXT */ | 4 /* GLX_TEXTURE_RECTANGLE_BIT_EXT */) : 0;
         c->y_inverted = tfp ? 1 : 0;
         c->is_argb = 0;
 
@@ -1142,8 +1158,8 @@ static void glx_build_configs(void* ed, void* xdpy)
             c->drawable_type = drawable;
             c->bind_rgb = 0;
             c->bind_rgba = tfp ? 1 : 0;
-            c->bind_mipmap = 0;
-            c->texture_targets = tfp ? 2 : 0;
+            c->bind_mipmap = tfp ? 1 : 0;
+            c->texture_targets = tfp ? (2 | 4) : 0;
             c->y_inverted = tfp ? 1 : 0;
             c->is_argb = 1;
         }
@@ -1483,19 +1499,91 @@ typedef struct { unsigned char major, minor; unsigned short length; unsigned pix
  * texture.  Track every texture that bound the pixmap so release detaches
  * all of them and destroys the shared EGLImage once. */
 #define GLX_TFP_MAX_BINDS 16
+#define GLX_TFP_MAX_RECTS 16
 typedef struct {
     glx_ctx* ctx;
     unsigned texture, unit;
+    unsigned long seen_seq;      /* damage generation uploaded */
+    unsigned long seen_frame;    /* fallback frame when damage is unavailable */
+    int uploaded;                /* full width x height storage allocated */
+    int raw_alloc;               /* storage allocated as GL_BGRA_EXT */
+    int swz_saved;               /* swizzle state below is the app's pre-TFP state */
+    int swz[4];
 } glx_tfp_bind;
+typedef struct { int x, y, w, h; } glx_tfp_rect;
 typedef struct {
     glx_xid id, pixmap;
+    void* dpy;
     void* ahb;
     void* image;
     int width, height, depth, format, cfg_id;
+    int target, mipmap;
     glx_tfp_bind binds[GLX_TFP_MAX_BINDS];
     int nbind;
+    unsigned char* pixels;       /* persistent w*h*4 cache (RGBA or raw BGRA) */
+    size_t pixels_cap;
+    int pixels_valid;
+    int cache_raw;               /* pixels hold native 32bpp BGRX/BGRA */
+    xcb_shm_seg_t shm_seg;
+    xcb_connection_t* shm_conn;
+    int shm_fd, shm_tried, shm_ok;
+    unsigned char* shm_map;
+    size_t shm_cap;
+    int shm_inflight, inf_x, inf_y, inf_w, inf_h, inf_force;
+    xcb_shm_get_image_cookie_t shm_cookie;
+    xcb_damage_damage_t damage;
+    xcb_xfixes_region_t damage_region;
+    int damage_tried, damage_ok, damage_pending;
+    int dmg_x1, dmg_y1, dmg_x2, dmg_y2, dmg_have;
+    unsigned long damage_checked_frame;
+    unsigned long damage_seq;
+    int ndrects;
+    glx_tfp_rect drects[GLX_TFP_MAX_RECTS];
+    int damage_full;
+    int release_pending;
 } glx_texpix;
 static glx_texpix glx_texpixmaps[64];
+static unsigned long glx_tfp_frame = 1;
+static int glx_tfp_used;
+static double glx_tfp_stat_upload_ms, glx_tfp_stat_batch_ms, glx_tfp_stat_t0;
+static unsigned long glx_tfp_stat_fetches, glx_tfp_stat_uploads, glx_tfp_stat_batches;
+static unsigned long glx_tfp_stat_fetch_bytes, glx_tfp_stat_upload_bytes;
+static double glx_tfp_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+}
+static int glx_tfp_stats_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("GLX_TFP_STATS");
+        v = e && e[0] == '1';
+        if (v) glx_tfp_stat_t0 = glx_tfp_now_ms();
+    }
+    return v;
+}
+static void glx_tfp_stats_tick(void) {
+    if (!glx_tfp_stats_on()) return;
+    double now = glx_tfp_now_ms();
+    if (now - glx_tfp_stat_t0 < 1000.0) return;
+    double secs = (now - glx_tfp_stat_t0) / 1000.0;
+    if (glx_tfp_stat_fetches || glx_tfp_stat_uploads)
+        fprintf(stderr,
+                "[tfp-stats] fetch %.1f/s %.0f KB/s | upload %.1f/s %.0f us ea %.0f KB/s | pre-draw %.0f us x %.1f/s\n",
+                glx_tfp_stat_fetches / secs,
+                glx_tfp_stat_fetch_bytes / 1024.0 / secs,
+                glx_tfp_stat_uploads / secs,
+                glx_tfp_stat_uploads ? glx_tfp_stat_upload_ms * 1000.0 / glx_tfp_stat_uploads : 0.0,
+                glx_tfp_stat_upload_bytes / 1024.0 / secs,
+                glx_tfp_stat_batches ? glx_tfp_stat_batch_ms * 1000.0 / glx_tfp_stat_batches : 0.0,
+                glx_tfp_stat_batches / secs);
+    glx_tfp_stat_fetches = glx_tfp_stat_uploads = glx_tfp_stat_batches = 0;
+    glx_tfp_stat_fetch_bytes = glx_tfp_stat_upload_bytes = 0;
+    glx_tfp_stat_upload_ms = glx_tfp_stat_batch_ms = 0;
+    glx_tfp_stat_t0 = now;
+}
+static xcb_connection_t* glx_tfp_harvest_conn;
+static unsigned long glx_tfp_harvest_frame;
 static int (*glx_ahb_recv)(int, void**);
 static void* (*glx_native_client_buffer)(const void*);
 static void (*glx_image_target)(unsigned, void*);
@@ -1504,22 +1592,40 @@ static int glx_tfp_enabled(void) {                       /* CPU fallback: always
     const char* d = getenv("GLX_NO_TFP");
     return !(d && d[0] && d[0] != '0');
 }
-static int glx_tfp_ahb_wanted(void) {                   
-    const char* e = getenv("GLX_LORIE_AHB");
-    return e && e[0] && e[0] != '0';
+static int glx_tfp_ahb_mode(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("GLX_LORIE_AHB");
+        v = (e && e[0] && e[0] != '0') ? 1 : (e && e[0] == '0' ? 0 : 2);
+    }
+    return v;
 }
+static int glx_tfp_ahb_wanted(void) { return glx_tfp_ahb_mode() != 0; }
+static int glx_lore_ahb_supported;   /* 0 = unknown, 1 = yes, -1 = server rejects */
 
 static int glx_tfp_ready(void) {
     static void* android_egl;
-    if (!glx_tfp_ahb_wanted() || ahb_init()) return 0;   /* the rest of the function remains unchanged */
+    if (!glx_tfp_ahb_wanted() || ahb_init()) {
+        if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP AHB init unavailable (wanted=%d)\n", glx_tfp_ahb_wanted());
+        return 0;
+    }
     if (!glx_ahb_recv)
         *(void**)&glx_ahb_recv = shim_dlsym(ahb_lib, "AHardwareBuffer_recvHandleFromUnixSocket");
-    if (!android_egl) android_egl = shim_dlopen("/system/lib64/libEGL.so", RTLD_NOW | RTLD_LOCAL);
-    if (android_egl && !glx_native_client_buffer)
-        *(void**)&glx_native_client_buffer = shim_dlsym(android_egl, "eglGetNativeClientBufferANDROID");
+    if (!glx_native_client_buffer)
+        *(void**)&glx_native_client_buffer = eglGetProcAddress("eglGetNativeClientBufferANDROID");
+    if (!glx_native_client_buffer) {
+        if (!android_egl) android_egl = shim_dlopen("/system/lib64/libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        if (android_egl)
+            *(void**)&glx_native_client_buffer = shim_dlsym(android_egl, "eglGetNativeClientBufferANDROID");
+    }
     if (!glx_image_target)
         *(void**)&glx_image_target = eglGetProcAddress("glEGLImageTargetTexture2DOES");
-    return glx_ahb_recv && ahb_desc && ahb_release && glx_native_client_buffer && glx_image_target;
+    int ok = glx_ahb_recv && ahb_desc && ahb_release && glx_native_client_buffer && glx_image_target;
+    if (!ok && glx_debug_enabled())
+        fprintf(stderr, "[glx] TFP AHB ready=%d recv=%p desc=%p release=%p native=%p target=%p\n",
+                ok, (void*)glx_ahb_recv, (void*)ahb_desc, (void*)ahb_release,
+                (void*)glx_native_client_buffer, (void*)glx_image_target);
+    return ok;
 }
 
 static void* glx_tfp_export(void* dpy, glx_xid pixmap) {
@@ -1541,9 +1647,12 @@ static void* glx_tfp_export(void* dpy, glx_xid pixmap) {
         xcb_flush(conn);
         xcb_generic_error_t* error = xcb_request_check(conn, cookie);
         if (!error) glx_ahb_recv(sockets[1], &buffer);
-        else if (glx_debug_enabled())
-            fprintf(stderr, "[glx] AHB export of pixmap 0x%lx failed: X error %u\n",
-                    (unsigned long)pixmap, error->error_code);
+        else {
+            if (glx_tfp_ahb_mode() == 2) glx_lore_ahb_supported = -1;
+            if (glx_debug_enabled())
+                fprintf(stderr, "[glx] AHB export of pixmap 0x%lx failed: X error %u\n",
+                        (unsigned long)pixmap, error->error_code);
+        }
         free(error);
     }
     close(sockets[0]);
@@ -1558,20 +1667,23 @@ static glx_texpix* glx_tfp_find(glx_xid id) {
     return NULL;
 }
 
-static void glx_tfp_add_bind(glx_texpix* t, glx_ctx* ctx, unsigned tex, unsigned unit)
+static glx_tfp_bind* glx_tfp_add_bind(glx_texpix* t, glx_ctx* ctx, unsigned tex, unsigned unit)
 {
     for (int i = 0; i < t->nbind; i++) {
         if (t->binds[i].ctx == ctx && t->binds[i].texture == tex &&
             t->binds[i].unit == unit)
-            return;
+            return &t->binds[i];
     }
     if (t->nbind >= GLX_TFP_MAX_BINDS) {
         if (glx_debug_enabled())
             fprintf(stderr, "[glx] TFP bind limit (%d) reached for pixmap 0x%lx\n",
                     GLX_TFP_MAX_BINDS, (unsigned long)t->pixmap);
-        return;
+        return NULL;
     }
-    t->binds[t->nbind++] = (glx_tfp_bind){ctx, tex, unit};
+    glx_tfp_bind* b = &t->binds[t->nbind++];
+    memset(b, 0, sizeof *b);
+    b->ctx = ctx; b->texture = tex; b->unit = unit;
+    return b;
 }
 
 static glx_xid glx_tfp_create(void* dpy, void* cfgb, glx_xid pixmap, const int* attrs) {
@@ -1584,10 +1696,13 @@ static glx_xid glx_tfp_create(void* dpy, void* cfgb, glx_xid pixmap, const int* 
     for (const int* a = attrs; a && a[0]; a += 2) {
         if (a[0] == 0x20D5) format = a[1];
         else if (a[0] == 0x20D6) target = a[1];
-        else if (a[0] == 0x20D7) mipmap = a[1];
+        else if (a[0] == 0x20D7) mipmap = a[1] ? 1 : 0;
         else return 0;
     }
-    if (mipmap || (target && target != 0x20DC)) return 0;
+    if (target == 0) target = 0x20DC;
+    if (target != 0x20DC && target != 0x20DD) return 0; /* 2D and rectangle targets */
+    if (mipmap && !fbc->bind_mipmap) return 0;
+    if (target == 0x20DD && !(fbc->texture_targets & 4)) return 0;
     xcb_get_geometry_reply_t* geometry = xcb_get_geometry_reply(conn,
         xcb_get_geometry(conn, (xcb_drawable_t)pixmap), NULL);
     if (!geometry) return 0;
@@ -1606,13 +1721,18 @@ static glx_xid glx_tfp_create(void* dpy, void* cfgb, glx_xid pixmap, const int* 
     int cfg_id = fbc ? fbc->id : 0;
 
     void* buffer = NULL;                                
-    if (glx_tfp_ahb_wanted() && glx_tfp_ready()) {
+    if (glx_tfp_ahb_wanted() && glx_lore_ahb_supported >= 0 && glx_tfp_ready()) {
         buffer = glx_tfp_export(dpy, pixmap);
+        if (buffer) glx_lore_ahb_supported = 1;
         if (buffer) {
             AHBDesc desc = {0};
             ahb_desc(buffer, &desc);
             if (desc.width != (unsigned)width || desc.height != (unsigned)height ||
                 desc.layers != 1 || desc.format != (depth == 24 ? 2u : 5u)) {
+                if (glx_debug_enabled())
+                    fprintf(stderr, "[glx] TFP AHB desc mismatch %ux%u fmt=%u depth=%d expected %dx%d fmt=%u\n",
+                            desc.width, desc.height, desc.format, depth, width, height,
+                            depth == 24 ? 2u : 5u);
                 ahb_release(buffer);
                 buffer = NULL;
             }
@@ -1622,13 +1742,15 @@ static glx_xid glx_tfp_create(void* dpy, void* cfgb, glx_xid pixmap, const int* 
     pthread_mutex_lock(&glx_mu);
     for (int i = 0; i < 64; i++) if (!glx_texpixmaps[i].id) {
         id = glx_next_pb++;
-        glx_texpixmaps[i] = (glx_texpix){.id = id, .pixmap = pixmap, .ahb = buffer,
+        glx_texpixmaps[i] = (glx_texpix){.id = id, .pixmap = pixmap, .dpy = dpy, .ahb = buffer,
+            .shm_fd = -1,
             .width = width, .height = height, .depth = depth, .format = format,
-            .cfg_id = cfg_id};
+            .cfg_id = cfg_id, .target = target, .mipmap = mipmap};
         break;
     }
     pthread_mutex_unlock(&glx_mu);
     if (!id && buffer) ahb_release(buffer);
+    if (id) glx_tfp_used = 1;
     return id;
 }
 
@@ -2257,6 +2379,7 @@ GLX_EXPORT void glXSwapBuffers(void* dpy, glx_xid draw) {
         glx_surface_apply_interval(ed, draw);
         dl_swap();
         eglSwapBuffers(ed, s);
+        glx_tfp_frame++;
     }
     shim_p_swap_end(p_enter);
 }
@@ -2447,55 +2570,149 @@ GLX_EXPORT void glXDestroyGLXPixmap(void* d, glx_xid p) { glXDestroyWindow(d, p)
 /* Release the GL texture's image, not just the EGLImage handle.  GLX TFP makes
  * all bound texture images NULL at Release; eglDestroyImageKHR alone leaves
  * the texture image live.  Multiple textures may bind one color buffer. */
-static int glx_tfp_detach(glx_texpix* texture) {
-    if (!texture->nbind) return 1;
-    if (!T_glx.ctx || !p_glActiveTexture) {
-        fprintf(stderr, "[glx] TFP release needs the context used at bind (pixmap 0x%lx)\n",
-                (unsigned long)texture->id);
-        return 0;
+static int glx_tfp_damage_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("GLX_TFP_DAMAGE");
+        v = !(e && e[0] == '0');
     }
-    for (int i = 0; i < texture->nbind; i++) {
-        if (texture->binds[i].ctx != T_glx.ctx) {
-            fprintf(stderr, "[glx] TFP release needs the context used at bind (pixmap 0x%lx)\n",
-                    (unsigned long)texture->id);
-            return 0;
-        }
-    }
-    int old_unit = 0;
-    glGetIntegerv(0x84E0, &old_unit);       /* GL_ACTIVE_TEXTURE */
-    for (int i = 0; i < texture->nbind; i++) {
-        glx_tfp_bind* b = &texture->binds[i];
-        if (!b->texture || !p_glIsTexture ||
-            !((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) continue;
-        ((void (*)(unsigned))p_glActiveTexture)(b->unit);
-        int old_texture = 0;
-        glGetIntegerv(0x8069, &old_texture);    /* GL_TEXTURE_BINDING_2D */
-        if ((unsigned)old_texture != b->texture)
-            glBindTexture(0x0DE1, b->texture);
-        glTexImage2D(0x0DE1, 0, 0x1908, 0, 0, 0, 0x1908, 0x1401, NULL);
-        if ((unsigned)old_texture != b->texture)
-            glBindTexture(0x0DE1, (unsigned)old_texture);
-    }
-    ((void (*)(unsigned))p_glActiveTexture)((unsigned)old_unit);
-    texture->nbind = 0;
-    return 1;
+    return v;
 }
 
-GLX_EXPORT void glXDestroyPixmap(void* d, glx_xid p) {
-    glx_texpix* texture = glx_tfp_find(p);
-    if (!texture) { glXDestroyWindow(d, p); return; }
-    /* Keep the backing AHB alive if the importing context cannot detach it.
-     * The caller can retry destruction with that context current. */
-    if (!glx_tfp_detach(texture)) return;
-    if (texture->image) {
-        void* ed = glx_display(d);
-        if (ed) eglDestroyImageKHR(ed, texture->image);
-        texture->image = NULL;
+static xcb_connection_t* glx_tfp_dconn(void* xdpy) {
+    static struct { void* dpy; xcb_connection_t* c; } cache[4];
+    static int n;
+    if (!xdpy) return NULL;
+    for (int i = 0; i < n; i++)
+        if (cache[i].dpy == xdpy) return cache[i].c;
+    const char* name = NULL;
+    static const char* (*xds)(void*);
+    if (!xds) *(void**)&xds = dlsym(RTLD_DEFAULT, "XDisplayString");
+    if (xds) name = xds(xdpy);
+    if (!name || !*name) name = getenv("DISPLAY");
+    if (!name || !*name) return NULL;
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", name);
+    int scr = 0;
+    xcb_connection_t* c = xcb_connect(buf, &scr);
+    if (!c || xcb_connection_has_error(c)) {
+        if (c) xcb_disconnect(c);
+        return NULL;
     }
-    if (texture->ahb) ahb_release(texture->ahb);
-    pthread_mutex_lock(&glx_mu);
-    memset(texture, 0, sizeof(*texture));
-    pthread_mutex_unlock(&glx_mu);
+    if (n >= 4) { xcb_disconnect(c); return NULL; }
+    cache[n].dpy = xdpy;
+    cache[n].c = c;
+    n++;
+    return c;
+}
+
+static void glx_tfp_harvest_events(xcb_connection_t* c) {
+    if (!c) return;
+    const xcb_query_extension_reply_t* de = xcb_get_extension_data(c, &xcb_damage_id);
+    int base = (de && de->present) ? de->first_event : -1;
+    if (base < 0) return;
+    xcb_generic_event_t* ev;
+    while ((ev = xcb_poll_for_event(c)) != NULL) {
+        if ((ev->response_type & 0x7f) == base + XCB_DAMAGE_NOTIFY) {
+            xcb_damage_notify_event_t* dn = (xcb_damage_notify_event_t*)ev;
+            for (int i = 0; i < 64; i++) {
+                glx_texpix* t = &glx_texpixmaps[i];
+                if (!t->id || t->damage != dn->damage) continue;
+                int x1 = dn->area.x, y1 = dn->area.y;
+                int x2 = x1 + dn->area.width, y2 = y1 + dn->area.height;
+                if (x1 < 0) x1 = 0;
+                if (y1 < 0) y1 = 0;
+                if (x2 > t->width) x2 = t->width;
+                if (y2 > t->height) y2 = t->height;
+                if (x2 <= x1 || y2 <= y1) { x1 = 0; y1 = 0; x2 = t->width; y2 = t->height; }
+                if (!t->dmg_have) {
+                    t->dmg_x1 = x1; t->dmg_y1 = y1; t->dmg_x2 = x2; t->dmg_y2 = y2;
+                    t->dmg_have = 1;
+                } else {
+                    if (x1 < t->dmg_x1) t->dmg_x1 = x1;
+                    if (y1 < t->dmg_y1) t->dmg_y1 = y1;
+                    if (x2 > t->dmg_x2) t->dmg_x2 = x2;
+                    if (y2 > t->dmg_y2) t->dmg_y2 = y2;
+                }
+                t->damage_pending = 1;
+                break;
+            }
+        }
+        free(ev);
+    }
+}
+
+static int glx_damage_supported(xcb_connection_t* c) {
+    static struct { xcb_connection_t* c; int v; } cache[8];
+    static int n;
+    if (!c) return 0;
+    for (int i = 0; i < n; i++)
+        if (cache[i].c == c) return cache[i].v;
+    int v = 0;
+    if (glx_tfp_damage_env()) {
+        const xcb_query_extension_reply_t* de = xcb_get_extension_data(c, &xcb_damage_id);
+        const xcb_query_extension_reply_t* xe = xcb_get_extension_data(c, &xcb_xfixes_id);
+        if (de && de->present && xe && xe->present) {
+            xcb_generic_error_t* err = NULL;
+            xcb_damage_query_version_reply_t* r =
+                xcb_damage_query_version_reply(c,
+                    xcb_damage_query_version(c, 1, 1), &err);
+            int dok = 0;
+            if (r) { if (r->major_version >= 1) dok = 1; free(r); }
+            free(err); err = NULL;
+            xcb_xfixes_query_version_reply_t* xr =
+                xcb_xfixes_query_version_reply(c,
+                    xcb_xfixes_query_version(c, 4, 0), &err);
+            int xok = 0;
+            if (xr) { if (xr->major_version >= 4) xok = 1; free(xr); }
+            free(err);
+            if (dok && xok) v = 1;
+        }
+    }
+    if (n < 8) { cache[n].c = c; cache[n].v = v; n++; }
+    return v;
+}
+
+static void glx_tfp_damage_destroy(glx_texpix* t) {
+    if (!t->dpy) return;
+    xcb_connection_t* c = glx_tfp_dconn(t->dpy);
+    if (!c) c = glx_xcb(t->dpy);
+    if (c) {
+        if (t->damage_region) xcb_xfixes_destroy_region(c, t->damage_region);
+        if (t->damage) xcb_damage_destroy(c, t->damage);
+    }
+    t->damage = 0;
+    t->damage_region = 0;
+    t->damage_ok = 0;
+}
+
+static void glx_tfp_damage_init(glx_texpix* t, xcb_connection_t* c) {
+    if (t->damage_ok || t->damage || !c || !glx_damage_supported(c)) return;
+    xcb_damage_damage_t d = xcb_generate_id(c);
+    xcb_generic_error_t* err = xcb_request_check(c,
+        xcb_damage_create_checked(c, d, (xcb_drawable_t)t->pixmap,
+                                  XCB_DAMAGE_REPORT_LEVEL_BOUNDING_BOX));
+    if (err) { free(err); return; }
+    t->damage = d;
+    t->damage_region = 0;
+    t->damage_ok = 1;
+}
+
+static void glx_tfp_damage_clear(glx_texpix* t, xcb_connection_t* c) {
+    if (t->damage_ok && c)
+        xcb_damage_subtract(c, t->damage, XCB_NONE, XCB_NONE);
+}
+
+static int glx_tfp_ensure_pixels(glx_texpix* t) {
+    size_t n = (size_t)t->width * (size_t)t->height * 4u;
+    if (!n) return 0;
+    if (!t->pixels || t->pixels_cap < n) {
+        unsigned char* p = realloc(t->pixels, n);
+        if (!p) return 0;
+        t->pixels = p;
+        t->pixels_cap = n;
+    }
+    return 1;
 }
 
 static uint32_t glx_tfp_decode_pixel(const uint8_t* p, int bpp, int msb)
@@ -2525,16 +2742,162 @@ static uint8_t glx_tfp_channel(uint32_t px, unsigned long mask)
     return (uint8_t)((v * 255u) / ((1u << bits) - 1u));
 }
 
-/* Fallback without AHB: copy X pixmap into bound texture (CPU).  Uses the
- * server's image byte order, pixmap format bpp/padding and the visual masks
- * instead of assuming little-endian 32-bit BGRA. */
-static int glx_tfp_upload(void* dpy, glx_texpix* t) {
-    xcb_connection_t* c = glx_xcb(dpy);
+static int glx_tfp_shm_supported(xcb_connection_t* c) {
+    static struct { xcb_connection_t* c; int v; } cache[8];
+    static int n;
     if (!c) return 0;
-    xcb_get_image_reply_t* r = xcb_get_image_reply(c,
-        xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, (xcb_drawable_t)t->pixmap,
-                      0, 0, (uint16_t)t->width, (uint16_t)t->height, ~0u), NULL);
-    if (!r) return 0;
+    for (int i = 0; i < n; i++)
+        if (cache[i].c == c) return cache[i].v;
+    int v = 0;
+    const xcb_query_extension_reply_t* se = xcb_get_extension_data(c, &xcb_shm_id);
+    if (se && se->present) {
+        xcb_generic_error_t* err = NULL;
+        xcb_shm_query_version_reply_t* r =
+            xcb_shm_query_version_reply(c, xcb_shm_query_version(c), &err);
+        if (r) {
+            if (r->major_version > 1 ||
+                (r->major_version == 1 && r->minor_version >= 2)) v = 1;
+            free(r);
+        }
+        free(err);
+    }
+    if (n < 8) { cache[n].c = c; cache[n].v = v; n++; }
+    return v;
+}
+
+static void glx_tfp_shm_destroy(glx_texpix* t) {
+    if (t->shm_conn && t->shm_seg) {
+        xcb_shm_detach(t->shm_conn, t->shm_seg);
+        xcb_flush(t->shm_conn);
+    }
+    if (t->shm_map && t->shm_map != MAP_FAILED) munmap(t->shm_map, t->shm_cap);
+    if (t->shm_fd > 0) close(t->shm_fd);
+    t->shm_seg = 0;
+    t->shm_conn = NULL;
+    t->shm_fd = -1;
+    t->shm_map = NULL;
+    t->shm_cap = 0;
+    t->shm_ok = 0;
+    t->shm_tried = 0;
+}
+
+static int glx_tfp_shm_ensure(glx_texpix* t, xcb_connection_t* c) {
+    if (t->shm_tried) return t->shm_ok;
+    t->shm_tried = 1;
+    if (!c || !glx_tfp_shm_supported(c)) return 0;
+    size_t n = (size_t)t->width * (size_t)t->height * 4u;
+    if (!n) return 0;
+    int fd = (int)syscall(SYS_memfd_create, "wsi-tfp", 1 /* MFD_CLOEXEC */);
+    if (fd < 0) {
+        char path[] = "/tmp/wsi-tfp-XXXXXX";
+        fd = mkstemp(path);
+        if (fd >= 0) unlink(path);
+    }
+    if (fd < 0) return 0;
+    if (ftruncate(fd, (off_t)n) != 0) { close(fd); return 0; }
+    void* map = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return 0; }
+    xcb_shm_seg_t seg = xcb_generate_id(c);
+    xcb_generic_error_t* err = xcb_request_check(c,
+        xcb_shm_attach_fd_checked(c, seg, fd, 0));
+    if (err) {
+        free(err);
+        munmap(map, n);
+        close(fd);
+        return 0;
+    }
+    t->shm_fd = fd;
+    t->shm_seg = seg;
+    t->shm_conn = c;
+    t->shm_map = (unsigned char*)map;
+    t->shm_cap = n;
+    t->shm_ok = 1;
+    if (glx_debug_enabled())
+        fprintf(stderr, "[glx] TFP SHM %dx%d attached\n", t->width, t->height);
+    return 1;
+}
+
+/* Native 32bpp little-endian BGRX/BGRA pixmap layout can be uploaded directly
+ * with GL_BGRA instead of converting every pixel to RGBA on the CPU. */
+static int glx_tfp_raw_layout(glx_texpix* t, xcb_connection_t* c, int* force_alpha) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("GLX_TFP_RAW");
+        v = !(e && e[0] == '0');
+    }
+    if (!v || !c) return 0;
+    const xcb_setup_t* setup = xcb_get_setup(c);
+    if (setup->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST) return 0;
+    int bpp = 0;
+    xcb_format_iterator_t fit = xcb_setup_pixmap_formats_iterator(setup);
+    for (; fit.rem; xcb_format_next(&fit)) {
+        if (fit.data->depth == t->depth) {
+            bpp = fit.data->bits_per_pixel;
+            break;
+        }
+    }
+    if (bpp != 32) return 0;
+    unsigned long rm = t->depth == 32 ? glx_argb_masks[0] : glx_root_masks[0];
+    unsigned long gm = t->depth == 32 ? glx_argb_masks[1] : glx_root_masks[1];
+    unsigned long bm = t->depth == 32 ? glx_argb_masks[2] : glx_root_masks[2];
+    if (rm != 0xff0000UL || gm != 0xff00UL || bm != 0xffUL) return 0;
+    if (t->depth == 24) { *force_alpha = 1; return 1; }
+    if (t->depth == 32) {
+        unsigned long am = 0xffffffffUL & ~(rm | gm | bm);
+        if (am == 0) { *force_alpha = 1; return 1; }
+        if (am == 0xff000000UL) { *force_alpha = 0; return 1; }
+    }
+    return 0;
+}
+
+static int glx_tfp_shm_copy(glx_texpix* t, int x, int y, int w, int h, int force_alpha) {
+    if (!t->shm_ok || !t->shm_map || !t->pixels) return 0;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 ||
+        x + w > t->width || y + h > t->height) return 0;
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (need > t->shm_cap) return 0;
+    size_t src_row = (size_t)w * 4u;
+    for (int yy = 0; yy < h; yy++) {
+        uint32_t* d = (uint32_t*)(void*)(t->pixels +
+            ((size_t)(y + yy) * (size_t)t->width + (size_t)x) * 4u);
+        const uint8_t* s = t->shm_map + (size_t)yy * src_row;
+        if (force_alpha) {
+            const uint32_t* s32 = (const uint32_t*)(const void*)s;
+            for (int xx = 0; xx < w; xx++) d[xx] = s32[xx] | 0xff000000u;
+        } else {
+            memcpy(d, s, src_row);
+        }
+    }
+    return 1;
+}
+
+static int glx_tfp_shm_fetch(glx_texpix* t, xcb_connection_t* c,
+                             int x, int y, int w, int h, int force_alpha) {
+    if (!t->shm_ok || !t->shm_map || !t->pixels) return 0;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 ||
+        x + w > t->width || y + h > t->height) return 0;
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (need > t->shm_cap) return 0;
+    xcb_generic_error_t* err = NULL;
+    xcb_shm_get_image_reply_t* r = xcb_shm_get_image_reply(c,
+        xcb_shm_get_image(c, (xcb_drawable_t)t->pixmap, (int16_t)x, (int16_t)y,
+                          (uint16_t)w, (uint16_t)h, ~0u,
+                          XCB_IMAGE_FORMAT_Z_PIXMAP, t->shm_seg, 0), &err);
+    if (!r || err) {
+        free(r);
+        free(err);
+        t->shm_ok = 0;
+        return 0;
+    }
+    free(r);
+    return glx_tfp_shm_copy(t, x, y, w, h, force_alpha);
+}
+
+static int glx_tfp_decode_sub(glx_texpix* t, xcb_connection_t* c,
+                              xcb_get_image_reply_t* r, int dx, int dy,
+                              int rw, int rh) {
+    if (!t->pixels || dx < 0 || dy < 0 || rw <= 0 || rh <= 0 ||
+        dx + rw > t->width || dy + rh > t->height) return 0;
     const xcb_setup_t* setup = xcb_get_setup(c);
     int bpp = 0, pad = 0;
     xcb_format_iterator_t fit = xcb_setup_pixmap_formats_iterator(setup);
@@ -2547,36 +2910,496 @@ static int glx_tfp_upload(void* dpy, glx_texpix* t) {
     }
     if (!bpp) { bpp = 32; pad = 32; }
     if (pad < 8) pad = 8;
-    size_t row_bits = (size_t)t->width * (size_t)bpp;
+    size_t row_bits = (size_t)rw * (size_t)bpp;
     size_t stride = ((row_bits + (size_t)pad - 1) / (size_t)pad) * (size_t)(pad / 8);
-    size_t n = (size_t)t->width * (size_t)t->height;
     const uint8_t* s = xcb_get_image_data(r);
-    if ((size_t)xcb_get_image_data_length(r) < stride * (size_t)t->height ||
-        !s) { free(r); return 0; }
+    if (!s || (size_t)xcb_get_image_data_length(r) < stride * (size_t)rh) return 0;
     int msb = setup->image_byte_order == XCB_IMAGE_ORDER_MSB_FIRST;
     unsigned long rm = t->depth == 32 ? glx_argb_masks[0] : glx_root_masks[0];
     unsigned long gm = t->depth == 32 ? glx_argb_masks[1] : glx_root_masks[1];
     unsigned long bm = t->depth == 32 ? glx_argb_masks[2] : glx_root_masks[2];
     uint32_t all = bpp >= 32 ? 0xffffffffu : ((1u << bpp) - 1u);
     unsigned long am = (t->depth == 32) ? (all & ~(rm | gm | bm)) : 0;
-    uint8_t* o = malloc(n * 4);
-    if (!o) { free(r); return 0; }
     int bytes = bpp / 8;
-    for (size_t y = 0; y < (size_t)t->height; y++) {
-        const uint8_t* row = s + y * stride;
-        uint8_t* dst = o + y * (size_t)t->width * 4;
-        for (size_t x = 0; x < (size_t)t->width; x++) {
-            uint32_t px = glx_tfp_decode_pixel(row + x * (size_t)bytes, bpp, msb);
-            dst[4 * x]     = glx_tfp_channel(px, rm);
-            dst[4 * x + 1] = glx_tfp_channel(px, gm);
-            dst[4 * x + 2] = glx_tfp_channel(px, bm);
-            dst[4 * x + 3] = (t->depth == 32 && am) ? glx_tfp_channel(px, am) : 0xff;
+    if (bytes <= 0) return 0;
+    /* Common Xorg/Termux:X11 ZPixmap layout: little-endian 24/32bpp with
+     * standard RGB masks (memory order B,G,R[,A]).  Specialize the pixel copy
+     * loop; this is the hot path for compositor frame updates. */
+    if (!msb && rm == 0xff0000UL && gm == 0xff00UL && bm == 0xffUL &&
+        (bytes == 4 || bytes == 3)) {
+        int use_a = (t->depth == 32 && am && bytes == 4 && am == 0xff000000UL);
+        for (int y = 0; y < rh; y++) {
+            const uint8_t* row = s + (size_t)y * stride;
+            uint8_t* dst = t->pixels + ((size_t)(dy + y) * (size_t)t->width +
+                                        (size_t)dx) * 4u;
+            if (bytes == 4) {
+                for (int x = 0; x < rw; x++) {
+                    dst[0] = row[2]; dst[1] = row[1]; dst[2] = row[0];
+                    dst[3] = use_a ? row[3] : 0xff;
+                    row += 4; dst += 4;
+                }
+            } else {
+                for (int x = 0; x < rw; x++) {
+                    dst[0] = row[2]; dst[1] = row[1]; dst[2] = row[0];
+                    dst[3] = 0xff;
+                    row += 3; dst += 4;
+                }
+            }
+        }
+        return 1;
+    }
+    for (int y = 0; y < rh; y++) {
+        const uint8_t* row = s + (size_t)y * stride;
+        for (int x = 0; x < rw; x++) {
+            uint32_t px = glx_tfp_decode_pixel(row + (size_t)x * (size_t)bytes, bpp, msb);
+            uint8_t* dst = t->pixels + ((size_t)(dy + y) * (size_t)t->width +
+                                        (size_t)(dx + x)) * 4u;
+            dst[0] = glx_tfp_channel(px, rm);
+            dst[1] = glx_tfp_channel(px, gm);
+            dst[2] = glx_tfp_channel(px, bm);
+            dst[3] = (t->depth == 32 && am) ? glx_tfp_channel(px, am) : 0xff;
         }
     }
-    free(r);
-    glTexImage2D(0x0DE1, 0, 0x1908, t->width, t->height, 0, 0x1908, 0x1401, o);
-    free(o);
     return 1;
+}
+
+static int glx_tfp_fetch_full(glx_texpix* t, xcb_connection_t* c) {
+    if (!c || !glx_tfp_ensure_pixels(t)) return 0;
+    int force_a = 0;
+    if (glx_tfp_raw_layout(t, c, &force_a) && glx_tfp_shm_ensure(t, c) &&
+        glx_tfp_shm_fetch(t, c, 0, 0, t->width, t->height, force_a)) {
+        t->cache_raw = 1;
+        t->pixels_valid = 1;
+        return 1;
+    }
+    t->cache_raw = 0;
+    xcb_get_image_reply_t* r = xcb_get_image_reply(c,
+        xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, (xcb_drawable_t)t->pixmap,
+                      0, 0, (uint16_t)t->width, (uint16_t)t->height, ~0u), NULL);
+    if (!r) return 0;
+    int ok = glx_tfp_decode_sub(t, c, r, 0, 0, t->width, t->height);
+    free(r);
+    if (ok) t->pixels_valid = 1;
+    return ok;
+}
+
+static int glx_tfp_fetch_rect(glx_texpix* t, xcb_connection_t* c,
+                              int x, int y, int w, int h) {
+    if (!c || !glx_tfp_ensure_pixels(t)) return 0;
+    if (t->cache_raw) {
+        int force_a = 0;
+        if (!glx_tfp_raw_layout(t, c, &force_a)) return 0;
+        return glx_tfp_shm_fetch(t, c, x, y, w, h, force_a);
+    }
+    xcb_get_image_reply_t* r = xcb_get_image_reply(c,
+        xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, (xcb_drawable_t)t->pixmap,
+                      (int16_t)x, (int16_t)y, (uint16_t)w, (uint16_t)h, ~0u), NULL);
+    if (!r) return 0;
+    int ok = glx_tfp_decode_sub(t, c, r, x, y, w, h);
+    free(r);
+    return ok;
+}
+
+/* Start a damaged-region refresh.  The raw SHM path queues the server request
+ * without waiting so several damaged pixmaps can be fetched in one batch;
+ * the non-SHM path completes synchronously.  Returns 1 if a request is in
+ * flight for glx_tfp_poll_damage_finish(). */
+static int glx_tfp_poll_damage_begin(glx_texpix* t, xcb_connection_t* c) {
+    if (!t->damage_ok || !c) return 0;
+    t->damage_full = 0;
+    t->ndrects = 0;
+    int x1 = t->dmg_have ? t->dmg_x1 : 0;
+    int y1 = t->dmg_have ? t->dmg_y1 : 0;
+    int x2 = t->dmg_have ? t->dmg_x2 : t->width;
+    int y2 = t->dmg_have ? t->dmg_y2 : t->height;
+    t->dmg_have = 0;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > t->width) x2 = t->width;
+    if (y2 > t->height) y2 = t->height;
+    if (x2 <= x1 || y2 <= y1) { x1 = 0; y1 = 0; x2 = t->width; y2 = t->height; }
+    /* Clear the server-side damage region; the event's bounding box is the
+     * damage we are about to sample.  No reply is needed. */
+    xcb_damage_subtract(c, t->damage, XCB_NONE, XCB_NONE);
+    if (!glx_tfp_ensure_pixels(t)) { t->damage_ok = 0; return 0; }
+    int rw = x2 - x1, rh = y2 - y1;
+    int force_a = 0;
+    size_t need = (size_t)rw * (size_t)rh * 4u;
+    if (t->cache_raw && t->shm_ok && glx_tfp_raw_layout(t, c, &force_a) &&
+        need && need <= t->shm_cap) {
+        if (rw == t->width && rh == t->height) {
+            t->damage_full = 1;
+        } else {
+            t->drects[0].x = x1; t->drects[0].y = y1;
+            t->drects[0].w = rw; t->drects[0].h = rh;
+            t->ndrects = 1;
+        }
+        t->shm_cookie = xcb_shm_get_image(c, (xcb_drawable_t)t->pixmap,
+            (int16_t)x1, (int16_t)y1, (uint16_t)rw, (uint16_t)rh, ~0u,
+            XCB_IMAGE_FORMAT_Z_PIXMAP, t->shm_seg, 0);
+        t->shm_inflight = 1;
+        t->inf_x = x1; t->inf_y = y1;
+        t->inf_w = rw; t->inf_h = rh;
+        t->inf_force = force_a;
+        return 1;
+    }
+    if (rw == t->width && rh == t->height) {
+        t->damage_full = 1;
+        if (!glx_tfp_fetch_full(t, c)) { t->damage_ok = 0; return 0; }
+    } else if (!glx_tfp_fetch_rect(t, c, x1, y1, rw, rh)) {
+        t->damage_ok = 0;
+        return 0;
+    } else {
+        t->drects[0].x = x1; t->drects[0].y = y1;
+        t->drects[0].w = rw; t->drects[0].h = rh;
+        t->ndrects = 1;
+    }
+    if (glx_tfp_stats_on()) {
+        glx_tfp_stat_fetch_bytes += (unsigned long)rw * (unsigned long)rh * 4ul;
+        glx_tfp_stat_fetches++;
+    }
+    t->damage_seq++;
+    return 0;
+}
+
+static int glx_tfp_poll_damage_finish(glx_texpix* t, xcb_connection_t* c) {
+    if (!t->shm_inflight) return 1;
+    t->shm_inflight = 0;
+    xcb_generic_error_t* err = NULL;
+    xcb_shm_get_image_reply_t* r = xcb_shm_get_image_reply(c, t->shm_cookie, &err);
+    int ok = r && !err;
+    free(r);
+    free(err);
+    if (!ok || !glx_tfp_shm_copy(t, t->inf_x, t->inf_y, t->inf_w, t->inf_h,
+                                 t->inf_force)) {
+        t->shm_ok = 0;
+        t->damage_ok = 0;
+        return 0;
+    }
+    if (glx_tfp_stats_on()) {
+        glx_tfp_stat_fetch_bytes += (unsigned long)t->inf_w * (unsigned long)t->inf_h * 4ul;
+        glx_tfp_stat_fetches++;
+    }
+    t->damage_seq++;
+    return 1;
+}
+
+/* Upload t->pixels (full image or a subrect) to the currently bound 2D
+ * texture, preserving caller unpack/PBO state.  Internal TFP uploads bypass
+ * the application TexImage release hook. */
+typedef void (*TFP_teximg)(unsigned,int,int,int,int,int,unsigned,unsigned,const void*);
+static void glx_tfp_upload_gl(glx_texpix* t, const unsigned char* data,
+                              int x, int y, int w, int h, int allocate) {
+    int up[4] = {0, 0, 0, 4}, upbo = 0;
+    static const unsigned upn[4] = {0x0CF2, 0x0CF3, 0x0CF4, 0x0CF5};
+    for (int k = 0; k < 4; k++) glGetIntegerv(upn[k], &up[k]);
+    glGetIntegerv(0x88EF, &upbo);                /* GL_PIXEL_UNPACK_BUFFER_BINDING */
+    if (p_glPixelStorei) {
+        void (*ps)(unsigned, int) = (void (*)(unsigned, int))p_glPixelStorei;
+        ps(0x0CF2, (x == 0 && w == t->width) ? 0 : t->width);
+        ps(0x0CF3, 0);
+        ps(0x0CF4, 0);
+        ps(0x0CF5, 1);
+    }
+    if (upbo) glBindBuffer(0x88EF, 0);
+    static TFP_teximg real_ti, real_tsub;
+    if (!real_ti) real_ti = (TFP_teximg)dlsym(G_mali, "glTexImage2D");
+    if (!real_tsub) real_tsub = (TFP_teximg)dlsym(G_mali, "glTexSubImage2D");
+    unsigned ifmt = t->cache_raw ? 0x80E1u : 0x1908u; /* GL_BGRA_EXT or GL_RGBA */
+    unsigned fmt = t->cache_raw ? 0x80E1u : 0x1908u;
+    double ut0 = glx_tfp_stats_on() ? glx_tfp_now_ms() : 0.0;
+    if (real_ti && real_tsub) {
+        if (allocate)
+            real_ti(0x0DE1, 0, (int)ifmt, t->width, t->height, 0, fmt, 0x1401, data);
+        else
+            real_tsub(0x0DE1, 0, x, y, w, h, fmt, 0x1401, data);
+    }
+    if (ut0 > 0.0) {
+        glx_tfp_stat_upload_ms += glx_tfp_now_ms() - ut0;
+        glx_tfp_stat_upload_bytes += (unsigned long)w * (unsigned long)h * 4ul;
+        glx_tfp_stat_uploads++;
+    }
+    if (upbo) glBindBuffer(0x88EF, (unsigned)upbo);
+    if (p_glPixelStorei) {
+        void (*ps)(unsigned, int) = (void (*)(unsigned, int))p_glPixelStorei;
+        for (int k = 0; k < 4; k++) ps(upn[k], up[k]);
+    }
+}
+
+static void (*glx_tfp_img_target)(unsigned, void*);
+static int glx_tfp_try_pixmap_image(void* dpy, glx_texpix* t) {
+    if (t->ahb || t->image) return t->image != NULL;
+    void* ed = glx_display(dpy);
+    if (!ed) return 0;
+    void* img = eglCreateImageKHR(ed, NULL, 0x30B0 /*EGL_NATIVE_PIXMAP_KHR*/,
+                                  (void*)(uintptr_t)t->pixmap, NULL);
+    if (!img) { (void)eglGetError(); return 0; }
+    t->image = img;
+    return 1;
+}
+static int glx_tfp_bind_egl_image(unsigned target, void* img) {
+    if (!glx_tfp_img_target)
+        glx_tfp_img_target = (void (*)(unsigned, void*))eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (!glx_tfp_img_target || !img) return 0;
+    glx_tfp_img_target(target, img);
+    return 1;
+}
+
+static int glx_tfp_upload_to_bind(glx_texpix* t, glx_tfp_bind* b, int use_damage) {
+    int old_act = 0, old_bind = 0;
+    glGetIntegerv(0x84E0, &old_act);
+    if (p_glActiveTexture) ((void (*)(unsigned))p_glActiveTexture)(0x84C0);
+    glGetIntegerv(0x8069, &old_bind);
+    glBindTexture(0x0DE1, b->texture);
+    int need_alloc = !b->uploaded || b->raw_alloc != t->cache_raw;
+    if (use_damage && t->damage_ok) {
+        if (need_alloc || t->damage_full || t->ndrects == 0) {
+            glx_tfp_upload_gl(t, t->pixels, 0, 0, t->width, t->height, need_alloc);
+        } else {
+            for (int i = 0; i < t->ndrects; i++) {
+                const glx_tfp_rect* r = &t->drects[i];
+                const unsigned char* src = t->pixels +
+                    ((size_t)r->y * (size_t)t->width + (size_t)r->x) * 4u;
+                glx_tfp_upload_gl(t, src, r->x, r->y, r->w, r->h, 0);
+            }
+        }
+        b->uploaded = 1;
+        b->raw_alloc = t->cache_raw;
+        b->seen_seq = t->damage_seq;
+    } else {
+        glx_tfp_upload_gl(t, t->pixels, 0, 0, t->width, t->height, need_alloc);
+        b->uploaded = 1;
+        b->raw_alloc = t->cache_raw;
+        b->seen_seq = t->damage_seq;
+        b->seen_frame = glx_tfp_frame;
+    }
+    if (t->mipmap) glGenerateMipmap(0x0DE1);
+    glBindTexture(0x0DE1, (unsigned)old_bind);
+    if (p_glActiveTexture) ((void (*)(unsigned))p_glActiveTexture)((unsigned)old_act);
+    return 1;
+}
+
+static const unsigned glx_tfp_swz_names[4] = { 0x8E42, 0x8E43, 0x8E44, 0x8E45 };
+static void glx_tfp_save_swizzle(glx_tfp_bind* b, unsigned target) {
+    if (!b || b->swz_saved) return;
+    for (int k = 0; k < 4; k++) {
+        int v = 0;
+        glGetTexParameteriv(target, glx_tfp_swz_names[k], &v);
+        b->swz[k] = v;
+    }
+    b->swz_saved = 1;
+}
+static void glx_tfp_restore_swizzle(glx_tfp_bind* b, unsigned target) {
+    if (!b || !b->swz_saved) return;
+    for (int k = 0; k < 4; k++)
+        glTexParameteri(target, glx_tfp_swz_names[k], b->swz[k]);
+    b->swz_saved = 0;
+}
+static void glx_tfp_apply_xrgb_swizzle(glx_tfp_bind* b) {
+    glx_tfp_save_swizzle(b, 0x0DE1);
+    glTexParameteri(0x0DE1, 0x8E42, 0x1905); /* swizzle R <- B */
+    glTexParameteri(0x0DE1, 0x8E44, 0x1903); /* swizzle B <- R */
+    glTexParameteri(0x0DE1, 0x8E45, 1);      /* XRGB alpha = 1 */
+}
+
+/* Detach all TFP bindings belonging to the current context. */
+static int glx_tfp_detach_ctx(glx_texpix* t, glx_ctx* ctx) {
+    if (!t || !ctx || !p_glActiveTexture) return 0;
+    int old_unit = 0;
+    glGetIntegerv(0x84E0, &old_unit);       /* GL_ACTIVE_TEXTURE */
+    for (int i = t->nbind - 1; i >= 0; i--) {
+        glx_tfp_bind* b = &t->binds[i];
+        if (b->ctx != ctx) continue;
+        if (b->texture && p_glIsTexture &&
+            ((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) {
+            ((void (*)(unsigned))p_glActiveTexture)(b->unit);
+            int old_texture = 0;
+            glGetIntegerv(0x8069, &old_texture);    /* GL_TEXTURE_BINDING_2D */
+            if ((unsigned)old_texture != b->texture)
+                glBindTexture(0x0DE1, b->texture);
+            glx_tfp_restore_swizzle(b, 0x0DE1);
+            glx_tfp_internal_upload++;
+            glTexImage2D(0x0DE1, 0, 0x1908, 0, 0, 0, 0x1908, 0x1401, NULL);
+            glx_tfp_internal_upload--;
+            if ((unsigned)old_texture != b->texture)
+                glBindTexture(0x0DE1, (unsigned)old_texture);
+        }
+        t->binds[i] = t->binds[--t->nbind];
+    }
+    ((void (*)(unsigned))p_glActiveTexture)((unsigned)old_unit);
+    return 1;
+}
+
+static int glx_tfp_detach(glx_texpix* texture) {
+    if (!texture->nbind) return 1;
+    if (!T_glx.ctx || !p_glActiveTexture) {
+        fprintf(stderr, "[glx] TFP release needs the context used at bind (pixmap 0x%lx)\n",
+                (unsigned long)texture->id);
+        return 0;
+    }
+    glx_tfp_detach_ctx(texture, T_glx.ctx);
+    return texture->nbind == 0;
+}
+
+static void glx_tfp_destroy_image(glx_texpix* t) {
+    if (!t->image) return;
+    void* ed = t->dpy ? glx_display(t->dpy) : NULL;
+    if (ed) eglDestroyImageKHR(ed, t->image);
+    t->image = NULL;
+}
+
+static void glx_tfp_texture_deleted(unsigned tex) {
+    if (!tex) return;
+    for (int i = 0; i < 64; i++) {
+        glx_texpix* t = &glx_texpixmaps[i];
+        if (!t->id) continue;
+        int removed = 0;
+        for (int j = t->nbind - 1; j >= 0; j--) {
+            if (t->binds[j].texture == tex) {
+                t->binds[j] = t->binds[--t->nbind];
+                removed = 1;
+            }
+        }
+        if (removed && t->nbind == 0) {
+            t->release_pending = 0;
+            glx_tfp_destroy_image(t);
+        }
+    }
+}
+
+static void glx_tfp_texture_respecified(unsigned tex) {
+    if (!tex) return;
+    for (int i = 0; i < 64; i++) {
+        glx_texpix* t = &glx_texpixmaps[i];
+        if (!t->id) continue;
+        int hit = 0;
+        for (int j = 0; j < t->nbind; j++)
+            if (t->binds[j].texture == tex) { hit = 1; break; }
+        if (!hit) continue;
+        if (T_glx.ctx) glx_tfp_detach_ctx(t, T_glx.ctx);
+        if (t->nbind) t->release_pending = 1;
+        else { t->release_pending = 0; glx_tfp_destroy_image(t); }
+        return;
+    }
+}
+
+GLX_EXPORT void glXDestroyPixmap(void* d, glx_xid p) {
+    glx_texpix* texture = glx_tfp_find(p);
+    if (!texture) { glXDestroyWindow(d, p); return; }
+    /* Keep the backing AHB alive if the importing context cannot detach it.
+     * The caller can retry destruction with that context current. */
+    if (!glx_tfp_detach(texture)) return;
+    glx_tfp_shm_destroy(texture);
+    glx_tfp_damage_destroy(texture);
+    glx_tfp_destroy_image(texture);
+    if (texture->ahb) ahb_release(texture->ahb);
+    free(texture->pixels);
+    pthread_mutex_lock(&glx_mu);
+    memset(texture, 0, sizeof(*texture));
+    pthread_mutex_unlock(&glx_mu);
+}
+
+static int glx_tfp_active_for(glx_texpix* t, glx_ctx* ctx) {
+    for (int j = 0; j < t->nbind; j++) {
+        glx_tfp_bind* b = &t->binds[j];
+        if (b->ctx != ctx || !b->texture) continue;
+        if (p_glIsTexture &&
+            !((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+static void glx_tfp_pre_draw(void) {
+    if (!T_glx.ctx || !T_glx.dpy || !glx_tfp_used) return;
+    glx_tfp_stats_tick();
+    int stats = glx_tfp_stats_on();
+    double pt0 = stats ? glx_tfp_now_ms() : 0.0;
+    unsigned long sf0 = glx_tfp_stat_fetches, su0 = glx_tfp_stat_uploads;
+    xcb_connection_t* dconn = glx_tfp_dconn(T_glx.dpy);
+    if (dconn && (glx_tfp_harvest_conn != dconn || glx_tfp_harvest_frame != glx_tfp_frame)) {
+        glx_tfp_harvest_events(dconn);
+        glx_tfp_harvest_conn = dconn;
+        glx_tfp_harvest_frame = glx_tfp_frame;
+    }
+    xcb_connection_t* c = dconn ? dconn : glx_xcb(T_glx.dpy);
+    int fetched = 0;
+    /* Pass 1: queue all damaged SHM pixmaps, or complete synchronous fetches. */
+    for (int i = 0; i < 64; i++) {
+        glx_texpix* t = &glx_texpixmaps[i];
+        if (!t->id || t->ahb || t->image) continue;
+        if (t->release_pending) {
+            glx_tfp_detach_ctx(t, T_glx.ctx);
+            if (t->nbind == 0) {
+                t->release_pending = 0;
+                glx_tfp_destroy_image(t);
+            }
+            continue;
+        }
+        if (!glx_tfp_active_for(t, T_glx.ctx)) continue;
+        if (!t->damage_tried) {
+            t->damage_tried = 1;
+            if (dconn) glx_tfp_damage_init(t, dconn);
+        }
+        if (t->damage_ok && t->damage_checked_frame != glx_tfp_frame) {
+            t->damage_checked_frame = glx_tfp_frame;
+            if (t->damage_pending) {
+                t->damage_pending = 0;
+                if (!t->pixels_valid && c && !glx_tfp_fetch_full(t, c))
+                    t->damage_ok = 0;
+                else if (c) {
+                    glx_tfp_poll_damage_begin(t, c);
+                    if (t->damage_ok) fetched = 1;
+                }
+            }
+        }
+    }
+    /* Pass 2: wait for queued fetches and upload each refreshed binding. */
+    for (int i = 0; i < 64; i++) {
+        glx_texpix* t = &glx_texpixmaps[i];
+        if (!t->id || t->ahb || t->image || t->release_pending) continue;
+        if (!glx_tfp_active_for(t, T_glx.ctx)) continue;
+        if (t->shm_inflight && c) {
+            if (glx_tfp_poll_damage_finish(t, c)) fetched = 1;
+        }
+        if (t->damage_ok) {
+            for (int j = 0; j < t->nbind; j++) {
+                glx_tfp_bind* b = &t->binds[j];
+                if (b->ctx != T_glx.ctx || !b->texture) continue;
+                if (p_glIsTexture &&
+                    !((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) continue;
+                if (b->seen_seq != t->damage_seq)
+                    glx_tfp_upload_to_bind(t, b, 1);
+            }
+            continue;
+        }
+        /* No damage tracking (or damage failed): refresh full pixmap once per
+         * frame when any binding in this context has not been refreshed. */
+        int need = 0;
+        for (int j = 0; j < t->nbind; j++) {
+            glx_tfp_bind* b = &t->binds[j];
+            if (b->ctx != T_glx.ctx || !b->texture) continue;
+            if (p_glIsTexture &&
+                !((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) continue;
+            if (b->seen_frame != glx_tfp_frame) { need = 1; break; }
+        }
+        if (!need) continue;
+        if (!c || !glx_tfp_fetch_full(t, c)) continue;
+        for (int j = 0; j < t->nbind; j++) {
+            glx_tfp_bind* b = &t->binds[j];
+            if (b->ctx != T_glx.ctx || !b->texture) continue;
+            if (p_glIsTexture &&
+                !((unsigned char (*)(unsigned))p_glIsTexture)(b->texture)) continue;
+            if (b->seen_frame != glx_tfp_frame)
+                glx_tfp_upload_to_bind(t, b, 0);
+        }
+    }
+    if (pt0 > 0.0 &&
+        (glx_tfp_stat_fetches != sf0 || glx_tfp_stat_uploads != su0)) {
+        glx_tfp_stat_batch_ms += glx_tfp_now_ms() - pt0;
+        glx_tfp_stat_batches++;
+    }
+    if (fetched && c) glx_tfp_harvest_events(c);
 }
 
 GLX_EXPORT void glXBindTexImageEXT(void* dpy, glx_xid drawable, int buffer, const int* attrs) {
@@ -2588,15 +3411,59 @@ GLX_EXPORT void glXBindTexImageEXT(void* dpy, glx_xid drawable, int buffer, cons
     glGetIntegerv(0x8069, &name);       /* GL_TEXTURE_BINDING_2D */
     if (!name) return;
 
-    if (!texture->ahb) {                /* CPU fallback, allows re-bind */
-        if (!glx_tfp_upload(dpy, texture)) {
+retry_bind:
+    if (!texture->ahb) {                /* zero-copy X pixmap EGLImage, else CPU */
+        if (glx_tfp_try_pixmap_image(dpy, texture) &&
+            glx_tfp_bind_egl_image(0x0DE1, texture->image)) {
+            glx_tfp_bind* b = glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
+            /* EGL_NATIVE_PIXMAP_KHR dmabuf import already preserves channel order. */
+            if (texture->mipmap) glGenerateMipmap(0x0DE1);
+            int minf = 0;
+            glGetTexParameteriv(0x0DE1, 0x2801, &minf);
+            if (!texture->mipmap && minf >= 0x2700 && minf <= 0x2703) {
+                int nf = (minf == 0x2700 || minf == 0x2702) ? 0x2600 : 0x2601;
+                glTexParameteri(0x0DE1, 0x2801, nf);
+            }
+            if (b) { b->uploaded = 1; b->seen_seq = texture->damage_seq; b->seen_frame = glx_tfp_frame; }
+            if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP bind 0x%lx %dx%d tex=%d unit=%d eglimage\n",
+                    (unsigned long)drawable, texture->width, texture->height, name, unit - 0x84C0);
+            return;
+        }
+        xcb_connection_t* c = glx_tfp_dconn(dpy);
+        if (!c) c = glx_xcb(dpy);
+        if (!texture->damage_tried) {
+            texture->damage_tried = 1;
+            if (c) glx_tfp_damage_init(texture, c);
+        }
+        texture->damage_pending = 0;
+        texture->dmg_have = 0;
+        /* Clear prior damage before sampling the pixmap: any X rendering
+         * completed before this point is in the sample, and rendering that
+         * happens afterwards records fresh damage for the next frame. */
+        if (c) glx_tfp_damage_clear(texture, c);
+        if (!c || !glx_tfp_fetch_full(texture, c)) {
             if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP upload failed (pixmap 0x%lx)\n", (unsigned long)drawable);
             return;
         }
-        glTexParameteri(0x0DE1, 0x2801, 0x2601); /* MIN_FILTER=LINEAR (no mipmap) */
-        if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP bind 0x%lx %dx%d tex=%d unit=%d\n",
-                (unsigned long)drawable, texture->width, texture->height, name, unit - 0x84C0);
-        glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
+        glx_tfp_upload_gl(texture, texture->pixels, 0, 0,
+                          texture->width, texture->height, 1);
+        if (texture->mipmap) glGenerateMipmap(0x0DE1);
+        int minf = 0;
+        glGetTexParameteriv(0x0DE1, 0x2801, &minf);
+        if (!texture->mipmap && minf >= 0x2700 && minf <= 0x2703) {
+            int nf = (minf == 0x2700 || minf == 0x2702) ? 0x2600 : 0x2601;
+            glTexParameteri(0x0DE1, 0x2801, nf);
+        }
+        glx_tfp_bind* b = glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
+        if (b) {
+            b->uploaded = 1;
+            b->raw_alloc = texture->cache_raw;
+            b->seen_seq = texture->damage_seq;
+            b->seen_frame = glx_tfp_frame;
+        }
+        if (glx_debug_enabled()) fprintf(stderr, "[glx] TFP bind 0x%lx %dx%d tex=%d unit=%d%s\n",
+                (unsigned long)drawable, texture->width, texture->height, name, unit - 0x84C0,
+                texture->mipmap ? " mipmap" : "");
         return;
     }
 
@@ -2607,25 +3474,32 @@ GLX_EXPORT void glXBindTexImageEXT(void* dpy, glx_xid drawable, int buffer, cons
         texture->image = client ? eglCreateImageKHR(ed, NULL, 0x3140, client, image_attrs) : NULL;
         if (!texture->image) {
             if (glx_debug_enabled()) fprintf(stderr, "[glx] EGLImage import failed: 0x%x\n", eglGetError());
-            return;
+            if (texture->ahb) ahb_release(texture->ahb);
+            texture->ahb = NULL;
+            texture->damage_tried = 0;
+            goto retry_bind;
         }
     }
     glx_image_target(0x0DE1, texture->image);
-    if (texture->depth == 24) {
-        glTexParameteri(0x0DE1, 0x8E42, 0x1905); /* swizzle R <- B */
-        glTexParameteri(0x0DE1, 0x8E44, 0x1903); /* swizzle B <- R */
-        glTexParameteri(0x0DE1, 0x8E45, 1);      /* XRGB alpha = 1 */
-    }
-    glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
+    glx_tfp_bind* b = glx_tfp_add_bind(texture, T_glx.ctx, (unsigned)name, (unsigned)unit);
+    if (texture->depth == 24) glx_tfp_apply_xrgb_swizzle(b);
+    if (texture->mipmap) glGenerateMipmap(0x0DE1);
+    if (b) { b->uploaded = 1; b->seen_seq = texture->damage_seq; b->seen_frame = glx_tfp_frame; }
+    if (glx_debug_enabled())
+        fprintf(stderr, "[glx] TFP bind 0x%lx %dx%d tex=%d unit=%d ahb\n",
+                (unsigned long)drawable, texture->width, texture->height, name, unit - 0x84C0);
 }
 
 GLX_EXPORT void glXReleaseTexImageEXT(void* dpy, glx_xid drawable, int buffer) {
     glx_texpix* texture = glx_tfp_find(drawable);
-    if (!texture || buffer != 0x20DE || !glx_tfp_detach(texture)) return;
-    if (texture->image) {
-        eglDestroyImageKHR(glx_display(dpy), texture->image);
-        texture->image = NULL;
+    if (!texture || buffer != 0x20DE) return;
+    if (T_glx.ctx) glx_tfp_detach_ctx(texture, T_glx.ctx);
+    if (texture->nbind) {
+        texture->release_pending = 1;
+        return;
     }
+    texture->release_pending = 0;
+    glx_tfp_destroy_image(texture);
 }
 
 /* glFlush/glFinish: if rendering into a GLX pixmap, synchronize it with the X pixmap */
@@ -2642,8 +3516,8 @@ GLX_EXPORT void glXQueryDrawable(void* dpy, glx_xid d, int attr, unsigned* v) {
         else if (attr == 0x801E) *v = (unsigned)texture->height; /* GLX_HEIGHT */
         else if (attr == 0x8013) *v = (unsigned)texture->cfg_id; /* GLX_FBCONFIG_ID */
         else if (attr == 0x20D5) *v = (unsigned)texture->format; /* GLX_TEXTURE_FORMAT_EXT */
-        else if (attr == 0x20D6) *v = 0x20DC;                    /* GLX_TEXTURE_2D_EXT */
-        else if (attr == 0x20D7) *v = 0;                         /* GLX_MIPMAP_TEXTURE_EXT */
+        else if (attr == 0x20D6) *v = (unsigned)(texture->target ? texture->target : 0x20DC);
+        else if (attr == 0x20D7) *v = texture->mipmap ? 1u : 0u;
         return;
     }
     void* ed = glx_display(dpy);
@@ -2687,11 +3561,17 @@ GLX_EXPORT void glXQueryDrawable(void* dpy, glx_xid d, int attr, unsigned* v) {
         *v = 0;
         break;
     case 0x20F4: /* GLX_BACK_BUFFER_AGE_EXT */
-        /* WSI cannot guarantee preserved back-buffer content; 0 requests a
-         * full repaint as allowed by GLX_EXT_buffer_age.  Spec requires the
-         * drawable to be current for this query. */
-        if (T_glx.ctx && (T_glx.draw == d || T_glx.read == d)) *v = 0;
-        else if (glx_debug_enabled())
+        /* The EGL shim's dmabuf surface keeps the application back buffer
+         * (app_tex) across frames and reports EGL_BUFFER_AGE_EXT=1 once a frame
+         * has been rendered; it returns 0 before first render / after resize.
+         * Spec requires the drawable to be current for this query. */
+        if (T_glx.ctx && (T_glx.draw == d || T_glx.read == d)) {
+            int age = 0;
+            if (eglQuerySurface(ed, s, 0x313D /*EGL_BUFFER_AGE_EXT*/, &age) && age > 0)
+                *v = (unsigned)age;
+            else
+                *v = 0;
+        } else if (glx_debug_enabled())
             fprintf(stderr, "[glx] GLX_BACK_BUFFER_AGE_EXT on non-current drawable 0x%lx\n",
                     (unsigned long)d);
         break;

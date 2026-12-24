@@ -33,6 +33,7 @@
 #include <xcb/xcb.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
+#include <xcb/xfixes.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <vulkan/vulkan.h>
@@ -337,18 +338,20 @@ typedef struct shim_surf {
     xcb_special_event_t* se;
     uint32_t eid;
     int tear_hint;   /* 0 = DEFAULT */
-    
+    int pending_dmg_n;
+    xcb_rectangle_t pending_dmg[8];
+
     /* Present worker */
     pthread_t th;
     int th_started, stop, qhead, qcount, inflight;
     pthread_mutex_t mu __attribute__((aligned(8)));
     pthread_cond_t cv_job __attribute__((aligned(8)));
     pthread_cond_t cv_free __attribute__((aligned(8)));
-    struct { int slot; void* sync; int fd; } q[MAX_BUFFERS];
+    struct { int slot; void* sync; int fd; int dmg_n; xcb_rectangle_t dmg[8]; } q[MAX_BUFFERS];
 
     /* stats */
     long t_pres[MAX_BUFFERS], st_acq, st_blit, st_fence, st_idle, st_t0;
-    int st_frames, st_idle_n, st_app, st_drop;
+    int st_frames, st_idle_n, st_app, st_drop, st_present, st_skip;
 
     /* configuration + event thread */
     int nbuf, mailbox;
@@ -862,10 +865,18 @@ static void es1_blit_to_fbo(shim_surf* s, unsigned dst_fbo, unsigned src_tex) {
 static int present_setup(shim_surf* s) {
     const xcb_query_extension_reply_t* e3 = xcb_get_extension_data(G.xc, &xcb_dri3_id);
     const xcb_query_extension_reply_t* ep = xcb_get_extension_data(G.xc, &xcb_present_id);
+    const xcb_query_extension_reply_t* ex = xcb_get_extension_data(G.xc, &xcb_xfixes_id);
     if (!e3 || !e3->present || !ep || !ep->present) {
         DBG("[shim] dmabuf: DRI3/Present extension missing\n");
         return -1;
     }
+    if (!ex || !ex->present) {
+        DBG("[shim] dmabuf: XFIXES extension missing (damage regions unavailable)\n");
+        return -1;
+    }
+    xcb_xfixes_query_version_reply_t* rx =
+        xcb_xfixes_query_version_reply(G.xc, xcb_xfixes_query_version(G.xc, 5, 0), NULL);
+    if (rx) free(rx);
     xcb_dri3_query_version_reply_t* r3 =
         xcb_dri3_query_version_reply(G.xc, xcb_dri3_query_version(G.xc, 1, 0), NULL);
     if (!r3) { DBG("[shim] dmabuf: DRI3 query_version failed\n"); return -1; }
@@ -995,71 +1006,151 @@ static void stall_check(shim_surf* s, long us, const char* what) {
     surf_pacing_update(s);
 }
 
-static void present_slot(shim_surf* s, int slot) {
+static void present_slot(shim_surf* s, int slot, int dmg_n, const xcb_rectangle_t* dmg) {
     static int copy = -1;
     if (copy < 0) { const char* v = getenv("SHIM_PRESENT_COPY"); copy = v && atoi(v); }
     uint32_t opts = (surf_use_async(s) ? XCB_PRESENT_OPTION_ASYNC : 0) |
                     (copy ? XCB_PRESENT_OPTION_COPY : 0);
+    xcb_rectangle_t full_r = { 0, 0, (uint16_t)(s->w > 0 ? s->w : 1), (uint16_t)(s->h > 0 ? s->h : 1) };
+    xcb_xfixes_region_t update = xcb_generate_id(G.xc);
+    if (dmg_n > 0 && dmg) {
+        if (dmg_n > 8) dmg_n = 8;
+        xcb_xfixes_create_region(G.xc, update, (uint32_t)dmg_n, dmg);
+    } else {
+        /* Every swap replaces the whole presented buffer (the shim blits the
+         * persistent app FBO into this slot).  Passing an explicit full update
+         * region is equivalent to NULL here and also keeps the server's
+         * same-target collapse path from discarding queued vsynced frames. */
+        xcb_xfixes_create_region(G.xc, update, 1, &full_r);
+    }
+    if (shim_debug_enabled() && s->present_serial < 5)
+        DBG("[shim] present serial=%u slot=%d opts=0x%x dmg=%d interval=%d hint=0x%x\n",
+            s->present_serial + 1, slot, opts, dmg_n, s->interval,
+            (unsigned)__atomic_load_n(&s->tear_hint, __ATOMIC_RELAXED));
 
     if (shim_debug_enabled() && s->present_serial < 3) {
         xcb_void_cookie_t ck = xcb_present_pixmap_checked(G.xc, s->win, s->slots[slot].pixmap,
-            ++s->present_serial, XCB_NONE, XCB_NONE, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
+            ++s->present_serial, XCB_NONE, update, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
             opts, 0, 0, 0, 0, NULL);
         xcb_generic_error_t* e = xcb_request_check(G.xc, ck);
-        if (e) { DBG("[shim] present_pixmap ERROR %d (depth %d)\n", e->error_code, s->depth); free(e); }
+        if (e) { DBG("[shim] present_pixmap ERROR %d req=%d minor=%d (depth %d)\n",
+                    e->error_code, e->major_code, e->minor_code, s->depth); free(e); }
     } else {
         xcb_present_pixmap(G.xc, s->win, s->slots[slot].pixmap, ++s->present_serial,
-            XCB_NONE, XCB_NONE, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE, opts, 0, 0, 0, 0, NULL);
+            XCB_NONE, update, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE, opts, 0, 0, 0, 0, NULL);
     }
+    if (update != XCB_NONE) xcb_xfixes_destroy_region(G.xc, update);
     xcb_flush(G.xc);
 }
 
 static void slot_free(dmabuf_slot_t* sl, int with_gl);
 #include "shim_wayland.inc"
 
+static int worker_wait_fence(shim_surf* s, void* sync, int ffd) {
+    (void)s;
+    static int (*wait_sync)(void*, void*, int, uint64_t);
+    static unsigned (*destroy_sync)(void*, void*);
+    if (!wait_sync) wait_sync = rsym("eglClientWaitSyncKHR");
+    if (!destroy_sync) destroy_sync = rsym("eglDestroySyncKHR");
+    if (ffd >= 0) {
+        mali_fence_t f = { .fd = ffd, .sync = sync };
+        int wr = mali_fence_wait(ffd, 1000);
+        mali_fence_release(&G.fctx, G.dpy, &f);
+        return wr == 1;
+    }
+    if (!sync) return 1;
+    int ok = 1;
+    if (wait_sync && wait_sync(G.dpy, sync, 0, 1000000000ULL) != 0x30F6) ok = 0;
+    if (destroy_sync) destroy_sync(G.dpy, sync);
+    return ok;
+}
+
 static void* present_worker(void* arg) {
     shim_surf* s = arg;
-    int (*wait_sync)(void*, void*, int, uint64_t) = rsym("eglClientWaitSyncKHR");
-    unsigned (*destroy_sync)(void*, void*) = rsym("eglDestroySyncKHR");
 
     pthread_mutex_lock(&s->mu);
     while (!s->stop) {
+        int paced = (s->kind == KIND_X11) && !surf_use_async(s);
+        int mailbox = (s->kind == KIND_X11) && surf_use_mailbox(s);
         if (s->qcount > 0) {
+            /* Paced X11 presentation: keep at most one PresentPixmap in flight
+             * and let PresentComplete/IdleNotify from the server vblank release
+             * the next frame.  This prevents bursts of same-MSC copies while
+             * still allowing the app to queue up to nbuf render targets. */
+            if (paced && s->inflight > 0) {
+                if (s->ev_active) {
+                    struct timespec ts; ms_deadline(&ts, 100);
+                    pthread_cond_timedwait(&s->cv_free, &s->mu, &ts);
+                } else {
+                    pthread_mutex_unlock(&s->mu);
+                    struct timespec ts; ms_deadline(&ts, 2);
+                    nanosleep(&ts, NULL);
+                    x_sync();
+                    drain_events(s);
+                    pthread_mutex_lock(&s->mu);
+                }
+                continue;
+            }
             int slot = s->q[s->qhead].slot;
             void* sync = s->q[s->qhead].sync;
             int ffd = s->q[s->qhead].fd;
+            int dmg_n = s->q[s->qhead].dmg_n;
+            xcb_rectangle_t dmg[8];
+            if (dmg_n > 8) dmg_n = 8;
+            if (dmg_n > 0) memcpy(dmg, s->q[s->qhead].dmg, (size_t)dmg_n * sizeof(*dmg));
             s->qhead = (s->qhead + 1) % MAX_BUFFERS;
             s->qcount--;
-            pthread_mutex_unlock(&s->mu);
+
+            /* Mailbox: snapshot the queued frames and present only the newest.
+             * We copy and clear the queue under the lock so a fast app cannot
+             * keep refilling it (starving presentation).  Skipped frames keep
+             * their slots busy until their fence is waited, then the slot is
+             * returned to the app without ever reaching the server. */
+            if (mailbox && s->qcount > 0) {
+                typedef struct { int slot; void* sync; int fd; } qent;
+                qent old[MAX_BUFFERS];
+                int nold = 0;
+                while (s->qcount > 0 && nold < MAX_BUFFERS) {
+                    old[nold].slot = slot; old[nold].sync = sync; old[nold].fd = ffd;
+                    nold++;
+                    slot = s->q[s->qhead].slot;
+                    sync = s->q[s->qhead].sync;
+                    ffd = s->q[s->qhead].fd;
+                    dmg_n = s->q[s->qhead].dmg_n;
+                    if (dmg_n > 8) dmg_n = 8;
+                    if (dmg_n > 0) memcpy(dmg, s->q[s->qhead].dmg, (size_t)dmg_n * sizeof(*dmg));
+                    s->qhead = (s->qhead + 1) % MAX_BUFFERS;
+                    s->qcount--;
+                }
+                pthread_mutex_unlock(&s->mu);
+                for (int oi = 0; oi < nold; oi++) {
+                    int ok = worker_wait_fence(s, old[oi].sync, old[oi].fd);
+                    if (!ok) continue;
+                    pthread_mutex_lock(&s->mu);
+                    if (s->slots[old[oi].slot].busy) s->slots[old[oi].slot].busy = 0;
+                    __atomic_fetch_add(&s->st_skip, 1, __ATOMIC_RELAXED);
+                    pthread_cond_broadcast(&s->cv_free);
+                    pthread_mutex_unlock(&s->mu);
+                }
+            } else {
+                pthread_mutex_unlock(&s->mu);
+            }
 
             long tf0 = now_us();
-            int ready = 1;
-            if (ffd >= 0) {
-                mali_fence_t f = { .fd = ffd, .sync = sync };
-                int wr = mali_fence_wait(ffd, 1000);
-                if (wr != 1) {
-                    DBG("[shim] native fence wait %s; withholding frame\n", wr == 0 ? "timed out" : "failed");
-                    ready = 0;
-                }
-                mali_fence_release(&G.fctx, G.dpy, &f);
-            } else {
-                if (sync && (!wait_sync || wait_sync(G.dpy, sync, 0, 1000000000ULL) != 0x30F6)) {
-                    DBG("[shim] EGL fence wait failed or timed out; withholding frame\n");
-                    ready = 0;
-                }
-                if (sync && destroy_sync) destroy_sync(G.dpy, sync);
-            }
+            int ready = worker_wait_fence(s, sync, ffd);
+            if (!ready) DBG("[shim] fence wait failed or timed out; withholding frame\n");
             long tf = now_us() - tf0;
             stall_check(s, tf, "fence wait");
             if (ready) {
                 s->t_pres[slot] = now_us();
                 if (s->kind == KIND_WL) swl_present(s, slot);
-                else present_slot(s, slot);
+                else present_slot(s, slot, dmg_n, dmg_n > 0 ? dmg : NULL);
             }
 
             pthread_mutex_lock(&s->mu);
             s->st_fence += tf;
             if (!ready) continue;
+            __atomic_fetch_add(&s->st_present, 1, __ATOMIC_RELAXED);
             if (s->kind == KIND_WL && s->no_idle) {
                 s->slots[slot].busy = 0;
                 pthread_cond_broadcast(&s->cv_free);
@@ -1868,13 +1959,17 @@ static void stats_report(shim_surf* s, long now) {
     pthread_mutex_lock(&s->mu);
     double secs = (now - s->st_t0) / 1e6;
     double n = s->st_frames ? s->st_frames : 1;
-    DBG("[stats] app %.0f fps | presented %.0f/s | dropped %d | wait %.2f ms | blit+enqueue %.2f ms | "
+    DBG("[stats] app %.0f fps | presented %.0f/s | shown %.0f/s | dropped %d | skipped %d | wait %.2f ms | blit+enqueue %.2f ms | "
         "fence %.2f ms | presented->idle %.2f ms\n",
-        s->st_app / secs, s->st_frames / secs, s->st_drop,
+        s->st_app / secs, s->st_frames / secs,
+        __atomic_load_n(&s->st_present, __ATOMIC_RELAXED) / secs, s->st_drop,
+        __atomic_load_n(&s->st_skip, __ATOMIC_RELAXED),
         s->st_acq / 1000.0 / n, s->st_blit / 1000.0 / n, s->st_fence / 1000.0 / n,
         s->st_idle_n ? s->st_idle / 1000.0 / s->st_idle_n : 0.0);
     s->st_acq = s->st_blit = s->st_fence = s->st_idle = 0;
     s->st_frames = s->st_idle_n = s->st_app = s->st_drop = 0;
+    __atomic_store_n(&s->st_present, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->st_skip, 0, __ATOMIC_RELAXED);
     s->st_t0 = now;
     pthread_mutex_unlock(&s->mu);
 }
@@ -1996,6 +2091,9 @@ static void dmabuf_swap(shim_surf* s) {
     else GL.flush();
 
     int dropped = 0;
+    int dmg_n = s->pending_dmg_n;
+    if (dmg_n < 0) dmg_n = 0;
+    if (dmg_n > 8) dmg_n = 8;
     pthread_mutex_lock(&s->mu);
     if (s->qcount >= MAX_BUFFERS) {
         dropped = 1;
@@ -2006,6 +2104,8 @@ static void dmabuf_swap(shim_surf* s) {
         s->q[t].slot = k;
         s->q[t].sync = sync;
         s->q[t].fd = ffd;
+        s->q[t].dmg_n = dmg_n;
+        if (dmg_n > 0) memcpy(s->q[t].dmg, s->pending_dmg, (size_t)dmg_n * sizeof(xcb_rectangle_t));
         s->qcount++;
         pthread_cond_signal(&s->cv_job);
     }
@@ -3897,7 +3997,40 @@ static unsigned swap_with_damage(void* d, void* surf, const int* rects, int n, c
         return eglSwapBuffers(d, surf);
     }
     if (n < 0 || (n > 0 && !rects)) { SET_ERR(E_BAD_PARAMETER); return 0; }
-    return eglSwapBuffers(d, surf);
+    int use_dmabuf = s->dmabuf_inited;
+    int use_wsi = !use_dmabuf && !s->is_gbm && s->wsi;
+    if (use_dmabuf || use_wsi) {
+        xcb_rectangle_t tmp[8];
+        int cnt = 0;
+        for (int i = 0; i < n && cnt < 8; i++) {
+            int rx = rects[2 * i], ry = rects[2 * i + 1];
+            int rw = rects[2 * i + 2], rh = rects[2 * i + 3];
+            if (rw <= 0 || rh <= 0) continue;
+            if (rx < 0) { rw += rx; rx = 0; }
+            if (ry < 0) { rh += ry; ry = 0; }
+            if (rx + rw > s->w) rw = s->w - rx;
+            if (ry + rh > s->h) rh = s->h - ry;
+            if (rw <= 0 || rh <= 0) continue;
+            int xy = s->h - (ry + rh);          /* EGL bottom-left -> X11 top-left */
+            if (xy < 0) { rh += xy; xy = 0; }
+            if (xy + rh > s->h) rh = s->h - xy;
+            if (rw <= 0 || rh <= 0) continue;
+            xcb_rectangle_t* r = &tmp[cnt++];
+            r->x = (int16_t)rx; r->y = (int16_t)xy;
+            r->width = (uint16_t)rw; r->height = (uint16_t)rh;
+        }
+        if (use_dmabuf) {
+            s->pending_dmg_n = cnt;
+            if (cnt > 0) memcpy(s->pending_dmg, tmp, (size_t)cnt * sizeof(*tmp));
+        } else {
+            s->wsi->pending_dmg_n = cnt;
+            if (cnt > 0) memcpy(s->wsi->pending_dmg, tmp, (size_t)cnt * sizeof(*tmp));
+        }
+    }
+    unsigned r = eglSwapBuffers(d, surf);
+    if (use_dmabuf) s->pending_dmg_n = 0;
+    if (use_wsi) s->wsi->pending_dmg_n = 0;
+    return r;
 }
 EXPORT unsigned eglSwapBuffersWithDamageKHR(void* d, void* surf, const int* rects, int n) {
     return swap_with_damage(d, surf, rects, n, "eglSwapBuffersWithDamageKHR");

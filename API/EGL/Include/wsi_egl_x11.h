@@ -38,6 +38,7 @@
 #include <xcb/xcb.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
+#include <xcb/xfixes.h>
 
 #define WSI_X11_MAX_BUF 4
 #define WSI_X11_DIRECT  1   /* Direct rendering into buffer (inverted Y, no blit) */
@@ -71,6 +72,8 @@ typedef struct wsi_x11 {
     int stats, st_msc_seen;
     int vsync, vs_timeouts;            /* WSI_VSYNC=1: max one frame in flight (CompleteNotify) */
     uint32_t last_complete, pcaps;     /* Last confirmed serial; server Present capabilities */
+    int pending_dmg_n;
+    xcb_rectangle_t pending_dmg[8];
     int64_t st_t0;
     unsigned st_swaps, st_cmp[4];
     uint64_t st_msc0, st_msc_last;
@@ -482,10 +485,20 @@ static inline int wsi_x11_swap(wsi_x11* w) {
     if (w->vsync) wsi_x11__vsync_wait(w);
     b->serial = ++w->serial;
     b->state = WSI_BUSY;
-    xcb_present_pixmap(w->c, w->win, b->pix, b->serial, 0, 0, 0, 0, 0, 0, 0,
+    xcb_xfixes_region_t update = XCB_NONE;
+    if (w->pending_dmg_n > 0) {
+        const xcb_query_extension_reply_t* xf = xcb_get_extension_data(w->c, &xcb_xfixes_id);
+        if (xf && xf->present) {
+            update = xcb_generate_id(w->c);
+            xcb_xfixes_create_region(w->c, update, (uint32_t)w->pending_dmg_n, w->pending_dmg);
+        }
+    }
+    xcb_present_pixmap(w->c, w->win, b->pix, b->serial, 0, update, 0, 0, 0, 0, 0,
                        ((w->flags & WSI_X11_ASYNC) && (w->pcaps & XCB_PRESENT_CAPABILITY_ASYNC))
                            ? XCB_PRESENT_OPTION_ASYNC : XCB_PRESENT_OPTION_NONE,
                        0, 0, 0, 0, NULL);
+    if (update != XCB_NONE) xcb_xfixes_destroy_region(w->c, update);
+    w->pending_dmg_n = 0;
     xcb_flush(w->c);
     if (w->stats) wsi_x11__stats_tick(w);
     return wsi_x11_acquire(w);
@@ -579,6 +592,12 @@ static inline wsi_x11* wsi_x11_create_ex(xcb_connection_t* c, xcb_window_t win,
     {
         const xcb_query_extension_reply_t* pe = xcb_get_extension_data(c, &xcb_present_id);
         if (pe && pe->present) wsi_x11_present_op = pe->major_opcode;
+        const xcb_query_extension_reply_t* xe = xcb_get_extension_data(c, &xcb_xfixes_id);
+        if (xe && xe->present) {
+            xcb_xfixes_query_version_reply_t* rx =
+                xcb_xfixes_query_version_reply(c, xcb_xfixes_query_version(c, 5, 0), NULL);
+            if (rx) free(rx);
+        }
         wsi_x11_track_window(dpy_in, win);
     }
     w->nbuf = nbuf < 2 ? 2 : (nbuf > WSI_X11_MAX_BUF ? WSI_X11_MAX_BUF : nbuf);

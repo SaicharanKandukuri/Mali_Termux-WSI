@@ -146,7 +146,7 @@ EGL_OBJ    := $(patsubst $(EGL_DIR)/Scripts/%.c,$(BUILD)/egl/%.o,$(EGL_SRC)) \
 EGL_DEPS   := $(wildcard $(EGL_DIR)/Include/*) $(wildcard $(EGL_DIR)/Extensions/Include/*)
 EGL_OUT    := $(BUILD)/libEGL.so.1
 EGL_CFLAGS := -I$(EGL_DIR)/Include -I$(WL_GEN) -I$(PREFIX)/include -IAPI/Vulkan/Include -IAPI/EGL/Extensions/Include
-EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lwayland-client -lwayland-server -ldl -lpthread
+EGL_LIBS   := -lxcb -lxcb-dri3 -lxcb-present -lxcb-xfixes -lwayland-client -lwayland-server -ldl -lpthread
 
 # ---- SPIRV-Cross (GL_ARB_gl_spirv) ----
 SPV_LIBS ?= -Wl,--start-group \
@@ -179,7 +179,7 @@ GL_CFLAGS     := -I$(GL_DIR)/Include -I$(GL_DIR)/Scripts $(GL_EXT_INC) \
                  -Wno-unused-function -Wno-misleading-indentation -DGLX_SHIM_BUILD
 GL_CXXFLAGS   := -std=c++17 -fvisibility=hidden -I$(GL_DIR)/Include $(GL_EXT_INC) -I$(PREFIX)/include \
                  -Wno-unused-function -Wno-unused-variable
-GL_LIBS       := -lxcb -lxcb-dri3 -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++
+GL_LIBS       := -lxcb -lxcb-shm -lxcb-dri3 -lxcb-damage -lxcb-xfixes -lxcb-present -lEGL $(SPV_LIBS) -ldl -lpthread -lm -lc++
 
 # ---- OpenVG ----
 VG_DIR      := API/VG

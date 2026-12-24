@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <limits.h>
 
+static void glx_tfp_pre_draw(void);
 typedef void (*F_mda)(unsigned, const int*, const int*, int);
 static void ad_dump(unsigned, int, int, int, int, int, int, unsigned);
 static void ad_install(void);
@@ -53,8 +54,13 @@ GLC void glPrimitiveRestartIndex(unsigned idx) {
         dx_warn("glPrimitiveRestartIndex: only the maximum index of the type is supported");
 }
 
+/* GL_ARB_provoking_vertex: Mali ES uses the LAST vertex convention.  For
+ * FIRST we rotate/expand index lists at draw time so the requested provoking
+ * vertex ends up last (preserving winding); strips/fans/loops are expanded to
+ * independent primitives. */
+static unsigned pv_mode = 0x8E4E; /* GL_LAST_VERTEX_CONVENTION default */
 GLC void glProvokingVertex(unsigned mode) {
-    if (mode == 0x8E4D) dx_warn("glProvokingVertex(FIRST) is not supported in ES (remains LAST)");
+    if (mode == 0x8E4D || mode == 0x8E4E) pv_mode = mode;
 }
 
 GLC void glClampColor(unsigned target, unsigned clamp) { (void)target; (void)clamp; }
@@ -184,17 +190,85 @@ static int dx_gl_errors(void) {
     while (RP(glGetError, F_ge)() != 0) bad = 1;
     return bad;
 }
-/* Returns 1 if caller should upload out_buf (or NULL data) with *out_type and
- * tight unpack state, 0 if the original upload is already valid. */
+static int dx_ifmt_base_comps(unsigned ifmt) {
+    switch (ifmt) {
+    case 0x1903: case 0x8229: case 0x822A:        /* RED, R8, R16 */
+        return 1;
+    case 0x8227: case 0x822B: case 0x822C:        /* RG, RG8, RG16 */
+        return 2;
+    case 0x1907: case 0x8051: case 0x8054:        /* RGB, RGB8, RGB16 */
+    case 0x8D62: case 0x8C41:                     /* RGB565, SRGB8 */
+        return 3;
+    case 0x1908: case 0x8058: case 0x805B:        /* RGBA, RGBA8, RGBA16 */
+    case 0x8056: case 0x8057: case 0x8C43:        /* RGBA4, RGB5_A1, SRGB8_ALPHA8 */
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+static int dx_fmt_is_canonical(unsigned f, int dst_comps) {
+    return (f == 0x1903 && dst_comps == 1) || (f == 0x8227 && dst_comps == 2) ||
+           (f == 0x1907 && dst_comps == 3) || (f == 0x1908 && dst_comps == 4);
+}
+
+static void dx_read_rgba(const unsigned char* sp, unsigned fmt, unsigned ty,
+                         int esz, float rgba[4]) {
+    rgba[0] = 0.0f; rgba[1] = 0.0f; rgba[2] = 0.0f; rgba[3] = 1.0f;
+    switch (fmt) {
+    case 0x1903:                                   /* RED */
+        rgba[0] = dx_read_component(sp, ty);
+        break;
+    case 0x8227:                                   /* RG */
+        rgba[0] = dx_read_component(sp, ty);
+        rgba[1] = dx_read_component(sp + esz, ty);
+        break;
+    case 0x1907:                                   /* RGB */
+        rgba[0] = dx_read_component(sp, ty);
+        rgba[1] = dx_read_component(sp + esz, ty);
+        rgba[2] = dx_read_component(sp + 2 * esz, ty);
+        break;
+    case 0x80E0:                                   /* BGR */
+        rgba[0] = dx_read_component(sp + 2 * esz, ty);
+        rgba[1] = dx_read_component(sp + esz, ty);
+        rgba[2] = dx_read_component(sp, ty);
+        break;
+    case 0x1908:                                   /* RGBA */
+        rgba[0] = dx_read_component(sp, ty);
+        rgba[1] = dx_read_component(sp + esz, ty);
+        rgba[2] = dx_read_component(sp + 2 * esz, ty);
+        rgba[3] = dx_read_component(sp + 3 * esz, ty);
+        break;
+    case 0x80E1:                                   /* BGRA */
+        rgba[0] = dx_read_component(sp + 2 * esz, ty);
+        rgba[1] = dx_read_component(sp + esz, ty);
+        rgba[2] = dx_read_component(sp, ty);
+        rgba[3] = dx_read_component(sp + 3 * esz, ty);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Returns 1 if caller should upload out_buf (or NULL data) with *out_fmt and
+ * *out_type and tight unpack state, 0 if the original upload is already valid.
+ * Handles both ES type normalization (8/16-bit fixed-point) and desktop
+ * component selection (e.g. RGBA -> RGB, RGB -> RGBA, BGR/BGRA swizzle). */
 static int dx_normalize_upload(unsigned ifmt, int w, int h, unsigned fmt, unsigned ty,
-                               const void* px, unsigned char** out_buf, unsigned* out_type) {
+                               const void* px, unsigned char** out_buf,
+                               unsigned* out_fmt, unsigned* out_type) {
     int bits = dx_ifmt_fixed_bits(ifmt);
     int comps = dx_fmt_comps(fmt);
     int esz = dx_scalar_type_size(ty);
-    if (!bits || comps <= 0 || esz <= 0 || w <= 0 || h <= 0) return 0;
-    unsigned want = bits == 8 ? 0x1401 : 0x1403;
-    if (ty == want) return 0;
+    int dst_comps = dx_ifmt_base_comps(ifmt);
+    if (!bits || comps <= 0 || esz <= 0 || dst_comps <= 0 || w <= 0 || h <= 0)
+        return 0;
+    unsigned want = bits == 8 ? 0x1401 : 0x1403; /* UBYTE / USHORT */
+    unsigned want_fmt = dst_comps == 1 ? 0x1903 : dst_comps == 2 ? 0x8227 :
+                        dst_comps == 3 ? 0x1907 : 0x1908;
+    if (ty == want && dx_fmt_is_canonical(fmt, dst_comps)) return 0;
     *out_type = want;
+    *out_fmt = want_fmt;
     dx_unpack_saved st;
     dx_unpack_save(&st);
     if (!px && !st.pbo) { *out_buf = NULL; return 1; }
@@ -224,8 +298,9 @@ static int dx_normalize_upload(unsigned ifmt, int w, int h, unsigned fmt, unsign
         src = (const unsigned char*)mapped;
     }
     size_t out_bpc = bits == 8 ? 1 : 2;
+    size_t out_pix = (size_t)dst_comps * out_bpc;
     size_t out_row, out_total;
-    if (__builtin_mul_overflow((size_t)w * (size_t)comps, out_bpc, &out_row) ||
+    if (__builtin_mul_overflow((size_t)w, out_pix, &out_row) ||
         __builtin_mul_overflow((size_t)h, out_row, &out_total)) {
         if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
         return 0;
@@ -239,15 +314,158 @@ static int dx_normalize_upload(unsigned ifmt, int w, int h, unsigned fmt, unsign
     for (int y = 0; y < h; y++) {
         const unsigned char* srow = in + (size_t)y * stride;
         unsigned char* drow = dst + (size_t)y * out_row;
-        for (int x = 0; x < w * comps; x++) {
-            float v = dx_read_component(srow + (size_t)x * (size_t)esz, ty);
-            if (!(v >= 0.0f)) v = 0.0f;
-            if (v > 1.0f) v = 1.0f;
-            if (bits == 8) {
-                drow[x] = (unsigned char)(v * 255.0f + 0.5f);
+        for (int x = 0; x < w; x++) {
+            float rgba[4];
+            dx_read_rgba(srow + (size_t)x * pixsz, fmt, ty, esz, rgba);
+            for (int c = 0; c < dst_comps; c++) {
+                float v = rgba[c];
+                if (!(v >= 0.0f)) v = 0.0f;
+                if (v > 1.0f) v = 1.0f;
+                unsigned char* op = drow + (size_t)x * out_pix + (size_t)c * out_bpc;
+                if (bits == 8) {
+                    op[0] = (unsigned char)(v * 255.0f + 0.5f);
+                } else {
+                    unsigned short u = (unsigned short)(v * 65535.0f + 0.5f);
+                    memcpy(op, &u, 2);
+                }
+            }
+        }
+    }
+    if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+    *out_buf = dst;
+    return 1;
+}
+
+/* Depth/depth-stencil upload normalization.
+ * GLES3 only accepts the type matching the sized depth format
+ * (D16/USHORT, D24/UINT, D32F/FLOAT, D24S8/UINT_24_8), while desktop GL
+ * accepts float/short/byte/etc. sources and unsized internal formats. */
+static double dx_depth_scalar(const unsigned char* p, unsigned ty) {
+    switch (ty) {
+    case 0x1406: { float f; memcpy(&f, p, 4); return (double)f; }
+    case 0x140B: { unsigned short h; memcpy(&h, p, 2); return (double)dx_half_to_float(h); }
+    case 0x1401: return (double)p[0] / 255.0;
+    case 0x1400: { signed char c = (signed char)p[0]; double v = (double)c / 127.0; return v < -1.0 ? -1.0 : v; }
+    case 0x1403: { unsigned short u; memcpy(&u, p, 2); return (double)u / 65535.0; }
+    case 0x1402: { short v; memcpy(&v, p, 2); double d = (double)v / 32767.0; return d < -1.0 ? -1.0 : d; }
+    case 0x1405: { unsigned int u; memcpy(&u, p, 4); return (double)u / 4294967295.0; }
+    case 0x1404: { int v; memcpy(&v, p, 4); double d = (double)v / 2147483647.0; return d < -1.0 ? -1.0 : d; }
+    }
+    return 0.0;
+}
+static int dx_depth_upload(unsigned* ifmt_io, int w, int h, unsigned fmt, unsigned ty,
+                           const void* px, unsigned char** out_buf,
+                           unsigned* out_fmt, unsigned* out_type) {
+    unsigned ifmt = *ifmt_io;
+    *out_buf = NULL; *out_fmt = fmt; *out_type = ty;
+    int unsized = 0;
+    if (ifmt == 0x1902) {                          /* unsized GL_DEPTH_COMPONENT */
+        unsized = 1;
+        if (ty == 0x1406) ifmt = 0x8CAC;           /* FLOAT -> D32F */
+        else if (ty == 0x1405) ifmt = 0x81A6;      /* UINT  -> D24 */
+        else if (ty == 0x1403) ifmt = 0x81A5;      /* USHORT -> D16 */
+        else ifmt = ty == 0x1401 || ty == 0x1400 ? 0x81A5 : 0x81A6;
+        *ifmt_io = ifmt;
+    } else if (ifmt == 0x84F9) {
+        unsized = 1; ifmt = 0x88F0; *ifmt_io = ifmt;
+    }
+    int is_depth = (ifmt == 0x81A5 || ifmt == 0x81A6 || ifmt == 0x8CAC);
+    int is_ds = (ifmt == 0x88F0 || ifmt == 0x8CAD);
+    if (!is_depth && !is_ds) return unsized;
+    unsigned wfmt, wty;
+    int out_bpp;
+    if (is_depth) {
+        wfmt = 0x1902;
+        wty = ifmt == 0x81A5 ? 0x1403 : ifmt == 0x8CAC ? 0x1406 : 0x1405;
+        out_bpp = ifmt == 0x81A5 ? 2 : 4;
+    } else {
+        wfmt = 0x84F9;
+        wty = ifmt == 0x8CAD ? 0x8DAD : 0x84FA;
+        out_bpp = ifmt == 0x8CAD ? 8 : 4;
+    }
+    *out_fmt = wfmt; *out_type = wty;
+    int args_changed = unsized || fmt != wfmt || ty != wty;
+    if (!px) {
+        return args_changed;
+    }
+    if (fmt == wfmt && ty == wty && !unsized) return 0;
+    /* validate source format/type */
+    int src_bpp = 0;
+    if (is_depth) {
+        if (fmt != 0x1902) return args_changed;
+        src_bpp = dx_scalar_type_size(ty);
+        if (!src_bpp) return args_changed;
+    } else {
+        if (fmt != 0x84F9) return args_changed;
+        if (ty == 0x84FA) src_bpp = 4;
+        else if (ty == 0x8DAD) src_bpp = 8;
+        else return args_changed;
+    }
+    if (w <= 0 || h <= 0) return args_changed;
+    dx_unpack_saved st;
+    dx_unpack_save(&st);
+    int align = st.align > 0 ? st.align : 4;
+    int rowlen = st.rowlen > 0 ? st.rowlen : w;
+    int skiprows = st.skiprows > 0 ? st.skiprows : 0;
+    int skippix = st.skippix > 0 ? st.skippix : 0;
+    size_t row_bytes, stride, skip, span, total;
+    size_t row_elems = (size_t)rowlen * (size_t)src_bpp;
+    if (__builtin_mul_overflow(row_elems, (size_t)1, &row_bytes) ||
+        __builtin_add_overflow(row_bytes, (size_t)align - 1u, &stride) ||
+        __builtin_mul_overflow(stride / (size_t)align, (size_t)align, &stride) ||
+        __builtin_mul_overflow((size_t)skiprows, stride, &skip) ||
+        __builtin_mul_overflow((size_t)skippix, (size_t)src_bpp, &span) ||
+        __builtin_add_overflow(skip, span, &skip) ||
+        __builtin_mul_overflow((size_t)(h - 1), stride, &span) ||
+        __builtin_mul_overflow((size_t)w, (size_t)src_bpp, &row_bytes) ||
+        __builtin_add_overflow(span, row_bytes, &span) ||
+        __builtin_add_overflow(skip, span, &total)) return args_changed;
+    const unsigned char* src = (const unsigned char*)px;
+    void* mapped = NULL;
+    if (st.pbo) {
+        uintptr_t off = (uintptr_t)px;
+        if (off > (uintptr_t)LONG_MAX || total > (size_t)LONG_MAX - off) return args_changed;
+        typedef void* (*F_mapr)(unsigned, long, long, unsigned);
+        mapped = RP(glMapBufferRange, F_mapr)(0x88EC, (long)off, (long)total, 0x0001);
+        if (!mapped) return args_changed;
+        src = (const unsigned char*)mapped;
+    }
+    size_t out_total = (size_t)w * (size_t)h * (size_t)out_bpp;
+    unsigned char* dst = malloc(out_total);
+    if (!dst) {
+        if (mapped) { typedef unsigned char (*F_unmap)(unsigned); RP(glUnmapBuffer, F_unmap)(0x88EC); }
+        return args_changed;
+    }
+    const unsigned char* base = src + skip;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* sp = base + (size_t)y * stride;
+        unsigned char* dp = dst + (size_t)y * (size_t)w * (size_t)out_bpp;
+        for (int x = 0; x < w; x++, sp += (size_t)src_bpp, dp += out_bpp) {
+            double z = 0.0;
+            unsigned stencil = 0;
+            if (is_depth) z = dx_depth_scalar(sp, ty);
+            else if (ty == 0x84FA) {
+                unsigned int u; memcpy(&u, sp, 4);
+                z = (double)((u >> 8) & 0xFFFFFFu) / 16777215.0;
+                stencil = u & 0xFFu;
+            } else { /* FLOAT_32_UNSIGNED_INT_24_8_REV */
+                float f; memcpy(&f, sp, 4);
+                z = (double)f;
+                stencil = sp[4];
+            }
+            if (!(z >= 0.0)) z = 0.0;
+            if (z > 1.0) z = 1.0;
+            if (is_depth) {
+                if (wty == 0x1406) { float f = (float)z; memcpy(dp, &f, 4); }
+                else if (wty == 0x1403) { unsigned short u = (unsigned short)(z * 65535.0 + 0.5); memcpy(dp, &u, 2); }
+                else { unsigned int u = (unsigned int)(z * 4294967295.0 + 0.5); memcpy(dp, &u, 4); }
+            } else if (wty == 0x84FA) {
+                unsigned int d24 = (unsigned int)(z * 16777215.0 + 0.5) & 0xFFFFFFu;
+                unsigned int u = (d24 << 8) | (stencil & 0xFFu);
+                memcpy(dp, &u, 4);
             } else {
-                unsigned short u = (unsigned short)(v * 65535.0f + 0.5f);
-                memcpy(drow + (size_t)x * 2, &u, 2);
+                float f = (float)z; memcpy(dp, &f, 4);
+                unsigned int sw = stencil & 0xFFu; memcpy(dp + 4, &sw, 4);
             }
         }
     }
@@ -488,6 +706,7 @@ GLC void glLogicOp(unsigned op) {
 }
 
 GLC unsigned char glIsEnabled(unsigned cap) {
+    if (cap == 0x864F) return (dx_emulated() && glx_depth_clamp) ? 1 : 0;
     if (gl_cap_ignored(cap)) return 0;
     return RP(glIsEnabled, F_isen)(gl_cap_xlat(cap));
 }
@@ -527,34 +746,130 @@ static unsigned* prim_expand(unsigned mode, const unsigned* v, int n, int* cnt, 
     return o;
 }
 
-static void prim_draw_idx(unsigned mode, const unsigned* v, int n) {
-    int cnt = 0, prev = 0; unsigned gm = 0;
-    unsigned* o = prim_expand(mode, v, n, &cnt, &gm);
-    if (!o) return;
-    RP(glGetIntegerv, F_geti)(0x8895, &prev);                    /* ELEMENT_ARRAY_BUFFER_BINDING (part of VAO) */
+static void prim_draw_indices_raw(unsigned mode, const unsigned* idx, int cnt, int instances) {
+    int prev = 0;
+    RP(glGetIntegerv, F_geti)(0x8895, &prev);
     if (!prim_ebo) RP(glGenBuffers, F_gentex)(1, &prim_ebo);
     RP(glBindBuffer, F_uiui)(0x8893, prim_ebo);
-    RP(glBufferData, F_bdata)(0x8893, (long)cnt * 4, o, 0x88E0); /* STREAM_DRAW */
-    RP(glDrawElements, F_de)(gm, cnt, 0x1405, (const void*)0);
-    RP(glBindBuffer, F_uiui)(0x8893, (unsigned)prev);            /* restores VAO's EBO */
+    RP(glBufferData, F_bdata)(0x8893, (long)cnt * 4, idx, 0x88E0);
+    if (instances > 1) {
+        typedef void (*F_dei)(unsigned, int, unsigned, const void*, int);
+        RP(glDrawElementsInstanced, F_dei)(mode, cnt, 0x1405, (const void*)0, instances);
+    } else RP(glDrawElements, F_de)(mode, cnt, 0x1405, (const void*)0);
+    RP(glBindBuffer, F_uiui)(0x8893, (unsigned)prev);
+}
+
+static void prim_draw_idx(unsigned mode, const unsigned* v, int n) {
+    int cnt = 0; unsigned gm = 0;
+    unsigned* o = prim_expand(mode, v, n, &cnt, &gm);
+    if (!o) return;
+    prim_draw_indices_raw(gm, o, cnt, 1);
     free(o);
 }
 
+static unsigned* prim_read_indices(int count, unsigned type, const void* ind) {
+    int tb = type == 0x1401 ? 1 : type == 0x1403 ? 2 : type == 0x1405 ? 4 : 0;
+    if (!tb || count <= 0) return NULL;
+    int eb = 0;
+    RP(glGetIntegerv, F_geti)(0x8895, &eb);
+    if (!ind && !eb) return NULL;
+    const uint8_t* src = ind;
+    if (eb) {
+        src = RP(glMapBufferRange, F_mapr)(0x8893, (long)(uintptr_t)ind, (long)count * tb, 0x0001);
+        if (!src) return NULL;
+    }
+    unsigned* v = malloc((size_t)count * sizeof *v);
+    if (v) for (int i = 0; i < count; i++)
+        v[i] = tb == 1 ? src[i] : tb == 2 ? ((const uint16_t*)src)[i] : ((const uint32_t*)src)[i];
+    if (eb) RP(glUnmapBuffer, unsigned char (*)(unsigned))(0x8893);
+    return v;
+}
+
+/* Rotate/expand for GL_FIRST_VERTEX_CONVENTION; returns malloc'd indices. */
+static unsigned* prim_rotate(unsigned mode, const unsigned* v, int n, int* cnt_out, unsigned* gm_out) {
+    if (n <= 0) return NULL;
+    if (mode != 1 && mode != 2 && mode != 3 && mode != 4 && mode != 5 && mode != 6) return NULL;
+    size_t cap = (size_t)n * 3u + 8u;
+    unsigned* o = malloc(cap * sizeof *o);
+    if (!o) return NULL;
+    size_t k = 0;
+    if (mode == 4) {                                    /* TRIANGLES */
+        for (int i = 0; i + 2 < n; i += 3) {
+            o[k++] = v[i+1]; o[k++] = v[i+2]; o[k++] = v[i];
+        }
+        *gm_out = 4;
+    } else if (mode == 5) {                             /* TRIANGLE_STRIP */
+        for (int i = 0; i + 2 < n; i++) {
+            unsigned p0, p1, p2;
+            if ((i & 1) == 0) { p0 = v[i]; p1 = v[i+1]; p2 = v[i+2]; }
+            else               { p0 = v[i]; p1 = v[i+2]; p2 = v[i+1]; }
+            o[k++] = p1; o[k++] = p2; o[k++] = p0;
+        }
+        *gm_out = 4;
+    } else if (mode == 6) {                             /* TRIANGLE_FAN */
+        for (int i = 1; i + 1 < n; i++) {
+            o[k++] = v[i+1]; o[k++] = v[0]; o[k++] = v[i];
+        }
+        *gm_out = 4;
+    } else if (mode == 1) {                             /* LINES */
+        for (int i = 0; i + 1 < n; i += 2) {
+            o[k++] = v[i+1]; o[k++] = v[i];
+        }
+        *gm_out = 1;
+    } else if (mode == 3) {                             /* LINE_STRIP */
+        for (int i = 0; i + 1 < n; i++) {
+            o[k++] = v[i+1]; o[k++] = v[i];
+        }
+        *gm_out = 1;
+    } else {                                            /* LINE_LOOP */
+        for (int i = 0; i + 1 < n; i++) {
+            o[k++] = v[i+1]; o[k++] = v[i];
+        }
+        if (n >= 2) { o[k++] = v[0]; o[k++] = v[n-1]; }
+        *gm_out = 1;
+    }
+    *cnt_out = (int)k;
+    return o;
+}
+
+static int pv_first_active(void) { return pv_mode == 0x8E4D && dx_emulated(); }
+
 GLC void glDrawArraysInstanced(unsigned mode, int first, int count, int inst) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawArraysInstanced", (int)mode, count, inst);
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
+    if (pv_first_active() && count > 0 && mode != 0) {
+        unsigned* in = malloc((size_t)count * sizeof *in);
+        if (in) {
+            for (int i = 0; i < count; i++) in[i] = (unsigned)(first + i);
+            int cnt = 0; unsigned gm = 0;
+            unsigned* out = prim_rotate(mode, in, count, &cnt, &gm);
+            free(in);
+            if (out) { prim_draw_indices_raw(gm, out, cnt, inst); free(out); return; }
+        }
+    }
     typedef void (*P)(unsigned, int, int, int);
     RP(glDrawArraysInstanced, P)(mode, first, count, inst);
     { mrt_draw_call dc = { 2, mode, first, count, inst, 0, 0, NULL }; mrt_extra_draw(&dc); }
     gl_erchk("DrawArraysInstanced");
 }
 GLC void glDrawElementsInstanced(unsigned mode, int count, unsigned type, const void* idx, int inst) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawElementsInstanced", (int)mode, count, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
     xs_bind_textures();
+    if (pv_first_active() && count > 0 && mode != 0) {
+        unsigned* in = prim_read_indices(count, type, idx);
+        if (in) {
+            int cnt = 0; unsigned gm = 0;
+            unsigned* out = prim_rotate(mode, in, count, &cnt, &gm);
+            free(in);
+            if (out) { prim_draw_indices_raw(gm, out, cnt, inst); free(out); return; }
+        }
+    }
     typedef void (*P)(unsigned, int, unsigned, const void*, int);
     RP(glDrawElementsInstanced, P)(mode, count, type, idx, inst);
     { mrt_draw_call dc = { 3, mode, 0, count, inst, 0, type, idx }; mrt_extra_draw(&dc); }
@@ -600,6 +915,7 @@ static int dx_prog_has_gs(unsigned prog) {
 
 
 GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawArraysIndirect", (int)mode, (int)(size_t)ind, 0);
     mrt_prepare_main();
     img_prepare_draw();
@@ -620,6 +936,7 @@ GLC void glDrawArraysIndirect(unsigned mode, const void* ind) {
     gl_erchk("DrawArraysIndirect");
 }
 GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawElementsIndirect", (int)mode, (int)type, (int)(size_t)ind);
     mrt_prepare_main();
     img_prepare_draw();
@@ -651,6 +968,7 @@ GLC void glDrawElementsIndirect(unsigned mode, unsigned type, const void* ind) {
     }
 }
 GLC void glDrawElementsBaseVertex(unsigned mode, int count, unsigned type, const void* idx, int bv) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawElementsBaseVertex", (int)mode, count, (int)type);
     mrt_prepare_main();
     img_prepare_draw();
@@ -831,6 +1149,7 @@ static void dx_drawdbg_post(void) {
     if (gbf) gbf(0x8CA8, (unsigned)rfb);
 }
 GLC void glDrawArrays(unsigned mode, int first, int count) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawArrays", (int)mode, first, count);
     mrt_prepare_main();
     gl_errclr();
@@ -840,6 +1159,16 @@ GLC void glDrawArrays(unsigned mode, int first, int count) {
     xs_bind_textures();
     gl_erchk("sync-before-DrawArrays");
     gl_errclr();
+    if (pv_first_active() && count > 0 && mode != 0) {
+        unsigned* v = malloc((size_t)count * sizeof *v);
+        if (v) {
+            for (int i = 0; i < count; i++) v[i] = (unsigned)(first + i);
+            int cnt = 0; unsigned gm = 0;
+            unsigned* o = prim_rotate(mode, v, count, &cnt, &gm);
+            free(v);
+            if (o) { prim_draw_indices_raw(gm, o, cnt, 1); free(o); return; }
+        }
+    }
     if (pm_mode != 0x1B02 && mode >= 4 && mode <= 6 && count >= 3 && dx_emulated()) {
         unsigned* v = malloc((size_t)count * sizeof *v);
         if (v) {
@@ -853,6 +1182,7 @@ GLC void glDrawArrays(unsigned mode, int first, int count) {
 }
 
 GLC void glDrawElements(unsigned mode, int count, unsigned type, const void* ind) {
+    glx_tfp_pre_draw();
     dx_drawdbg("DrawElements", (int)mode, count, (int)type);
     mrt_prepare_main();
     gl_errclr();
@@ -863,28 +1193,24 @@ GLC void glDrawElements(unsigned mode, int count, unsigned type, const void* ind
     gl_erchk("sync-before-DrawElements");
     gl_errclr();
     int tb = type == 0x1401 ? 1 : type == 0x1403 ? 2 : type == 0x1405 ? 4 : 0;
-    if (pm_mode == 0x1B02 || mode < 4 || mode > 6 || count < 3 || !tb || !dx_emulated()) {
-        RP(glDrawElements, F_de)(mode, count, type, ind);
-        { mrt_draw_call dc = { 1, mode, 0, count, 0, 0, type, ind }; mrt_extra_draw(&dc); }
-        gl_erchk("DrawElements"); return;
+    int need_rotate = pv_first_active() && count > 0 && mode != 0;
+    int need_poly = pm_mode != 0x1B02 && mode >= 4 && mode <= 6 && count >= 3 && dx_emulated();
+    if ((need_rotate || need_poly) && tb) {
+        unsigned* v = prim_read_indices(count, type, ind);
+        if (v) {
+            if (need_rotate) {
+                int cnt = 0; unsigned gm = 0;
+                unsigned* o = prim_rotate(mode, v, count, &cnt, &gm);
+                free(v);
+                if (o) { prim_draw_indices_raw(gm, o, cnt, 1); free(o); return; }
+            } else {
+                prim_draw_idx(mode, v, count); free(v); return;
+            }
+        }
     }
-    int eb = 0;
-    RP(glGetIntegerv, F_geti)(0x8895, &eb);
-    const uint8_t* src = ind;
-    if (eb) {                                                    /* "ind" is an offset in buffer: read via mapping */
-        src = RP(glMapBufferRange, F_mapr)(0x8893, (long)(uintptr_t)ind, (long)count * tb, 0x0001);
-        if (!src) { RP(glDrawElements, F_de)(mode, count, type, ind);
-            mrt_draw_call dc = { 1, mode, 0, count, 0, 0, type, ind }; mrt_extra_draw(&dc); return; }
-    }
-    unsigned* v = malloc((size_t)count * sizeof *v);
-    if (v) {
-        for (int i = 0; i < count; i++)
-            v[i] = tb == 1 ? src[i] : tb == 2 ? ((const uint16_t*)src)[i] : ((const uint32_t*)src)[i];
-    }
-    if (eb) RP(glUnmapBuffer, F_unmap)(0x8893);
-    if (!v) { RP(glDrawElements, F_de)(mode, count, type, ind);
-        mrt_draw_call dc = { 1, mode, 0, count, 0, 0, type, ind }; mrt_extra_draw(&dc); return; }
-    prim_draw_idx(mode, v, count); free(v);
+    RP(glDrawElements, F_de)(mode, count, type, ind);
+    { mrt_draw_call dc = { 1, mode, 0, count, 0, 0, type, ind }; mrt_extra_draw(&dc); }
+    gl_erchk("DrawElements");
 }
 
 GLC void glDispatchCompute(unsigned nx, unsigned ny, unsigned nz) {
@@ -911,6 +1237,14 @@ GLC void glDispatchComputeIndirect(long ind) {
 
 GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f, unsigned ty, const void* p) {
     ml_texture("tex2d", t, l, w, h, (unsigned)i);
+    /* Re-specifying a texture image releases any TFP color-buffer binding on
+     * it (and on all textures sharing that color buffer). */
+    if (!glx_tfp_internal_upload) {
+        unsigned bp = dx_binding_pname((unsigned)t1d(t));
+        int bound = 0;
+        if (bp) RP(glGetIntegerv, void (*)(unsigned, int*))(bp, &bound);
+        if (bound) glx_tfp_texture_respecified((unsigned)bound);
+    }
     {
         typedef void (*T_GI)(unsigned, int*); static T_GI gi;
         if (!gi) gi = (T_GI)dlsym(G_mali, "glGetIntegerv");
@@ -939,33 +1273,47 @@ GLC void glTexImage2D(unsigned t, int l, int i, int w, int h, int b, unsigned f,
             if (swapped) p = swap;
         }
     }
+    dx_unpack_saved st;
+    int have_st = 0;
+    /* Depth/depth-stencil conversion + unsized internal format mapping. */
+    unsigned char* depth_buf = NULL;
+    if (dx_emulated()) {
+        unsigned di = (unsigned)i, df = f, dt = ty;
+        if (dx_depth_upload(&di, w, h, f, ty, p, &depth_buf, &df, &dt)) {
+            i = (int)di;
+            if (depth_buf) {
+                if (!have_st) { dx_unpack_save(&st); dx_unpack_tight_begin(&st); have_st = 1; }
+                p = depth_buf;
+            }
+            f = df; ty = dt;
+        }
+    }
     /* Format/type are ignored for a NULL upload, but ES still validates that
      * the pixel format matches the sized internal format (picom creates R8
      * mask textures with GL_BGRA + NULL). */
     if (i == 0x8229 && !p && (f == 0x1908 || f == 0x1907)) f = 0x1903;
     unsigned char* conv = NULL;
-    unsigned conv_type = ty;
-    dx_unpack_saved st;
-    int have_st = 0;
+    unsigned conv_type = ty, conv_fmt = f;
     if (swap) {
         dx_unpack_save(&st);
         dx_unpack_tight_begin(&st);
         have_st = 1;
     }
-    int converted = dx_normalize_upload((unsigned)i, w, h, f, ty, p, &conv, &conv_type);
+    int converted = dx_normalize_upload((unsigned)i, w, h, f, ty, p, &conv, &conv_fmt, &conv_type);
     if (converted) {
         if (!have_st) {
             dx_unpack_save(&st);
             dx_unpack_tight_begin(&st);
             have_st = 1;
         }
-        RP(glTexImage2D, F_teximg)(t1d(t), l, i, w, h, b, f, conv_type, conv);
+        RP(glTexImage2D, F_teximg)(t1d(t), l, i, w, h, b, conv_fmt, conv_type, conv);
         free(conv);
     } else {
         RP(glTexImage2D, F_teximg)(t1d(t), l, i, w, h, b, f, ty, p);
     }
     if (have_st) dx_unpack_restore(&st);
     free(swap);
+    free(depth_buf);
     dx_tex_record_image2d(t, l, i, w, h, p);
     if (t == 0x84F5 && l == 0 && dx_emulated()) {
         RP(glTexParameteri, F_da)(0x0DE1, 0x2801, 0x2601);
@@ -1120,6 +1468,23 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
         RP(glGetTexLevelParameteriv, void (*)(unsigned, int, unsigned, int*))(
             t1d(t), l, 0x1003, &ifmt);
     }
+    if (dx_emulated() && f != 0 && (ifmt == 0x81A5 || ifmt == 0x81A6 || ifmt == 0x8CAC ||
+                                    ifmt == 0x88F0 || ifmt == 0x8CAD || ifmt == 0x1902 || ifmt == 0x84F9)) {
+        unsigned di = (unsigned)ifmt, df = f, dt = ty;
+        unsigned char* db = NULL;
+        if (dx_depth_upload(&di, w, h, f, ty, p, &db, &df, &dt)) {
+            if (db) {
+                dx_unpack_saved st;
+                dx_unpack_save(&st);
+                dx_unpack_tight_begin(&st);
+                RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, df, dt, db);
+                dx_unpack_restore(&st);
+                free(db);
+                return;
+            }
+            f = df; ty = dt;
+        }
+    }
     if ((f == 0x80E1 || f == 0x80E0) && ty == 0x1401 && ifmt != 0x80E1) {
         unsigned char* swapped = NULL;
         if (dx_bgr_swap_upload(f, w, h, p, &swapped)) {
@@ -1135,12 +1500,12 @@ GLC void glTexSubImage2D(unsigned t, int l, int xo, int yo, int w, int h, unsign
         }
     }
     unsigned char* conv = NULL;
-    unsigned conv_type = ty;
-    if (dx_normalize_upload((unsigned)ifmt, w, h, f, ty, p, &conv, &conv_type)) {
+    unsigned conv_type = ty, conv_fmt = f;
+    if (dx_normalize_upload((unsigned)ifmt, w, h, f, ty, p, &conv, &conv_fmt, &conv_type)) {
         dx_unpack_saved st;
         dx_unpack_save(&st);
         dx_unpack_tight_begin(&st);
-        RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, f, conv_type, conv);
+        RP(glTexSubImage2D, F_teximg)(t1d(t), l, xo, yo, w, h, conv_fmt, conv_type, conv);
         dx_unpack_restore(&st);
         free(conv);
     } else if (f != 0x1907 || ty != 0x1401 || !dx_rgb_subimage(t, l, xo, yo, w, h, p)) {

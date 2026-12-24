@@ -1047,7 +1047,7 @@ static void ext_build(void) {
 /* ===== ARB_clip_control emulat (fără EXT_clip_control în Mali) ===== */
 typedef int  (*CC_gul)(unsigned, const char*);
 typedef void (*CC_u2f)(int, float, float);
-typedef struct { unsigned prog, ver; int loc; } cc_ent;
+typedef struct { unsigned prog, ver; int loc, loc_clamp, clamp_val; } cc_ent;
 #define CC_N 256
 static cc_ent   cc_tab[CC_N];
 static unsigned cc_prog, cc_ver;                  /* cc_ver == 0 -> nu s-a apelat niciodată */
@@ -1057,15 +1057,21 @@ static int      cc_flip, cc_z01;
 static void cc_forget(unsigned p) { cc_ent* e = &cc_tab[p % CC_N]; if (e->prog == p) e->prog = 0; }
 
 static void cc_apply(void) {
-    if (!cc_prog || !cc_ver) return;
+    if (!cc_prog) return;
     cc_ent* e = &cc_tab[cc_prog % CC_N];
     if (e->prog != cc_prog) {
-        e->prog = cc_prog; e->ver = 0;
+        e->prog = cc_prog; e->ver = ~0u; e->clamp_val = -1;
         e->loc = RP(glGetUniformLocation, CC_gul)(cc_prog, "xl_clip");
+        e->loc_clamp = RP(glGetUniformLocation, CC_gul)(cc_prog, "xl_depth_clamp_flags");
     }
     if (e->loc >= 0 && e->ver != cc_ver) {
         RP(glUniform2f, CC_u2f)(e->loc, cc_flip ? 1.f : 0.f, cc_z01 ? 1.f : 0.f);
         e->ver = cc_ver;
+    }
+    int want = glx_depth_clamp ? 3 : 0;
+    if (e->loc_clamp >= 0 && e->clamp_val != want) {
+        RP(glUniform1i, void (*)(int,int))(e->loc_clamp, want);
+        e->clamp_val = want;
     }
 }
 
@@ -4595,10 +4601,12 @@ static char* glsl_to_es(const char* src) {
     size_t body_start = on;
     memcpy(out + on, body, bn); on += bn; out[on] = 0;
     if (cc) on += (size_t)sprintf(out + on,
-        "\nuniform vec2 xl_clip;\n"
+        "\nuniform vec2 xl_clip;\nuniform int xl_depth_clamp_flags;\n"
         "void main(){xcc_();"
         "gl_Position.y*=1.0-2.0*xl_clip.x;"
-        "gl_Position.z+=xl_clip.y*(gl_Position.z-gl_Position.w);}\n");
+        "gl_Position.z+=xl_clip.y*(gl_Position.z-gl_Position.w);"
+        "if((xl_depth_clamp_flags&1)!=0 && gl_Position.z < -gl_Position.w) gl_Position.z=-gl_Position.w;"
+        "if((xl_depth_clamp_flags&2)!=0 && gl_Position.z > gl_Position.w) gl_Position.z=gl_Position.w;}\n");
     {
         const char* ft = getenv("GLX_FS_TEST");
         if (ft && !legacy && !dsb && !strstr(start, "#define WR_VERTEX_SHADER") && strstr(out, "COLOR_MODE_ALPHA")) {
@@ -4964,21 +4972,32 @@ static char* gl_fix_array_initializers(const char* b, size_t n, size_t* out_n) {
 static void cd_note(unsigned sh, int n);
 
 /* ===== Uniform initializers (desktop GLSL 4.30) -> glUniform at first use ===== */
-typedef struct { unsigned sh; char type[16], name[48], val[96]; } ud_ent;
-typedef struct { char type[16], name[48], val[96]; } ud_init;
+typedef struct { unsigned sh; char type[24], name[64], val[160]; int count; } ud_ent;
+typedef struct { char type[24], name[64], val[160]; int count; } ud_init;
 #define UD_MAX_PROG 4096
-static ud_ent ud_tab[256];
+#define UD_MAX_TAB 512
+#define UD_MAX_TOKENS 16
+static ud_ent ud_tab[UD_MAX_TAB];
 static int ud_n;
 static ud_init* ud_prog[UD_MAX_PROG];
-static unsigned char ud_prog_n[UD_MAX_PROG];
+static unsigned short ud_prog_n[UD_MAX_PROG];
 static unsigned char ud_done[UD_MAX_PROG];
 typedef void (*UD_f1)(int, float);
 typedef void (*UD_f3)(int, float, float, float);
 typedef void (*UD_f4)(int, float, float, float, float);
 typedef void (*UD_u1)(int, unsigned);
-typedef void (*UD_gas)(unsigned, int, int*, unsigned*);
 typedef void (*UD_i1)(int, int);
+typedef void (*UD_vf)(int, int, const float*);
+typedef void (*UD_vi)(int, int, const int*);
+typedef void (*UD_vu)(int, int, const unsigned*);
+typedef void (*UD_mat)(int, int, unsigned char, const float*);
 
+static int ud_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+static int ud_id0(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
 static size_t ud_id(const char* b, size_t i, size_t n, char* o, size_t max) {
     size_t k = i;
     while (k < n && gl_idch(b[k])) k++;
@@ -4986,59 +5005,338 @@ static size_t ud_id(const char* b, size_t i, size_t n, char* o, size_t max) {
     if (o) { if (l >= max) l = max - 1; memcpy(o, b + i, l); o[l] = 0; }
     return k;
 }
+static void ud_blank(char* b, size_t a, size_t e) {
+    for (size_t z = a; z < e; z++)
+        if (b[z] != '\n' && b[z] != '\r') b[z] = ' ';
+}
+static void *ud_sym(const char* name) {
+    return (G_mali && name) ? dlsym(G_mali, name) : NULL;
+}
 
+/* Parse a complete uniform declaration statement.  Initializers are stripped
+ * from the ES source even when their type/value is not emulated by WSI, so an
+ * ES compiler never sees desktop-only uniform initializer syntax. */
 static void ud_strip(unsigned sh, char* b) {
     size_t n = strlen(b);
-    for (size_t i = 0; i + 7 < n; i++) {
-        if (memcmp(b + i, "uniform", 7) || (i && gl_idch(b[i - 1])) || gl_idch(b[i + 7])) continue;
-        size_t j = i + 7;
-        char type[16], name[48];
-        while (j < n && s1d_ws(b[j])) j++;
-        j = ud_id(b, j, n, type, sizeof type);
-        if (!strcmp(type, "highp") || !strcmp(type, "mediump") || !strcmp(type, "lowp")) {
-            while (j < n && s1d_ws(b[j])) j++;
-            j = ud_id(b, j, n, type, sizeof type);
+    size_t i = 0;
+    int brace_depth = 0;
+    while (i < n) {
+        char c = b[i];
+        if (c == '/' && i + 1 < n && b[i + 1] == '/') {
+            while (i < n && b[i] != '\n') i++;
+            continue;
         }
-        while (j < n && s1d_ws(b[j])) j++;
-        j = ud_id(b, j, n, name, sizeof name);
-        while (j < n && s1d_ws(b[j])) j++;
-        if (j >= n || b[j] != '=') continue;
-        size_t e = j;
-        while (e < n && b[e] != ';') e++;
-        if (e >= n) return;
-        if (ud_n < 256) {
-            ud_ent* u = &ud_tab[ud_n++];
-            u->sh = sh;
-            snprintf(u->type, sizeof u->type, "%s", type);
-            snprintf(u->name, sizeof u->name, "%s", name);
-            size_t l = e - j - 1; if (l > 95) l = 95;
-            memcpy(u->val, b + j + 1, l); u->val[l] = 0;
+        if (c == '/' && i + 1 < n && b[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++;
+            i = (i + 1 < n) ? i + 2 : n;
+            continue;
         }
-        for (size_t z = j; z < e; z++) if (b[z] != '\n') b[z] = ' ';
+        if (c == '"') {
+            i++;
+            while (i < n && b[i] != '"') { if (b[i] == '\\' && i + 1 < n) i++; i++; }
+            if (i < n) i++;
+            continue;
+        }
+        if (c == '{') { brace_depth++; i++; continue; }
+        if (c == '}') { if (brace_depth > 0) brace_depth--; i++; continue; }
+        if (brace_depth == 0 && c == 'u' && i + 7 <= n &&
+            !memcmp(b + i, "uniform", 7) &&
+            (i == 0 || !gl_idch(b[i - 1])) &&
+            (i + 7 == n || !gl_idch(b[i + 7]))) {
+            size_t e = i + 7;
+            int par = 0, br = 0, blk = 0, has_eq = 0;
+            while (e < n) {
+                char x = b[e];
+                if (x == '/' && e + 1 < n && b[e + 1] == '/') {
+                    while (e < n && b[e] != '\n') e++;
+                    continue;
+                }
+                if (x == '/' && e + 1 < n && b[e + 1] == '*') {
+                    e += 2;
+                    while (e + 1 < n && !(b[e] == '*' && b[e + 1] == '/')) e++;
+                    e = (e + 1 < n) ? e + 2 : n;
+                    continue;
+                }
+                if (x == '"') {
+                    e++;
+                    while (e < n && b[e] != '"') { if (b[e] == '\\' && e + 1 < n) e++; e++; }
+                    if (e < n) e++;
+                    continue;
+                }
+                if (x == '(') par++;
+                else if (x == ')' && par > 0) par--;
+                else if (x == '[') br++;
+                else if (x == ']' && br > 0) br--;
+                else if (x == '{') blk++;
+                else if (x == '}' && blk > 0) blk--;
+                else if (x == '=' && par == 0 && br == 0 && blk == 0) has_eq = 1;
+                else if (x == ';' && par == 0 && br == 0 && blk == 0) break;
+                e++;
+            }
+            if (e >= n) break;
+            if (!has_eq || blk) { i = e + 1; continue; }
+            size_t k = i + 7;
+            while (k < e && ud_ws(b[k])) k++;
+            size_t t0 = k;
+            while (k < e && gl_idch(b[k])) k++;
+            size_t tl = k - t0;
+            while (tl) {
+                if ((tl == 5 && !memcmp(b + t0, "highp", 5)) ||
+                    (tl == 6 && !memcmp(b + t0, "mediump", 6)) ||
+                    (tl == 4 && !memcmp(b + t0, "lowp", 4))) {
+                    while (k < e && ud_ws(b[k])) k++;
+                    t0 = k;
+                    while (k < e && gl_idch(b[k])) k++;
+                    tl = k - t0;
+                } else break;
+            }
+            char type[24] = {0};
+            if (tl && tl < sizeof type) memcpy(type, b + t0, tl);
+            while (k < e && ud_ws(b[k])) k++;
+            int type_array = 0;
+            if (k < e && b[k] == '[') {
+                type_array = 1;
+                while (k < e && b[k] != ']') k++;
+                if (k < e) k++;
+                while (k < e && ud_ws(b[k])) k++;
+            }
+            while (k < e && tl) {
+                while (k < e && ud_ws(b[k])) k++;
+                if (k >= e || !ud_id0(b[k])) break;
+                size_t n0 = k;
+                while (k < e && gl_idch(b[k])) k++;
+                size_t nl = k - n0;
+                char name[64] = {0};
+                if (nl >= sizeof name) nl = sizeof name - 1;
+                memcpy(name, b + n0, nl);
+                while (k < e && ud_ws(b[k])) k++;
+                int arrn = 0;
+                while (k < e && b[k] == '[') {
+                    size_t q = k + 1;
+                    long dim = 0; int hasd = 0;
+                    while (q < e && b[q] != ']') {
+                        if (b[q] >= '0' && b[q] <= '9') {
+                            hasd = 1;
+                            if (dim < 100000) dim = dim * 10 + (b[q] - '0');
+                        }
+                        q++;
+                    }
+                    if (q >= e) { k = e; break; }
+                    if (!arrn && hasd && dim > 0) arrn = (int)dim;
+                    k = q + 1;
+                    while (k < e && ud_ws(b[k])) k++;
+                }
+                size_t de = k, eq = 0;
+                int p2 = 0, b2 = 0, k2 = 0;
+                while (de < e) {
+                    char x = b[de];
+                    if (x == '/' && de + 1 < e && b[de + 1] == '/') {
+                        while (de < e && b[de] != '\n') de++;
+                        continue;
+                    }
+                    if (x == '/' && de + 1 < e && b[de + 1] == '*') {
+                        de += 2;
+                        while (de + 1 < e && !(b[de] == '*' && b[de + 1] == '/')) de++;
+                        de = (de + 1 < e) ? de + 2 : e;
+                        continue;
+                    }
+                    if (x == '"') {
+                        de++;
+                        while (de < e && b[de] != '"') { if (b[de] == '\\' && de + 1 < e) de++; de++; }
+                        if (de < e) de++;
+                        continue;
+                    }
+                    if (x == '(') p2++;
+                    else if (x == ')' && p2 > 0) p2--;
+                    else if (x == '[') b2++;
+                    else if (x == ']' && b2 > 0) b2--;
+                    else if (x == '{') k2++;
+                    else if (x == '}' && k2 > 0) k2--;
+                    else if (x == ',' && p2 == 0 && b2 == 0 && k2 == 0) break;
+                    else if (x == '=' && p2 == 0 && b2 == 0 && k2 == 0 && !eq) eq = de;
+                    de++;
+                }
+                if (eq) {
+                    size_t vs = eq + 1, ve = de;
+                    while (vs < ve && ud_ws(b[vs])) vs++;
+                    while (ve > vs && ud_ws(b[ve - 1])) ve--;
+                    if (ve > vs && ud_n < UD_MAX_TAB) {
+                        ud_ent* u = &ud_tab[ud_n++];
+                        memset(u, 0, sizeof *u);
+                        u->sh = sh;
+                        snprintf(u->type, sizeof u->type, "%s", type);
+                        snprintf(u->name, sizeof u->name, "%s", name);
+                        u->count = arrn > 0 ? arrn : (type_array ? 0 : 1);
+                        size_t vl = ve - vs;
+                        if (vl > sizeof u->val - 1) vl = sizeof u->val - 1;
+                        memcpy(u->val, b + vs, vl);
+                        u->val[vl] = 0;
+                    }
+                    ud_blank(b, eq, de);
+                }
+                k = de;
+                if (k < e && b[k] == ',') { k++; continue; }
+                break;
+            }
+            i = e + 1;
+            continue;
+        }
+        i++;
     }
 }
 
-static void ud_apply_one(unsigned prog, const ud_init* u) {
-    int loc = RP(glGetUniformLocation, CC_gul)(prog, u->name);
-    if (loc < 0) return;
-    float f[4] = {0, 0, 0, 0}; int nf = 0;
-    const char* p = strchr(u->val, '(');
-    p = p ? p + 1 : u->val;
-    if (!strncmp(u->val, " true", 5) || strstr(u->val, "true")) f[nf++] = 1;
-    else for (; *p && nf < 4; ) {
-        if ((*p >= '0' && *p <= '9') || *p == '.' || *p == '-') {
-            char* e; f[nf++] = strtof(p, &e); p = e > p ? e : p + 1;
-        } else p++;
+static int ud_tokens(const char* s, double* fv, long long* iv,
+                     unsigned long long* uv, int max) {
+    int n = 0;
+    const char* p = s;
+    while (*p && n < max) {
+        while (*p && (ud_ws(*p) || *p == ',' || *p == '(' || *p == ')' ||
+                      *p == '{' || *p == '}')) p++;
+        if (!*p) break;
+        if (*p == '[') {
+            int depth = 1;
+            p++;
+            while (*p && depth) {
+                if (*p == '[') depth++;
+                else if (*p == ']') depth--;
+                p++;
+            }
+            continue;
+        }
+        if (ud_id0(*p)) {
+            const char* q = p + 1;
+            while (gl_idch(*q)) q++;
+            size_t l = (size_t)(q - p);
+            if (l == 4 && !memcmp(p, "true", 4)) {
+                fv[n] = 1.0; iv[n] = 1; uv[n] = 1; n++;
+            } else if (l == 5 && !memcmp(p, "false", 5)) {
+                fv[n] = 0.0; iv[n] = 0; uv[n] = 0; n++;
+            }
+            p = q;
+            continue;
+        }
+        if (*p == '-' || *p == '+' || *p == '.' || (*p >= '0' && *p <= '9')) {
+            const char* q = p;
+            int neg = 0;
+            if (*q == '+' || *q == '-') { neg = (*q == '-'); q++; }
+            if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+                char* e;
+                unsigned long long u = strtoull(q, &e, 16);
+                if (e > q) {
+                    uv[n] = neg ? (unsigned long long)(-(long long)u) : u;
+                    iv[n] = (long long)uv[n];
+                    fv[n] = neg ? -(double)u : (double)u;
+                    n++;
+                    p = e;
+                    continue;
+                }
+            }
+            char* e;
+            double d = strtod(p, &e);
+            if (e > p) {
+                fv[n] = d;
+                iv[n] = (long long)d;
+                uv[n] = d < 0.0 ? (unsigned long long)(long long)d
+                                : (unsigned long long)d;
+                n++;
+                p = e;
+                continue;
+            }
+        }
+        p++;
     }
-    if (!nf) return;
-    if (nf == 1) f[1] = f[2] = f[3] = f[0];
-    const char* t = u->type;
-    if (!strcmp(t, "float"))       RP(glUniform1f, UD_f1)(loc, f[0]);
-    else if (!strcmp(t, "int") || !strcmp(t, "bool")) RP(glUniform1i, UD_i1)(loc, (int)f[0]);
-    else if (!strcmp(t, "uint"))   RP(glUniform1ui, UD_u1)(loc, (unsigned)f[0]);
-    else if (!strcmp(t, "vec2"))   RP(glUniform2f, CC_u2f)(loc, f[0], f[1]);
-    else if (!strcmp(t, "vec3"))   RP(glUniform3f, UD_f3)(loc, f[0], f[1], f[2]);
-    else if (!strcmp(t, "vec4"))   RP(glUniform4f, UD_f4)(loc, f[0], f[1], f[2], f[3]);
+    return n;
+}
+
+static int ud_type_info(const char* t, int* kind, int* comps) {
+    /* kind: 0=float, 1=int/bool, 2=uint, 3=matrix */
+    if (!strcmp(t, "float")) { *kind = 0; *comps = 1; return 1; }
+    if (!strcmp(t, "vec2")) { *kind = 0; *comps = 2; return 1; }
+    if (!strcmp(t, "vec3")) { *kind = 0; *comps = 3; return 1; }
+    if (!strcmp(t, "vec4")) { *kind = 0; *comps = 4; return 1; }
+    if (!strcmp(t, "int") || !strcmp(t, "bool")) { *kind = 1; *comps = 1; return 1; }
+    if (!strcmp(t, "ivec2") || !strcmp(t, "bvec2")) { *kind = 1; *comps = 2; return 1; }
+    if (!strcmp(t, "ivec3") || !strcmp(t, "bvec3")) { *kind = 1; *comps = 3; return 1; }
+    if (!strcmp(t, "ivec4") || !strcmp(t, "bvec4")) { *kind = 1; *comps = 4; return 1; }
+    if (!strcmp(t, "uint")) { *kind = 2; *comps = 1; return 1; }
+    if (!strcmp(t, "uvec2")) { *kind = 2; *comps = 2; return 1; }
+    if (!strcmp(t, "uvec3")) { *kind = 2; *comps = 3; return 1; }
+    if (!strcmp(t, "uvec4")) { *kind = 2; *comps = 4; return 1; }
+    if (!strcmp(t, "mat2")) { *kind = 3; *comps = 2; return 1; }
+    if (!strcmp(t, "mat3")) { *kind = 3; *comps = 3; return 1; }
+    if (!strcmp(t, "mat4")) { *kind = 3; *comps = 4; return 1; }
+    return 0;
+}
+
+typedef void (*UD_pvf)(unsigned,int,int,const float*);
+typedef void (*UD_pvi)(unsigned,int,int,const int*);
+typedef void (*UD_pvu)(unsigned,int,int,const unsigned*);
+typedef void (*UD_pmat)(unsigned,int,int,unsigned char,const float*);
+
+static int ud_apply_one_ex(unsigned prog, const ud_init* u, int program_uniform) {
+    int loc = RP(glGetUniformLocation, CC_gul)(prog, u->name);
+    if (loc < 0) return 1;
+    int kind = 0, comps = 0;
+    if (!ud_type_info(u->type, &kind, &comps)) return 1;
+    double df[UD_MAX_TOKENS]; long long di[UD_MAX_TOKENS]; unsigned long long du[UD_MAX_TOKENS];
+    int n = ud_tokens(u->val, df, di, du, UD_MAX_TOKENS);
+    if (n <= 0) return 1;
+    int count = u->count > 0 ? u->count : 1;
+    char name[48];
+    if (kind == 3) {
+        int need = comps * comps * count;
+        if (need > UD_MAX_TOKENS) return 1;
+        float m[UD_MAX_TOKENS];
+        memset(m, 0, sizeof m);
+        if (n == 1) {
+            for (int c = 0; c < count; c++)
+                for (int d = 0; d < comps; d++)
+                    m[(c * comps + d) * comps + d] = (float)df[0];
+        } else {
+            for (int i = 0; i < need && i < n; i++) m[i] = (float)df[i];
+        }
+        snprintf(name, sizeof name, "gl%sUniformMatrix%dfv", program_uniform ? "Program" : "", comps);
+        void* sym = ud_sym(name);
+        if (!sym) return 0;
+        if (program_uniform) ((UD_pmat)sym)(prog, loc, count, 0, m);
+        else ((UD_mat)sym)(loc, count, 0, m);
+        return 1;
+    }
+    int need = comps * count;
+    if (need > UD_MAX_TOKENS) return 1;
+    if (kind == 0) {
+        float v[UD_MAX_TOKENS];
+        for (int i = 0; i < need; i++)
+            v[i] = (float)(n == 1 ? df[0] : (i < n ? df[i] : df[n - 1]));
+        snprintf(name, sizeof name, "gl%sUniform%dfv", program_uniform ? "Program" : "", comps);
+        void* sym = ud_sym(name);
+        if (!sym) return 0;
+        if (program_uniform) ((UD_pvf)sym)(prog, loc, count, v);
+        else ((UD_vf)sym)(loc, count, v);
+    } else if (kind == 1) {
+        int v[UD_MAX_TOKENS];
+        for (int i = 0; i < need; i++)
+            v[i] = (int)(n == 1 ? di[0] : (i < n ? di[i] : di[n - 1]));
+        snprintf(name, sizeof name, "gl%sUniform%div", program_uniform ? "Program" : "", comps);
+        void* sym = ud_sym(name);
+        if (!sym) return 0;
+        if (program_uniform) ((UD_pvi)sym)(prog, loc, count, v);
+        else ((UD_vi)sym)(loc, count, v);
+    } else {
+        unsigned v[UD_MAX_TOKENS];
+        for (int i = 0; i < need; i++)
+            v[i] = (unsigned)(n == 1 ? du[0] : (i < n ? du[i] : du[n - 1]));
+        snprintf(name, sizeof name, "gl%sUniform%duiv", program_uniform ? "Program" : "", comps);
+        void* sym = ud_sym(name);
+        if (!sym) return 0;
+        if (program_uniform) ((UD_pvu)sym)(prog, loc, count, v);
+        else ((UD_vu)sym)(loc, count, v);
+    }
+    return 1;
+}
+static void ud_apply_one(unsigned prog, const ud_init* u) {
+    (void)ud_apply_one_ex(prog, u, 0);
 }
 
 static char* gl_es_rename_normalize(char* t) {
@@ -5161,6 +5459,18 @@ static void ud_apply(unsigned prog) {
     ud_init* arr = ud_prog[prog];
     int cnt = ud_prog_n[prog];
     for (int k = 0; k < cnt; k++) ud_apply_one(prog, &arr[k]);
+}
+
+static void ud_program_linked(unsigned prog) {
+    if (prog >= UD_MAX_PROG) return;
+    ud_done[prog] = 0;
+    int link_ok = 0;
+    RP(glGetProgramiv, void (*)(unsigned, unsigned, int*))(prog, 0x8B82, &link_ok);
+    if (!link_ok) return;
+    int all_ok = 1;
+    for (int k = 0; k < ud_prog_n[prog]; k++)
+        if (!ud_apply_one_ex(prog, &ud_prog[prog][k], 1)) all_ok = 0;
+    if (all_ok) ud_done[prog] = 1;
 }
 
 static void ud_program_deleted(unsigned prog) {
@@ -5672,9 +5982,9 @@ GLC int glGetUniformLocation(unsigned prog, const char* name) {
  * shader of the same type, so keep the additional ones pending and merge each
  * duplicate stage group into one source before linking. */
 typedef struct {
-    unsigned att[8];      /* all app-attached shader objects, in order */
+    unsigned att[16];     /* all app-attached shader objects, in order */
     int n;
-    unsigned merged[4];   /* merged shaders currently attached to Mali */
+    unsigned merged[8];   /* merged shaders currently attached to Mali */
     int nmerged;
 } cm_prog;
 static cm_prog* cm_pr;
@@ -5721,10 +6031,11 @@ static void ud_link_program(unsigned prog) {
                 memcpy(arr[ci].type, ud_tab[k].type, sizeof arr[ci].type);
                 memcpy(arr[ci].name, ud_tab[k].name, sizeof arr[ci].name);
                 memcpy(arr[ci].val, ud_tab[k].val, sizeof arr[ci].val);
+                arr[ci].count = ud_tab[k].count;
                 ci++;
             }
     ud_prog[prog] = arr;
-    ud_prog_n[prog] = (unsigned char)cnt;
+    ud_prog_n[prog] = (unsigned short)cnt;
 }
 
 static int cm_shader_type(unsigned sh) {
@@ -5930,9 +6241,13 @@ static int cm_add_decl(cm_chunks* body, const char* s, size_t n) {
     char* key = cm_decl_key(s, n);
     if (!key) return cm_add_unique_text(body, s, n);
     int has_layout = cm_has_word(s, n, "layout");
+    int has_init = (memchr(s, '=', n) != NULL);
     for (int i = 0; i < body->n; i++) {
         if (body->v[i].key && !strcmp(body->v[i].key, key)) {
-            if (has_layout && !body->v[i].has_layout) {
+            int old_init = (memchr(body->v[i].s, '=', body->v[i].n) != NULL);
+            int new_score = has_layout * 2 + has_init;
+            int old_score = body->v[i].has_layout * 2 + old_init;
+            if (new_score > old_score) {
                 char* d = malloc(n + 1);
                 if (d) {
                     memcpy(d, s, n);
@@ -5940,7 +6255,7 @@ static int cm_add_decl(cm_chunks* body, const char* s, size_t n) {
                     free(body->v[i].s);
                     body->v[i].s = d;
                     body->v[i].n = n;
-                    body->v[i].has_layout = 1;
+                    body->v[i].has_layout = has_layout;
                 }
             }
             free(key);
@@ -6051,7 +6366,7 @@ static int cm_scan_source(const char* src, cm_chunks* headers, cm_chunks* body) 
 
 static unsigned cm_merge_group(unsigned prog, unsigned* grp, int ng) {
     cm_chunks headers = {0}, body = {0};
-    for (int i = 0; i < ng && i < 8; i++) {
+    for (int i = 0; i < ng && i < 16; i++) {
         char* src = sh_get_dup(grp[i]);
         if (!src) continue;
         int ok = cm_scan_source(src, &headers, &body);
@@ -6111,7 +6426,7 @@ static int cm_note_attach(unsigned prog, unsigned sh) {
     int dup_id = 0;
     for (int i = 0; i < P->n; i++)
         if (P->att[i] == sh) { dup_id = 1; break; }
-    if (!dup_id && P->n < 8) P->att[P->n++] = sh;
+    if (!dup_id && P->n < 16) P->att[P->n++] = sh;
     return dup_type ? 0 : 1;
 }
 
@@ -6139,17 +6454,17 @@ static void cm_prepare(unsigned prog) {
     cm_restore(prog);
     cm_prog* P = cm_prog_get(prog);
     if (!P) return;
-    int seen[8], nseen = 0;
+    int seen[16], nseen = 0;
     for (int i = 0; i < P->n; i++) {
         int ty = cm_shader_type(P->att[i]);
         int have = 0;
         for (int k = 0; k < nseen; k++) if (seen[k] == ty) have = 1;
         if (have || !ty) continue;
-        if (nseen < 8) seen[nseen++] = ty;
-        unsigned grp[8]; int ng = 0;
-        for (int j = i; j < P->n && ng < 8; j++)
+        if (nseen < 16) seen[nseen++] = ty;
+        unsigned grp[16]; int ng = 0;
+        for (int j = i; j < P->n && ng < 16; j++)
             if (cm_shader_type(P->att[j]) == ty) grp[ng++] = P->att[j];
-        if (ng < 2 || P->nmerged >= 4) continue;
+        if (ng < 2 || P->nmerged >= 8) continue;
         unsigned ns = cm_merge_group(prog, grp, ng);
         if (ns) P->merged[P->nmerged++] = ns;
     }
@@ -6261,174 +6576,7 @@ static float gti_h2f(unsigned short h) {
     return s ? -v : v;
 }
 
-/* Read w*h pixels from the bound read framebuffer in Mali's implementation
- * format and convert to the desktop-requested format/type.  In particular
- * RGBA16F attachments only accept HALF_FLOAT reads on several Mali devices
- * while desktop code (Blender's render-result save path; Blender Mali support
- * asks for GL_FLOAT. */
-static int gti_read_conv(int x, int y, int w, int h, unsigned fmt, unsigned type, void* px) {
-    int rf = 0, rt = 0;
-    RP(glGetIntegerv, F_geti)(0x8B9B, &rf);
-    RP(glGetIntegerv, F_geti)(0x8B9A, &rt);
-    if (!rf) rf = 0x1908;
-    if (!rt) rt = 0x1401;
-    int ncomp = 4;
-    if (rf == 0x1903 || rf == 0x1909) ncomp = 1;
-    else if (rf == 0x8227 || rf == 0x8228 || rf == 0x190A) ncomp = 2;
-    else if (rf == 0x1907) ncomp = 3;
-    int outcomp = (fmt == 0x1903) ? 1 : (fmt == 0x8227) ? 2 : (fmt == 0x1907 || fmt == 0x80E0) ? 3 : 4;
-    size_t np = (size_t)w * (size_t)h;
-    if (!np || np > (1u << 28) / 16) return 0;
-    /* direct read when the requested type matches what Mali accepts */
-    if (type == (unsigned)rt && (fmt == 0x1908 || fmt == 0x1907 || fmt == 0x1903 || fmt == 0x8227 || fmt == 0x80E1)) {
-        // still let raw read handle; caller did this already, we only get here for mismatches
-    }
-    size_t sb = (rt == 0x140B || rt == 0x1403 || rt == 0x1402) ? 2 : (rt == 0x1406 || rt == 0x1405 || rt == 0x1404) ? 4 : 1;
-    unsigned char* tmp = malloc(np * (size_t)ncomp * sb);
-    if (!tmp) return 0;
-    typedef void (*F_rp)(int,int,int,int,unsigned,unsigned,void*);
-    RP(glReadPixels, F_rp)(x, y, w, h, (unsigned)rf, (unsigned)rt, tmp);
-    float* fbuf = NULL;
-    if (type == 0x1406 || type == 0x140B) {
-        fbuf = malloc(np * (size_t)outcomp * sizeof(float));
-        if (!fbuf && type == 0x1406) { free(tmp); return 0; }
-    }
-    for (size_t i = 0; i < np; i++) {
-        float v[4] = {0,0,0,1};
-        for (int c = 0; c < ncomp && c < 4; c++) {
-            const unsigned char* q = tmp + (i * (size_t)ncomp + (size_t)c) * sb;
-            if (rt == 0x140B) { unsigned short hh; memcpy(&hh, q, 2); v[c] = gti_h2f(hh); }
-            else if (rt == 0x1406) { memcpy(&v[c], q, 4); }
-            else if (rt == 0x1405) { unsigned u; memcpy(&u, q, 4); v[c] = (float)u; }
-            else if (rt == 0x1404) { int si; memcpy(&si, q, 4); v[c] = (float)si; }
-            else if (rt == 0x1403) { unsigned short u; memcpy(&u, q, 2); v[c] = (float)u / 65535.0f; }
-            else if (rt == 0x1402) { short si; memcpy(&si, q, 2); v[c] = (float)si / 32767.0f; }
-            else if (rt == 0x1401) { v[c] = (float)q[0] / 255.0f; }
-            else if (rt == 0x1400) { v[c] = (float)(signed char)q[0] / 127.0f; }
-        }
-        if (fbuf && type == 0x1406) {
-            for (int c = 0; c < outcomp; c++) fbuf[i * (size_t)outcomp + (size_t)c] = v[c < 4 ? c : 0];
-        } else {
-            unsigned char* dst = (unsigned char*)px + i * (size_t)outcomp * (type == 0x140B ? 2 : 1);
-            for (int c = 0; c < outcomp; c++) {
-                if (type == 0x1401) {
-                    float x = v[c < 4 ? c : 0];
-                    int iv = (int)(x * 255.0f + (x >= 0.0f ? 0.5f : -0.5f));
-                    if (iv < 0) iv = 0; if (iv > 255) iv = 255;
-                    dst[c] = (unsigned char)iv;
-                } else if (type == 0x140B) {
-                    float x = v[c < 4 ? c : 0];
-                    unsigned short hh;
-                    if (x != x) hh = 0x7e00;
-                    else if (x > 65504.0f) hh = 0x7bff;
-                    else if (x < -65504.0f) hh = 0xfbff;
-                    else {
-                        int e = 0; float m = x;
-                        if (m < 0) m = -m;
-                        if (m < 6.103515625e-5f) hh = (unsigned short)(unsigned)(m * 16777216.0f);
-                        else { frexpf(m, &e); e += 14; int mant = (int)((m / ldexpf(1.0f, e - 15)) - 1024.0f + 0.5f); hh = (unsigned short)(((e + 15) << 10) | (mant & 1023)); }
-                        if (x < 0) hh |= 0x8000;
-                    }
-                    memcpy(dst + c * 2, &hh, 2);
-                }
-            }
-        }
-    }
-    if (fbuf && type == 0x1406) memcpy(px, fbuf, np * (size_t)outcomp * sizeof(float));
-    free(fbuf);
-    free(tmp);
-    return 1;
-}
-/* Read pixels from the currently bound framebuffer, converting from the
- * driver's implementation read format/type to the desktop request. */
-static void gti_read_fbo(int x, int y, int w, int h, unsigned fmt, unsigned type, void* px) {
-    int rf = 0, rt = 0;
-    RP(glGetIntegerv, F_geti)(0x8B9B, &rf);
-    RP(glGetIntegerv, F_geti)(0x8B9A, &rt);
-    if (fmt == 0x1908 && (type == 0x1401 || type == 0x1406)) {
-        if (rt == (int)type) {
-            RP(glReadPixels, F_rdpx)(x, y, w, h, fmt, type, px);
-        } else if (gti_read_conv(x, y, w, h, fmt, type, px)) {
-            /* converted implementation read */
-        } else {
-            RP(glReadPixels, F_rdpx)(x, y, w, h, fmt, type, px);
-        }
-    } else if (type == 0x1401) {
-        int n = (fmt == 0x1907 || fmt == 0x80E0) ? 3 : (fmt == 0x80E1 ? 4 : (fmt == 0x8227 ? 2 : (fmt == 0x1903 ? 1 : 0)));
-        if (!n) {
-            gti_failed = 1;
-            if (gl_emul_debug_enabled())
-                fprintf(stderr, "[gl_emul] gti_read_fbo: Unsupported format 0x%x\n", fmt);
-            return;
-        }
-        size_t npix, tsz;
-        if (__builtin_mul_overflow((size_t)w, (size_t)h, &npix) ||
-            __builtin_mul_overflow(npix, 4u, &tsz)) {
-            gti_failed = 1;
-            return;
-        }
-        uint8_t* t = malloc(tsz);
-        if (!t) { gti_failed = 1; return; }
-        int pa = 4, prl = 0, psr = 0, psp = 0, ppbo = 0;
-        RP(glGetIntegerv, F_geti)(0x0D05, &pa);
-        RP(glGetIntegerv, F_geti)(0x0D02, &prl);
-        RP(glGetIntegerv, F_geti)(0x0D03, &psr);
-        RP(glGetIntegerv, F_geti)(0x0D04, &psp);
-        RP(glGetIntegerv, F_geti)(0x88ED, &ppbo);
-        RP(glPixelStorei, F_pstore)(0x0D05, 1);
-        RP(glPixelStorei, F_pstore)(0x0D02, 0);
-        RP(glPixelStorei, F_pstore)(0x0D03, 0);
-        RP(glPixelStorei, F_pstore)(0x0D04, 0);
-        if (ppbo) RP(glBindBuffer, F_uiui)(0x88EB, 0);
-        if (rt == 0x1401) RP(glReadPixels, F_rdpx)(x, y, w, h, 0x1908, 0x1401, t);
-        else if (!gti_read_conv(x, y, w, h, 0x1908, 0x1401, t)) {
-            /* fall back to the driver request */
-            RP(glReadPixels, F_rdpx)(x, y, w, h, 0x1908, 0x1401, t);
-        }
-        RP(glPixelStorei, F_pstore)(0x0D05, pa);
-        RP(glPixelStorei, F_pstore)(0x0D02, prl);
-        RP(glPixelStorei, F_pstore)(0x0D03, psr);
-        RP(glPixelStorei, F_pstore)(0x0D04, psp);
-        if (ppbo) RP(glBindBuffer, F_uiui)(0x88EB, (unsigned)ppbo);
-        if (gti_failed || ppbo) {
-            free(t);
-            return;
-        }
-        if (pa <= 0) pa = 4;
-        int rl = prl > 0 ? prl : w;
-        size_t rowbytes, stride, skip, sp, row_span, total;
-        if (__builtin_mul_overflow((size_t)rl, (size_t)n, &rowbytes) ||
-            __builtin_add_overflow(rowbytes, (size_t)pa - 1u, &stride) ||
-            __builtin_mul_overflow(stride / (size_t)pa, (size_t)pa, &stride) ||
-            __builtin_mul_overflow((size_t)(psr > 0 ? psr : 0), stride, &skip) ||
-            __builtin_mul_overflow((size_t)(psp > 0 ? psp : 0), (size_t)n, &sp) ||
-            __builtin_add_overflow(skip, sp, &skip) ||
-            __builtin_mul_overflow((size_t)(h - 1), stride, &row_span) ||
-            __builtin_mul_overflow((size_t)w, (size_t)n, &rowbytes) ||
-            __builtin_add_overflow(row_span, rowbytes, &row_span) ||
-            __builtin_add_overflow(skip, row_span, &total)) {
-            gti_failed = 1;
-            free(t);
-            return;
-        }
-        int bgr = (fmt == 0x80E0 || fmt == 0x80E1);
-        uint8_t* base = (uint8_t*)px + skip;
-        for (int yy = 0; yy < h; yy++) {
-            const uint8_t* sr = t + (size_t)yy * (size_t)w * 4;
-            uint8_t* dr = base + (size_t)yy * stride;
-            for (int xx = 0; xx < w; xx++, sr += 4, dr += n) {
-                if (n == 1) dr[0] = sr[0];
-                else if (n == 2) { dr[0] = sr[0]; dr[1] = sr[1]; }
-                else { dr[0] = sr[bgr ? 2 : 0]; dr[1] = sr[1]; dr[2] = sr[bgr ? 0 : 2]; if (n == 4) dr[3] = sr[3]; }
-            }
-        }
-        free(t);
-    } else {
-        gti_failed = 1;
-        if (gl_emul_debug_enabled())
-            fprintf(stderr, "[gl_emul] gti_read_fbo: Unsupported type 0x%x\n", type);
-    }
-}
+#include "gl_readback.c"
 
 GLC void glGetTexImage(unsigned target, int level, unsigned fmt, unsigned type, void* px) {
     unsigned bq;
@@ -8959,7 +9107,7 @@ typedef struct {
     unsigned long xs_bind_gen_done;
     unsigned xs_bind_mask_done;
     unsigned cc_prog, cc_ver, cc_origin, cc_depth, cc_front;
-    int cc_flip, cc_z01;
+    int cc_flip, cc_z01, depth_clamp;
     unsigned dsb_cur;
     int dsb_off;
     int dsb_en;
@@ -9020,7 +9168,7 @@ static void glx_es_state_save(glx_ctx* c) {
     st->xs_bind_mask_done = xs_bind_mask_done;
     st->cc_prog = cc_prog; st->cc_ver = cc_ver;
     st->cc_origin = cc_origin; st->cc_depth = cc_depth; st->cc_front = cc_front;
-    st->cc_flip = cc_flip; st->cc_z01 = cc_z01;
+    st->cc_flip = cc_flip; st->cc_z01 = cc_z01; st->depth_clamp = glx_depth_clamp;
     st->dsb_cur = dsb_cur; st->dsb_off = dsb_off;
     st->dsb_en = dsb_st.en;
     memcpy(st->dsb_f, dsb_st.f, sizeof st->dsb_f);
@@ -9079,7 +9227,7 @@ static void glx_es_state_load(glx_ctx* c) {
     xs_bind_mask_done = st->xs_bind_mask_done;
     cc_prog = st->cc_prog; cc_ver = st->cc_ver;
     cc_origin = st->cc_origin; cc_depth = st->cc_depth; cc_front = st->cc_front;
-    cc_flip = st->cc_flip; cc_z01 = st->cc_z01;
+    cc_flip = st->cc_flip; cc_z01 = st->cc_z01; glx_depth_clamp = st->depth_clamp;
     dsb_cur = st->dsb_cur; dsb_off = st->dsb_off;
     dsb_st.en = st->dsb_en;
     memcpy(dsb_st.f, st->dsb_f, sizeof dsb_st.f);

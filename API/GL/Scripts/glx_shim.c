@@ -390,6 +390,7 @@ typedef struct {
     int swap_applied;       /* last value pushed to EGL for this surface */
     int preserved;          /* GLX_PRESERVED_CONTENTS */
     int largest;            /* GLX_LARGEST_PBUFFER */
+    double last_swap;       /* CLOCK_MONOTONIC seconds, 0 = never swapped */
 } glx_surf;
 static glx_surf glx_surfs[64];
 static glx_xid glx_next_pb = 0x7e000000UL;
@@ -1209,6 +1210,14 @@ static void* glx_display(void* xdpy) {
     return d;
 }
 
+/* GLX_OML_swap_method */
+#ifndef GLX_SWAP_METHOD_OML
+#define GLX_SWAP_METHOD_OML     0x8060
+#define GLX_SWAP_EXCHANGE_OML   0x8061
+#define GLX_SWAP_COPY_OML       0x8062
+#define GLX_SWAP_UNDEFINED_OML  0x8063
+#endif
+
 /* ---------- GLX FBConfig selection (spec/GLX 1.4 matching + sorting) ---------- */
 static int glx_is_dont_care(int v)
 {
@@ -1239,6 +1248,9 @@ static int glx_cfg_attr_match(const glx_fbconfig* c, int k, int v)
     case 0x8011: return (v & ~1) == 0;                  /* GLX_RENDER_TYPE: RGBA_BIT only */
     case 0x8012: return c->x_renderable == (v != 0);    /* GLX_X_RENDERABLE */
     case 0x8013: return c->id == v;                     /* GLX_FBCONFIG_ID */
+    /* Exact match: EGL does not promise exchange or copy semantics, so every
+     * config reports UNDEFINED (GLX_DONT_CARE is handled above). */
+    case GLX_SWAP_METHOD_OML: return v == GLX_SWAP_UNDEFINED_OML;
     case 0x20B2: return v == 0;                         /* sRGB capable: unsupported */
     case 0x20D0: return v ? (c->bind_rgb != 0) : 1;     /* GLX_BIND_TO_TEXTURE_RGB_EXT */
     case 0x20D1: return v ? (c->bind_rgba != 0) : 1;    /* GLX_BIND_TO_TEXTURE_RGBA_EXT */
@@ -1395,7 +1407,7 @@ static int glx_fbattr_raw(void* ed, void* cfg, int attr, int* v) {
     case 0x8010: *v = c->drawable_type; return 0;
     case 0x8011: *v = 1; return 0;                       /* RENDER_TYPE = RGBA_BIT */
     case 0x8012: *v = c->x_renderable; return 0;
-    case 0x8060: *v = 0x8063; return 0;              /* SWAP_METHOD_OML = SWAP_UNDEFINED_OML */
+    case GLX_SWAP_METHOD_OML: *v = GLX_SWAP_UNDEFINED_OML; return 0;
     case 0x8013: *v = c->id; return 0;                   /* GLX_FBCONFIG_ID */
     case 0x8016: case 0x8017: *v = 4096; return 0;
     case 0x8018: *v = 4096 * 4096; return 0;
@@ -1475,6 +1487,13 @@ static void glx_surface_apply_interval(void* ed, glx_xid id)
     }
 }
 
+/* Mesa-compatible vblank_mode=0: new windows start with swap interval 0.
+ * glXSwapInterval* can still change it afterwards. */
+static int glx_default_interval(void) {
+    const char* e = getenv("vblank_mode");
+    return (e && strcmp(e, "0") == 0) ? 0 : 1;
+}
+
 /* ---------- Drawables: Window XID -> EGLSurface (created on first use) ---------- */
 static void* glx_surface(void* ed, glx_xid id, void* cfg) {
     void* s = NULL;
@@ -1491,7 +1510,8 @@ static void* glx_surface(void* ed, glx_xid id, void* cfg) {
     for (int i = 0; i < 64; i++) if (!glx_surfs[i].id) {
         glx_surfs[i] = (glx_surf){0};
         glx_surfs[i].id = id; glx_surfs[i].surf = s; glx_surfs[i].cfg = cfg;
-        glx_surfs[i].swap_interval = 1;
+        glx_surfs[i].swap_interval = glx_default_interval();
+        glx_surfs[i].swap_applied = 1;   /* EGL default: push 0 on first apply */
         break;
     }
     pthread_mutex_unlock(&glx_mu);
@@ -1504,6 +1524,20 @@ static void* glx_surface_find(glx_xid id) {
     for (int i = 0; i < 64; i++) if (glx_surfs[i].id == id) { s = glx_surfs[i].surf; break; }
     pthread_mutex_unlock(&glx_mu);
     return s;
+}
+
+static double glx_mono_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* Phase reference for glXDelayBeforeSwapNV. */
+static void glx_surface_mark_swap(glx_xid id) {
+    double now = glx_mono_seconds();
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < 64; i++) if (glx_surfs[i].id == id) { glx_surfs[i].last_swap = now; break; }
+    pthread_mutex_unlock(&glx_mu);
 }
 
 static void* glx_surface_drop(glx_xid id) {
@@ -2470,6 +2504,7 @@ GLX_EXPORT void glXSwapBuffers(void* dpy, glx_xid draw) {
         glx_surface_apply_interval(ed, draw);
         dl_swap();
         eglSwapBuffers(ed, s);
+        glx_surface_mark_swap(draw);
         glx_tfp_frame++;
     }
     shim_p_swap_end(p_enter);
@@ -2511,7 +2546,8 @@ GLX_EXPORT int glXQueryVersion(void* dpy, int* maj, int* min) {
 #define GLX_EXTS "GLX_ARB_get_proc_address GLX_ARB_create_context GLX_ARB_create_context_profile " \
     "GLX_EXT_create_context_es_profile GLX_EXT_create_context_es2_profile GLX_EXT_swap_control " \
     "GLX_SGI_swap_control GLX_MESA_swap_control GLX_EXT_visual_info GLX_ARB_multisample " \
-    "GLX_MESA_query_renderer GLX_EXT_buffer_age GLX_ARB_create_context_robustness GLX_SGI_video_sync"
+    "GLX_MESA_query_renderer GLX_EXT_buffer_age GLX_ARB_create_context_robustness GLX_SGI_video_sync " \
+    "GLX_OML_swap_method GLX_MESA_pixmap_colormap GLX_NV_delay_before_swap"
 
 static const char* glx_extensions(void) {
     return glx_tfp_enabled() ? GLX_EXTS " GLX_EXT_texture_from_pixmap" : GLX_EXTS;
@@ -2642,10 +2678,21 @@ GLX_EXPORT void glXDestroyPbuffer(void* dpy, glx_xid pb) { glXDestroyWindow(dpy,
 
 GLX_EXPORT glx_xid glXCreateGLXPixmap(void* d, void* v, unsigned long p) {
     if (!v) return 0;
+    void* ed = glx_display(d);
+    if (!ed) return 0;
+    glx_ensure_configs(ed);      /* the visual may come straight from Xlib */
     glx_xvi* vi = (glx_xvi*)v;
     void* cfg = glx_cfg_for_visual(vi->visualid, GLX_GLX_PIXMAP_BIT);
     if (!cfg) return 0;
     return glx_pixmap_create(d, cfg, p);
+}
+
+/* GLX_MESA_pixmap_colormap: the colormap only matters for color-index and
+ * grayscale visuals. All of our configs are TrueColor, so it is ignored. */
+GLX_EXPORT glx_xid glXCreateGLXPixmapMESA(void* d, void* v, unsigned long p,
+                                          unsigned long cmap) {
+    (void)cmap;
+    return glXCreateGLXPixmap(d, v, p);
 }
 
 GLX_EXPORT glx_xid glXCreatePixmap(void* d, void* c, unsigned long p, const int* a) {
@@ -3846,6 +3893,44 @@ GLX_EXPORT int glXWaitVideoSyncSGI(int divisor, int remainder, unsigned* count) 
 }
 
 
+/* ---------- GLX_NV_delay_before_swap (estimated) ----------
+ * There is no real vblank timestamp here. The swap period is assumed to start
+ * when the previous glXSwapBuffers on this window returned, and its length is
+ * swap_interval / refresh rate (same rate as GLX_SGI_video_sync).
+ * WSI cannot raise X errors, so invalid arguments just return False. */
+GLX_EXPORT int glXDelayBeforeSwapNV(void* dpy, glx_xid drawable, float seconds) {
+    (void)dpy;
+    if (!(seconds >= 0.0f)) return 0;                    /* negative or NaN */
+
+    int interval = 0;
+    double last = 0;
+    pthread_mutex_lock(&glx_mu);
+    for (int i = 0; i < 64; i++) if (glx_surfs[i].id == drawable) {
+        if (!glx_surfs[i].is_pix && !glx_surfs[i].is_pb) {
+            interval = glx_surfs[i].swap_interval;
+            last = glx_surfs[i].last_swap;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&glx_mu);
+    if (interval <= 0 || last <= 0) return 0;            /* unsynchronized or no reference */
+
+    pthread_once(&glx_vs_once, glx_vs_init);
+    double period = (double)interval / glx_vs_hz_v;
+    if (seconds > period) return 0;
+
+    double now = glx_mono_seconds();
+    double next = last + ((double)(long long)((now - last) / period) + 1.0) * period;
+    double wake = next - seconds;
+    if (wake <= now) return 0;                           /* too late: do not skip a period */
+
+    struct timespec ts;
+    ts.tv_sec  = (time_t)wake;
+    ts.tv_nsec = (long)((wake - (double)ts.tv_sec) * 1e9);
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+    return 1;
+}
+
 /* ---------- glXGetProcAddress ---------- */
 GLX_EXPORT void* glXGetProcAddress(const unsigned char* name);
 #define GPA(n) { #n, (void*)n }
@@ -3892,9 +3977,9 @@ static void* glx_gpa(const char* name) {
         GPA(glXQueryServerString), GPA(glXGetClientString), GPA(glXGetConfig),
         GPA(glXGetFBConfigs), GPA(glXChooseFBConfig), GPA(glXGetFBConfigAttrib),
         GPA(glXGetVisualFromFBConfig), GPA(glXCreateWindow), GPA(glXDestroyWindow),
-        GPA(glXCreatePbuffer), GPA(glXDestroyPbuffer), GPA(glXCreateGLXPixmap),
+        GPA(glXCreatePbuffer), GPA(glXDestroyPbuffer), GPA(glXCreateGLXPixmap), GPA(glXCreateGLXPixmapMESA),
       GPA(glXBindTexImageEXT), GPA(glXReleaseTexImageEXT),
-      GPA(glXGetVideoSyncSGI), GPA(glXWaitVideoSyncSGI),
+      GPA(glXGetVideoSyncSGI), GPA(glXWaitVideoSyncSGI), GPA(glXDelayBeforeSwapNV),
         GPA(glXCreatePixmap), GPA(glXDestroyGLXPixmap), GPA(glXDestroyPixmap),
         GPA(glXQueryDrawable), GPA(glXQueryContext), GPA(glXSelectEvent), GPA(glXGetSelectedEvent),
         GPA(glXSwapIntervalEXT), GPA(glXSwapIntervalMESA), GPA(glXGetSwapIntervalMESA), GPA(glXSwapIntervalSGI), GPA(glXGetScreenDriver), GPA(glXGetDriverConfig),

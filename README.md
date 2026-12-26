@@ -652,6 +652,21 @@ the reported version up to GL 4.6.
   reports 0. Querying a drawable that is not current leaves the age at 0
   instead of raising `GLXBadDrawable`, because WSI cannot inject X protocol
   errors from these void entry points.
+- `GLX_NV_delay_before_swap` is estimated, not tied to a real vblank. The swap
+  period starts when the previous `glXSwapBuffers` on the window returned and
+  lasts `swap_interval / refresh rate` (override with `GLX_REFRESH_HZ`).
+  `glXDelayBeforeSwapNV` returns False without waiting before the first swap,
+  with swap interval 0, for non-window drawables, and for invalid arguments (no
+  X errors are raised).
+- `GLX_MESA_pixmap_colormap`: `glXCreateGLXPixmapMESA` behaves like
+  `glXCreateGLXPixmap`. The colormap is ignored because only TrueColor visuals
+  are supported; `PseudoColor`, `StaticColor`, `GrayScale` and `StaticGray`
+  visuals are rejected.
+- `GLX_OML_swap_method`: every GLXFBConfig reports `GLX_SWAP_METHOD_OML` as
+  `GLX_SWAP_UNDEFINED_OML`, because EGL does not guarantee exchange or copy
+  semantics for the back buffer. `glXChooseFBConfig` matches the attribute
+  exactly: `GLX_SWAP_EXCHANGE_OML` and `GLX_SWAP_COPY_OML` return no configs,
+  while `GLX_SWAP_UNDEFINED_OML` and `GLX_DONT_CARE` do not filter.
 - `GLX_EXT_swap_control` is per-drawable: its interval is stored per GLX
   window/surface and applied when that drawable is made current or swapped.
   `GLX_MAX_SWAP_INTERVAL_EXT` is 1; larger intervals are clamped to 1.

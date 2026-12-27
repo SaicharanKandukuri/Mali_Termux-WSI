@@ -84,7 +84,7 @@ DRM_DIR    := API/drm
 DRM_SRC    := $(wildcard $(DRM_DIR)/Scripts/*.c)
 DRM_OUT    := $(BUILD)/libdrm.so.2
 DRM_SINK_OUT := $(BUILD)/libdrm_ahb_log.so
-DRM_CFLAGS := -D_GNU_SOURCE -I$(PREFIX)/include -I$(PREFIX)/include/libdrm
+DRM_CFLAGS := -D_GNU_SOURCE -I$(PREFIX)/include -I$(PREFIX)/include/libdrm -lnativedisplay -lnativewindow
 
 # ---- DRI (VA-API) ----
 DRI_DIR    := API/dri
@@ -313,7 +313,7 @@ $(GBM_OUT): $(GBM_SRC)
 
 $(DRM_OUT): $(DRM_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(DRM_CFLAGS) -shared -Wl,-soname,libdrm.so.2 $^ -o $@ $(LDFLAGS) -ldl -lnativewindow
+	$(CC) $(CFLAGS) $(DRM_CFLAGS) -shared -Wl,-soname,libdrm.so.2 $^ -o $@ $(LDFLAGS) -ldl 
 	cp $(DRM_OUT) $(BUILD)/libdrm.so
 $(DRM_SINK_OUT): API/drm/Sinks/libdrm_ahb_log.c
 	@mkdir -p $(BUILD)

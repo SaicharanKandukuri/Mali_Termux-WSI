@@ -1,6 +1,7 @@
 // libdrm_ahb.c : kernel-less libdrm, buffers are backed by AHardwareBuffer
 //
-// Env: DRM_AHB_MODE=1080x2400@60 (default)
+// Env: DRM_AHB_MODE=WxH@R overrides detection (order: DRM_AHB_MODE, Android panel, X11, 1080x2400@60)
+//      DRM_AHB_ANDROID=0 skips the Android panel detection
 //      DRM_AHB_DRIVER=ahb (default driver name)
 //      DRM_AHB_OUTPUTS=3 (number of virtual outputs: CRTC+encoder+connector+primary plane each, 1..8)
 //      DRM_AHB_MODE=1920x1080@60,1280x720@60,...  (one entry per output; missing entries repeat the last one)
@@ -219,6 +220,45 @@ static int detect_x_mode(unsigned* w, unsigned* h, unsigned* r) {
     return 1;
 }
 
+/* real panel size + refresh from libnativedisplay (internal C++ API, mangled names).
+ * Overrides the X11 values; on any failure they are left untouched. DRM_AHB_ANDROID=0 disables it. */
+static int detect_android_mode(unsigned* w, unsigned* h, unsigned* r) {
+    const char* e = getenv("DRM_AHB_ANDROID");
+    if (e && !strcmp(e, "0")) return 0;
+    void* lib = dlopen("libnativedisplay.so", RTLD_NOW | RTLD_LOCAL);   /* kept loaded */
+    if (!lib) return 0;
+    int (*acquire)(void***) =
+        dlsym(lib, "_ZN7android32ADisplay_acquirePhysicalDisplaysEPPPNS_8ADisplayE");
+    void (*release)(void**) =
+        dlsym(lib, "_ZN7android16ADisplay_releaseEPPNS_8ADisplayE");
+    int (*current)(void*, void**) =
+        dlsym(lib, "_ZN7android25ADisplay_getCurrentConfigEPNS_8ADisplayEPPNS_14ADisplayConfigE");
+    int32_t (*width)(void*) =
+        dlsym(lib, "_ZN7android23ADisplayConfig_getWidthEPNS_14ADisplayConfigE");
+    int32_t (*height)(void*) =
+        dlsym(lib, "_ZN7android24ADisplayConfig_getHeightEPNS_14ADisplayConfigE");
+    float (*fps)(void*) =
+        dlsym(lib, "_ZN7android21ADisplayConfig_getFpsEPNS_14ADisplayConfigE");
+    if (!acquire || !release || !current || !width || !height || !fps) return 0;
+
+    void** d = NULL;
+    int n = acquire(&d);
+    if (n <= 0 || !d) return 0;
+    int ok = 0;
+    void* cfg = NULL;
+    if (current(d[0], &cfg) == 0 && cfg) {        /* display 0 = first physical display */
+        int32_t W = width(cfg), H = height(cfg);
+        float R = fps(cfg);
+        if (W > 0 && H > 0) {
+            *w = (unsigned)W; *h = (unsigned)H;
+            if (R >= 1.0f) *r = (unsigned)(R + 0.5f);
+            ok = 1;
+        }
+    }
+    release(d);
+    return ok;
+}
+
 static void make_mode(drmModeModeInfo* m, unsigned w, unsigned h, unsigned r) {
     memset(m, 0, sizeof *m);
     m->hdisplay = w; m->hsync_start = w + 16; m->hsync_end = w + 32; m->htotal = w + 48;
@@ -234,7 +274,11 @@ static void mode_init(void) {
     pthread_mutex_lock(&mode_mu);
     if (!mode_ok) {
         unsigned w = 1080, h = 2400, r = 60;
-        detect_x_mode(&w, &h, &r);                      /* automatic */
+        const char* src = "default";                    /* Android first, X11 only if it fails */
+        if (detect_android_mode(&w, &h, &r))  src = "libnativedisplay.so";
+        else if (detect_x_mode(&w, &h, &r))   src = "libX11.so.6 (Hz: libXrandr.so.2 or default 60)";
+        if (getenv("DRM_AHB_DEBUG"))
+            fprintf(stderr, "[drm-ahb] detected %ux%u@%u from %s\n", w, h, r, src);
         unsigned mw[MAX_PIPE], mh[MAX_PIPE], mr[MAX_PIPE];
         unsigned cw = w, ch = h, cr = r; int k = 0;
         const char* e = getenv("DRM_AHB_MODE");          /* manual override: WxH@R[,WxH@R...] */
@@ -248,6 +292,8 @@ static void mode_init(void) {
                 p = c + 1;
             }
         }
+        if (k && getenv("DRM_AHB_DEBUG"))
+            fprintf(stderr, "[drm-ahb] DRM_AHB_MODE=%s overrides detected mode\n", e);
         for (; k < MAX_PIPE; k++) { mw[k] = cw; mh[k] = ch; mr[k] = cr; }
         int n = 3;
         const char* eo = getenv("DRM_AHB_OUTPUTS");

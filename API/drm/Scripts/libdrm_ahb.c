@@ -1683,6 +1683,20 @@ static int fake_stat(const char* p, struct stat* st) {
     return 0;
 }
 
+/* For VK_EXT_physical_device_drm: same major/minor that fake_stat() reports.
+ * type: DRM_NODE_PRIMARY (0) or DRM_NODE_RENDER (2). Returns 0 if the node is absent. */
+int drm_ahb_node_ids(int type, int64_t* maj, int64_t* min) {
+    char nm[64];
+    struct stat st;
+    int render = type == DRM_NODE_RENDER;
+    if (!node_for(render ? "renderD" : "card", render ? "renderD128" : "card0", nm, sizeof nm))
+        return 0;
+    fake_stat(nm, &st);
+    *maj = major(st.st_rdev);
+    *min = minor(st.st_rdev);
+    return 1;
+}
+
 int stat(const char* p, struct stat* st) {
     REAL(int, stat, (const char*, struct stat*));
     if (is_drm_path(p)) return fake_stat(p, st);

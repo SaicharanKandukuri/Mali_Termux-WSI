@@ -2458,6 +2458,19 @@ static void VKAPI_CALL wsi_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer c, const V
 static void VKAPI_CALL wsi_CmdEndDebugUtilsLabelEXT(VkCommandBuffer c) { (void)c; }
 static void VKAPI_CALL wsi_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer c, const VkDebugUtilsLabelEXT* l) { (void)c; (void)l; }
 
+/* VK_EXT_physical_device_drm, backed by the fake nodes of libdrm_ahb */
+typedef int (*wsi_drm_ids_fn)(int, int64_t*, int64_t*);
+static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
+    static int tried;
+    static wsi_drm_ids_fn fn;
+    if (tried) return fn;
+    void* h = shim_dlopen("libdrm.so.2", RTLD_NOW);
+    if (!h) h = shim_dlopen("libdrm.so", RTLD_NOW);
+    if (h) fn = (wsi_drm_ids_fn)shim_dlsym(h, "drm_ahb_node_ids");
+    tried = 1;
+    return fn;
+}
+
 static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_surface_maintenance1", 1 },
     { "VK_EXT_surface_maintenance1", 1 },
@@ -2540,7 +2553,17 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
     VkExtensionProperties* rl = malloc((nr + 1) * sizeof *rl);
     if (!rl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = real(pd, NULL, &nr, rl);
-    if (!r) r = wsi_merge_exts(rl, nr, wsi_adv_dev, WSI_N(wsi_adv_dev), n, out);
+    if (!r) {
+        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 1];
+        size_t na = WSI_N(wsi_adv_dev);
+        memcpy(adv, wsi_adv_dev, sizeof wsi_adv_dev);
+        if (wsi_drm_ids_sym()) {
+            VkExtensionProperties drm = { VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+                                          VK_EXT_PHYSICAL_DEVICE_DRM_SPEC_VERSION };
+            adv[na++] = drm;
+        }
+        r = wsi_merge_exts(rl, nr, adv, na, n, out);
+    }
     free(rl);
     return r;
 }
@@ -2941,8 +2964,13 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
 
     const char* ext[160]; uint32_t ne = 0;
     for (uint32_t i = 0; i < ci->enabledExtensionCount && ne < 128; i++)
-        if (!wsi_is_adv(wsi_adv_dev, WSI_N(wsi_adv_dev), ci->ppEnabledExtensionNames[i]))
-            ext[ne++] = ci->ppEnabledExtensionNames[i];
+    {
+        const char* name = ci->ppEnabledExtensionNames[i];
+        if (wsi_is_adv(wsi_adv_dev, WSI_N(wsi_adv_dev), name)) continue;
+        if (!strcmp(name, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) &&
+            !wsi_is_adv(dx, nd, name)) continue;
+        ext[ne++] = name;
+    }
     for (size_t k = 0; k < WSI_N_DEV_EXTS && ne < 160; k++) {
         int have = 0, sup = 0;
         for (uint32_t i = 0; i < ne; i++) if (!strcmp(ext[i], wsi_dev_exts[k])) have = 1;
@@ -3105,6 +3133,26 @@ static VkResult VKAPI_CALL wsi_ReleaseSwapchainImagesKHR(VkDevice d,
     return VK_SUCCESS;
 }
 
+static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
+        VkPhysicalDeviceProperties2* p) {
+    PFN_vkGetPhysicalDeviceProperties2 real = (PFN_vkGetPhysicalDeviceProperties2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceProperties2");
+    if (!real) real = (PFN_vkGetPhysicalDeviceProperties2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceProperties2KHR");
+    if (!real) return;
+    real(pd, p);
+
+    wsi_drm_ids_fn ids = wsi_drm_ids_sym();
+    if (!ids) return;
+    for (VkBaseOutStructure* s = (VkBaseOutStructure*)p->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT) continue;
+        VkPhysicalDeviceDrmPropertiesEXT* d = (VkPhysicalDeviceDrmPropertiesEXT*)s;
+        d->primaryMajor = d->primaryMinor = d->renderMajor = d->renderMinor = 0;
+        d->hasPrimary = ids(0 /* DRM_NODE_PRIMARY */, &d->primaryMajor, &d->primaryMinor);
+        d->hasRender  = ids(2 /* DRM_NODE_RENDER */,  &d->renderMajor,  &d->renderMinor);
+    }
+}
+
 typedef struct { const char* n; PFN_vkVoidFunction f; } wsi_ov;
 
 #define OV(name, fn) { name, (PFN_vkVoidFunction)(fn) }
@@ -3156,6 +3204,8 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceSurfacePresentModesKHR",  wsi_GetPDSurfacePresentModesKHR),
     OV("vkGetPhysicalDeviceSurfaceCapabilities2KHR", wsi_GetPDSurfaceCapabilities2KHR),
     OV("vkGetPhysicalDeviceSurfaceFormats2KHR",      wsi_GetPDSurfaceFormats2KHR),
+    OV("vkGetPhysicalDeviceProperties2",    wsi_GetPhysicalDeviceProperties2),
+    OV("vkGetPhysicalDeviceProperties2KHR", wsi_GetPhysicalDeviceProperties2),
     OV("vkGetPhysicalDeviceFeatures2",    wsi_GetPhysicalDeviceFeatures2),
     OV("vkGetPhysicalDeviceFeatures2KHR", wsi_GetPhysicalDeviceFeatures2),
 #ifndef WSI_NO_BC

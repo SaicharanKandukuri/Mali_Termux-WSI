@@ -113,7 +113,8 @@ static int fmt_info(uint32_t f, uint32_t* hal, uint32_t* bpp) {
     case GBM_FORMAT_XBGR8888:    *hal = 2;    *bpp = 4; return 1;
     case GBM_FORMAT_BGR888:      *hal = 3;    *bpp = 3; return 1;
     case GBM_FORMAT_RGB565:      *hal = 4;    *bpp = 2; return 1;
-    case GBM_FORMAT_ABGR2101010: *hal = 0x2b; *bpp = 4; return 1;
+    case GBM_FORMAT_ABGR2101010:
+    case GBM_FORMAT_XBGR2101010: *hal = 0x2b; *bpp = 4; return 1;   /* R10G10B10A2, alpha ignored for X */
 #ifdef GBM_FORMAT_ABGR16161616F
     case GBM_FORMAT_ABGR16161616F: *hal = 0x16; *bpp = 8; return 1;
 #endif

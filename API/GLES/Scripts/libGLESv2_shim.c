@@ -254,6 +254,24 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #define glReadPixels          shim_tramp_glReadPixels
 #define glCompressedTexImage2D    shim_tramp_glCompressedTexImage2D
 #define glCompressedTexSubImage2D shim_tramp_glCompressedTexSubImage2D
+#undef glQueryCounterEXT
+#undef glGetQueryObjectuiv
+#undef glGetQueryObjectuivEXT
+#undef glGetQueryObjectivEXT
+#undef glGetQueryObjecti64vEXT
+#undef glGetQueryObjectui64vEXT
+#undef glDeleteQueries
+#undef glDeleteQueriesEXT
+#undef glGetInteger64v
+#define glQueryCounterEXT shim_tramp_glQueryCounterEXT
+#define glGetQueryObjectuiv shim_tramp_glGetQueryObjectuiv
+#define glGetQueryObjectuivEXT shim_tramp_glGetQueryObjectuivEXT
+#define glGetQueryObjectivEXT shim_tramp_glGetQueryObjectivEXT
+#define glGetQueryObjecti64vEXT shim_tramp_glGetQueryObjecti64vEXT
+#define glGetQueryObjectui64vEXT shim_tramp_glGetQueryObjectui64vEXT
+#define glDeleteQueries shim_tramp_glDeleteQueries
+#define glDeleteQueriesEXT shim_tramp_glDeleteQueriesEXT
+#define glGetInteger64v shim_tramp_glGetInteger64v
 #ifndef GLES_CM_SHIM
 #undef glCompileShader
 #undef glLinkProgram
@@ -350,6 +368,15 @@ HIDDEN void* gl_rp_missing(const char* n) {
 #undef X
 
 #ifndef GLX_SHIM_BUILD
+#undef glQueryCounterEXT
+#undef glGetQueryObjectuiv
+#undef glGetQueryObjectuivEXT
+#undef glGetQueryObjectivEXT
+#undef glGetQueryObjecti64vEXT
+#undef glGetQueryObjectui64vEXT
+#undef glDeleteQueries
+#undef glDeleteQueriesEXT
+#undef glGetInteger64v
 #undef glGetString
 #undef glGetStringi
 #undef glGetIntegerv
@@ -2039,6 +2066,8 @@ EXPORT const unsigned char* glGetStringi(unsigned name, unsigned idx) {
     return real_glGetStringi(name, idx);
 }
 
+#include "../Include/shim_timer.inc"
+
 EXPORT void glGetIntegerv(unsigned pname, int* v) {
     if (!real_glGetIntegerv) return;
     if (pname == 0x88FC /* MAX_DUAL_SOURCE_DRAW_BUFFERS */ && v && zf_blend_ok()) { *v = 1; return; }
@@ -2089,6 +2118,16 @@ EXPORT void* shim_gles_get_hook(const char* name) {
         { "glTexStorage3DEXT",     (void*)glTexStorage3D },
         { "glRenderbufferStorage", (void*)glRenderbufferStorage },
         { "glReadPixels",          (void*)glReadPixels },
+        { "glQueryCounterEXT", (void*)glQueryCounterEXT },
+        { "glGetQueryObjectuiv", (void*)glGetQueryObjectuiv },
+        { "glGetQueryObjectuivEXT", (void*)glGetQueryObjectuivEXT },
+        { "glGetQueryObjectivEXT", (void*)glGetQueryObjectivEXT },
+        { "glGetQueryObjecti64vEXT", (void*)glGetQueryObjecti64vEXT },
+        { "glGetQueryObjectui64vEXT", (void*)glGetQueryObjectui64vEXT },
+        { "glDeleteQueries", (void*)glDeleteQueries },
+        { "glDeleteQueriesEXT", (void*)glDeleteQueriesEXT },
+        { "glGetInteger64v", (void*)glGetInteger64v },
+        { "glGetInteger64vEXT",    (void*)glGetInteger64v },
         { "glTextureViewOES",      (void*)glTextureViewOES },
         { "glTextureViewEXT",      (void*)glTextureViewEXT },
     };

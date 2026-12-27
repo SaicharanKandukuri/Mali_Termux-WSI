@@ -3059,6 +3059,19 @@ EXPORT void* eglCreateImageKHR(void* d, void* c, unsigned t, void* b, const int*
         }
         unsigned (*ge)(void) = rsym("eglGetError");
         int ie = (!img && ge) ? (int)ge() : 0;
+        /* Mali may refuse XB30 while taking AB30 (same memory layout): retry as AB30.
+         * img_record() below keeps the caller's XB30. */
+        if (!img && f && fourcc == 0x30334258 /* XB30 */) {
+            int tmp[64], n = 0;
+            for (const int* p = a; p && p[0] != E_NONE && n < 62; p += 2) {
+                tmp[n++] = p[0];
+                tmp[n++] = p[0] == 0x3271 ? 0x30334241 /* AB30 */ : p[1];
+            }
+            tmp[n] = E_NONE;
+            img = f(d, c, t, b, tmp);
+            ie = (!img && ge) ? (int)ge() : 0;
+        }
+        if (!img && ie) SET_ERR(ie);    /* ge() consumed the driver's error */
         DBG("[shim] dma_buf image fourcc=0x%x fd=%d stride=%d mod=0x%llx -> %p (err=0x%x)\n",
             fourcc, fd, stride, mod, img, ie);
     }

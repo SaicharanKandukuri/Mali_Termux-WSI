@@ -212,7 +212,7 @@ D3D_DIR      := API/DirectX
 D3D_SRC      := $(D3D_DIR)/Scripts/d3dc_so.cpp
 MALI_GL_LIB  ?= /vendor/lib64/egl/libGLES_mali.so
 D3D_GEN_H    := $(D3D_DIR)/Include/d3dc_gl_calls.h
-D3D_DEPS     := $(wildcard $(D3D_DIR)/Include/*) $(wildcard $(GL_DIR)/Include/*) $(wildcard $(GL_EXT_DIR)/Include/*) API/EGL/Include/mali_sphal.h $(D3D_GEN_H)
+D3D_DEPS     := $(wildcard $(D3D_DIR)/Include/*) $(D3D_DIR)/Scripts/dxgi_so.inc $(wildcard $(GL_DIR)/Include/*) $(wildcard $(GL_EXT_DIR)/Include/*) API/EGL/Include/mali_sphal.h $(D3D_GEN_H)
 D3D_OUT      := $(BUILD)/libd3dc10.so
 D3D_TEST_SRC := $(D3D_DIR)/Tools/d3dtest.cpp
 D3D_TEST     := $(BIN)/d3dtest
@@ -227,12 +227,18 @@ INSTALL_DIR ?= $(PREFIX)/lib/mali-wsi
 SCRIPTS_DIR := Scripts
 MALI_LOAD   := $(SCRIPTS_DIR)/mali-load
 
-.PHONY: all d3d d3dtest vulkan bcshaders glu glut glfw gbm drm drm-sink dri gles gles1 egl gl cl vg vginfo vgtest protocols install clean
+.PHONY: all d3d d3dtest dxgitest vulkan bcshaders glu glut glfw gbm drm drm-sink dri gles gles1 egl gl cl vg vginfo vgtest protocols install clean
 
 all: vulkan gbm drm dri gles gles1 egl gl glu glut glfw cl vg vginfo vgtest protocols
 
 d3d:    $(D3D_OUT)
 d3dtest: $(D3D_TEST)
+dxgitest: $(BIN)/dxgitest
+
+$(BIN)/dxgitest: $(D3D_DIR)/Tools/dxgitest.cpp $(D3D_OUT) $(D3D_DIR)/Include/dxgi_so.h
+	@mkdir -p $(BIN)
+	$(CXX) $(CXXFLAGS) -std=c++17 -I$(D3D_DIR)/Include -I$(PREFIX)/include $< -o $@ \
+		$(LDFLAGS) -Wl,-rpath,'$$ORIGIN/../$(BUILD)' -ld3dc10 -L$(PREFIX)/lib -lX11
 vulkan: $(VK_OUT)
 glu:    $(GLU_OUT)
 glut:   $(GLUT_OUT)

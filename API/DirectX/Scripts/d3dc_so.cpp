@@ -402,3 +402,7 @@ D3DC_API void d3dc_query_end(d3dc_device h, d3dc_handle q) { if (h) dev(h)->Quer
 D3DC_API int d3dc_query_get_data(d3dc_device h, d3dc_handle q, void* data, uint32_t size, int flush) {
     return h ? dev(h)->QueryGetData(q, data, size, flush != 0) : -1;
 }
+
+D3DC_API void d3dc_destroy_view(d3dc_device h, d3dc_handle v) { if (h) dev(h)->DestroyView(v); }
+
+#include "dxgi_so.inc"

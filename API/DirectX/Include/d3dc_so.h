@@ -137,6 +137,8 @@ d3dc_handle d3dc_create_rtv(d3dc_device, d3dc_handle tex, uint32_t mip, uint32_t
 d3dc_handle d3dc_create_dsv(d3dc_device, d3dc_handle tex, uint32_t first_slice, uint32_t slice_count);
 d3dc_handle d3dc_create_sampler(d3dc_device, const d3dc_sampler_desc*);
 
+void        d3dc_destroy_view(d3dc_device, d3dc_handle view);          /* SRV / RTV / DSV; unbind it first */
+
 /* ---- shaders (DXBC) / input layout ---- */
 d3dc_handle d3dc_create_vertex_shader(d3dc_device, const void* dxbc, size_t size);
 d3dc_handle d3dc_create_pixel_shader(d3dc_device, const void* dxbc, size_t size);

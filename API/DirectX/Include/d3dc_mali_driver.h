@@ -214,7 +214,11 @@ inline bool createContext(Context& c, int minor, int pbW, int pbH) {
     const EGLint cfgAttr[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
     EGLConfig cfg = nullptr; EGLint n = 0;
-    if (!d.egl.ChooseConfig(c.dpy, cfgAttr, &cfg, 1, &n) || n < 1) { std::fprintf(stderr, "[d3dc] no ES3 pbuffer config\n"); return false; }
+    // Prefer a config that also does window surfaces (DXGI swap chain); fall back to pbuffer only.
+    const EGLint winAttr[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT | EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                               EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
+    if ((!d.egl.ChooseConfig(c.dpy, winAttr, &cfg, 1, &n) || n < 1) &&
+        (!d.egl.ChooseConfig(c.dpy, cfgAttr, &cfg, 1, &n) || n < 1)) { std::fprintf(stderr, "[d3dc] no ES3 pbuffer config\n"); return false; }
     const EGLint pbAttr[] = { EGL_WIDTH, pbW > 0 ? pbW : 1, EGL_HEIGHT, pbH > 0 ? pbH : 1, EGL_NONE };
     c.surf = d.egl.CreatePbufferSurface(c.dpy, cfg, pbAttr);
     if (c.surf == EGL_NO_SURFACE) { std::fprintf(stderr, "[d3dc] pbuffer failed 0x%X\n", d.egl.GetError()); return false; }

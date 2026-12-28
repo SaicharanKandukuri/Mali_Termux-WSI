@@ -1103,6 +1103,24 @@ public:
         return ok;
     }
 
+    bool HasViews(Handle tex) const {
+        for (const auto& v : views_) if (v.second.tex == tex) return true;
+        return false;
+    }
+    // Deletes a single-sample GPU texture (swap chain back buffers). dropViews: also forget its views.
+    void DestroyTexture2D(Handle h, bool dropViews) {
+        Texture2D* t = find(textures_, h);
+        if (!t) return;
+        if (dropViews)
+            for (auto it = views_.begin(); it != views_.end();) it = it->second.tex == h ? views_.erase(it) : std::next(it);
+        gl.DeleteTextures(1, &t->gl);
+        textures_.erase(h);
+        rtDirty_ = true;
+        pipeDirty_ = true;
+    }
+    // A view is only a description (no GL object).
+    void DestroyView(Handle h) { if (views_.erase(h)) { rtDirty_ = true; pipeDirty_ = true; } }
+
     // Needs a filterable + renderable format (not BCn, not depth).
     bool GenerateMips(Handle srv) {
         if (predicatedOut()) return true;

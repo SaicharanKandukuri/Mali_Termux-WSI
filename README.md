@@ -377,6 +377,32 @@ Emulation limits:
 - Graphics pipelines, MSAA and secondary command buffers with the emulated
   dynamic rendering are not covered by tests yet.
 
+### Emulated device features
+
+Each one is used only if the driver lacks the feature.
+
+| Feature | How | Switch |
+|---|---|---|
+| `fillModeNonSolid` | A generated geometry shader draws the edges or corners (`Extensions/Scripts/vk_fill_mode_non_solid.h`) | On by default, `VK_EMU_FILL=0` turns it off |
+| `logicOp` (partial) | Fixed-function blending (`Extensions/Scripts/vk_logicop.h`) | Off by default, `VK_EMU_LOGICOP=1` turns it on |
+
+`fillModeNonSolid` limits:
+
+- Pipelines with their own geometry or tessellation shader are drawn filled.
+- Face culling does not apply to the emulated lines and points.
+- Flat varyings may take another vertex's value.
+- `VK_EMU_FILL_DUMP=file` writes the last generated shader, for `spirv-val`.
+
+`logicOp` limits:
+
+- Supported on UNORM attachments: `CLEAR`, `AND`, `AND_REVERSE`, `COPY`,
+  `AND_INVERTED`, `NO_OP`, `XOR`, `OR`.
+- Exact only when source and destination channels are 0 or 1.
+- The other operations and integer formats are drawn as `COPY`, with a message.
+- Float and sRGB attachments ignore `logicOp`, as the Vulkan specification says.
+
+Neither emulation has been tested with a rendering test yet.
+
 ### Limitations
 
 - AArch64 only.

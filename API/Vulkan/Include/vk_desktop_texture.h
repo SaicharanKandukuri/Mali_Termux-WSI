@@ -1442,6 +1442,8 @@ void main() {
 } // namespace dt_detail
 
 // Full GLSL source (Vulkan, #version 450) of the encoder or decoder for a format.
+#include "vk_astc_glsl.h"
+
 inline std::string vkdt_glsl_source(DtFormat f, bool encoder) {
     static const char* names[] = { "FMT_BC1", "FMT_BC2", "FMT_BC3", "FMT_BC4", "FMT_BC5", "FMT_BC7",
                                    "FMT_BC6H_UF16", "FMT_BC6H_SF16" };
@@ -1463,6 +1465,23 @@ inline std::string vkdt_glsl_source(DtFormat f, bool encoder) {
     return std::string("#version 450\n") + defs + dt_detail::kCommon + tables + body;
 }
 
+// BC blocks -> ASTC 4x4 blocks in one pass: the BC decoder above fills dtTex[16]
+// instead of an image, then the ASTC encoder writes the block to an SSBO (binding 2).
+inline std::string vkdt_glsl_astc(DtFormat f) {
+    std::string src = vkdt_glsl_source(f, false);
+    const std::string common = dt_detail::kCommon;
+    const size_t at = src.find(common) + common.size();
+    src.insert(at, "\nvec4 dtTex[16];\n#undef dtStore\n"
+                   "#define dtStore(p, v) dtTex[((p).y & 3) * 4 + ((p).x & 3)] = (v)\n"
+                   "#define main dtDecode\n");
+    src += "\n#undef main\n"
+           "layout(std430, set = 0, binding = 2) writeonly buffer AstcBuffer { uint astc[]; };\n"
+           "#define ASTC_ITERS 3\n";
+    src += dtIsFloatFormat(f) ? dt_detail::kVkAstcHdr : dt_detail::kVkAstcLdr;
+    src += "\nvoid main() { dtDecode(); astcMain(); }\n";
+    return src;
+}
+
 #ifdef VKDT_DUMP_GLSL_MAIN
 // Writes <dir>/<name>_dec.comp and <dir>/<name>_enc.comp for every format.
 int main(int argc, char** argv) {
@@ -1477,6 +1496,15 @@ int main(int argc, char** argv) {
             std::fclose(fp);
             std::printf("%s\n", path.c_str());
         }
+    }
+    for (int f = 0; f < DT_FORMAT_COUNT; f++) {
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s/%s_astc.comp", dir, dtFormatName((DtFormat)f));
+        FILE* fp = std::fopen(path, "wb");
+        if (!fp) { std::fprintf(stderr, "cannot write %s\n", path); return 1; }
+        std::string src = vkdt_glsl_astc((DtFormat)f);
+        std::fwrite(src.data(), 1, src.size(), fp);
+        std::fclose(fp);
     }
     return 0;
 }
@@ -1522,10 +1550,22 @@ inline bool vkdt_to_dt(VkFormat f, DtFormat* out) {
     }
 }
 
+// ASTC transcoding, decided by the layer (vkdtc_set_caps) from the driver features.
+static int vkdt_astc_ldr = 0, vkdt_astc_hdr = 0;
+inline bool vkdt_uses_astc(DtFormat d) { return vkdt_astc_ldr && (!dtIsFloatFormat(d) || vkdt_astc_hdr); }
+inline bool vkdt_is_astc(VkFormat f) {
+    return f == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || f == VK_FORMAT_ASTC_4x4_SRGB_BLOCK ||
+           f == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT;
+}
+
 // Real format of the image created for an app BC image (UNDEFINED if unsupported).
 inline VkFormat vkdt_native_format(VkFormat f) {
     DtFormat d;
     if (!vkdt_to_dt(f, &d)) return VK_FORMAT_UNDEFINED;
+    if (vkdt_uses_astc(d)) {
+        if (dtIsFloatFormat(d)) return VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT;
+        return vkdt_is_srgb(f) ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+    }
     if (dtIsFloatFormat(d)) return VK_FORMAT_R16G16B16A16_SFLOAT;
     return vkdt_is_srgb(f) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 }
@@ -1533,6 +1573,7 @@ inline VkFormat vkdt_native_format(VkFormat f) {
 // View format used by the shaders for imageStore/imageLoad (sRGB images use a UNORM view).
 inline VkFormat vkdt_storage_format(VkFormat f) {
     VkFormat n = vkdt_native_format(f);
+    if (n == VK_FORMAT_ASTC_4x4_SRGB_BLOCK) return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     return n == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : n;
 }
 
@@ -1571,7 +1612,16 @@ struct VkdtImage {
     VkImageView       mipView[VKDT_MAX_MIPS];   // 2D_ARRAY storage views, created lazily
 };
 
+// Device-local buffer receiving ASTC blocks; owned by one command buffer.
+struct VkdtScratch {
+    VkdtScratch*   next;
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    VkDeviceSize   size, used;
+};
+
 struct VkdtCmdPools {
+    VkdtScratch*     scratch;
     VkdtCmdPools*    next;
     VkCommandBuffer  cmd;
     VkDescriptorPool* pools;
@@ -1592,7 +1642,9 @@ struct VkdtPC {
     X(CreateComputePipelines) X(DestroyPipeline) X(CreateImageView) X(DestroyImageView) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CmdBindPipeline) \
-    X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CmdPipelineBarrier)
+    X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CmdPipelineBarrier) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) \
+    X(FreeMemory) X(BindBufferMemory) X(CmdCopyBufferToImage)
 
 struct VkdtDevice {
     VkDevice dev;
@@ -1653,13 +1705,15 @@ inline VkResult vkdt_device_create(VkdtDevice** out, VkDevice dev, PFN_vkGetDevi
 #undef X
     if (!ok) { pthread_mutex_destroy(&d->lock); free(d); return VK_ERROR_INITIALIZATION_FAILED; }
 
-    VkDescriptorSetLayoutBinding b[2] = {};
+    VkDescriptorSetLayoutBinding b[3] = {};
+    b[2].binding = 2; b[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[2].descriptorCount = 1; b[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     b[1].descriptorCount = 1; b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutCreateInfo sl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    sl.bindingCount = 2; sl.pBindings = b;
+    sl.bindingCount = 3; sl.pBindings = b;
     VkResult r = d->CreateDescriptorSetLayout(dev, &sl, nullptr, &d->setLayout);
     if (r != VK_SUCCESS) { pthread_mutex_destroy(&d->lock); free(d); return r; }
 
@@ -1677,6 +1731,53 @@ inline VkResult vkdt_device_create(VkdtDevice** out, VkDevice dev, PFN_vkGetDevi
     return VK_SUCCESS;
 }
 
+inline void vkdt_scratch_free(VkdtDevice* d, VkdtCmdPools* p) {
+    while (p->scratch) {
+        VkdtScratch* s = p->scratch;
+        p->scratch = s->next;
+        d->DestroyBuffer(d->dev, s->buf, nullptr);
+        d->FreeMemory(d->dev, s->mem, nullptr);
+        free(s);
+    }
+}
+
+// Returns a range of `bytes` usable until the command buffer is reset or freed.
+inline bool vkdt_scratch_alloc(VkdtDevice* d, VkCommandBuffer cmd, VkDeviceSize bytes,
+                               VkBuffer* buf, VkDeviceSize* off) {
+    VkdtLock g(&d->lock);
+    VkdtCmdPools* p = vkdt_cmd_pools(d, cmd, true);
+    if (!p) return false;
+    const VkDeviceSize need = (bytes + 255) & ~VkDeviceSize(255);   // max SSBO offset alignment
+    VkdtScratch* s = p->scratch;
+    while (s && s->size - s->used < need) s = s->next;
+    if (!s) {
+        s = (VkdtScratch*)calloc(1, sizeof *s);
+        if (!s) return false;
+        s->size = need > (4u << 20) ? need : (4u << 20);
+        VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bi.size = s->size;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (d->CreateBuffer(d->dev, &bi, nullptr, &s->buf) != VK_SUCCESS) { free(s); return false; }
+        VkMemoryRequirements mr;
+        d->GetBufferMemoryRequirements(d->dev, s->buf, &mr);
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = (uint32_t)__builtin_ctz(mr.memoryTypeBits);   // first allowed type
+        if (d->AllocateMemory(d->dev, &ai, nullptr, &s->mem) != VK_SUCCESS ||
+            d->BindBufferMemory(d->dev, s->buf, s->mem, 0) != VK_SUCCESS) {
+            d->DestroyBuffer(d->dev, s->buf, nullptr);
+            if (s->mem) d->FreeMemory(d->dev, s->mem, nullptr);
+            free(s);
+            return false;
+        }
+        s->next = p->scratch;
+        p->scratch = s;
+    }
+    *buf = s->buf; *off = s->used;
+    s->used += need;
+    return true;
+}
+
 // The device must be idle.
 inline void vkdt_device_destroy(VkdtDevice* d) {
     if (!d) return;
@@ -1690,6 +1791,7 @@ inline void vkdt_device_destroy(VkdtDevice* d) {
         for (VkdtCmdPools* p = d->cmds[i]; p;) {
             VkdtCmdPools* n = p->next;
             for (uint32_t k = 0; k < p->count; k++) d->DestroyDescriptorPool(d->dev, p->pools[k], nullptr);
+            vkdt_scratch_free(d, p);
             free(p->pools); free(p); p = n;
         }
     }
@@ -1729,9 +1831,11 @@ inline VkResult vkdt_set_shader(VkdtDevice* d, DtFormat f, bool encoder, const u
 inline int vkdt_load_spirv_dir(VkdtDevice* d, const char* dir) {
     int loaded = 0;
     for (int f = 0; f < DT_FORMAT_COUNT; f++) {
-        for (int e = 0; e < 2; e++) {
+        const bool astc = vkdt_uses_astc((DtFormat)f);
+        for (int e = 0; e < (astc ? 1 : 2); e++) {   // ASTC images cannot be re-encoded to BC
             char path[1024];
-            std::snprintf(path, sizeof path, "%s/%s%s", dir, dtFormatName((DtFormat)f), e ? "_enc.spv" : "_dec.spv");
+            std::snprintf(path, sizeof path, "%s/%s%s", dir, dtFormatName((DtFormat)f),
+                          e ? "_enc.spv" : astc ? "_astc.spv" : "_dec.spv");
             FILE* fp = std::fopen(path, "rb");
             if (!fp) continue;
             std::fseek(fp, 0, SEEK_END);
@@ -1770,11 +1874,12 @@ inline bool vkdt_patch_image_ci(const VkImageCreateInfo* in, VkImageCreateInfo* 
     VkFormat n = vkdt_storage_format(in->format);   // image itself is always the UNORM/float format
     if (n == VK_FORMAT_UNDEFINED) return false;
     out->format = n;
-    out->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (!vkdt_is_astc(n)) out->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     out->flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
     // App views may use the SRGB variant (sampling decodes sRGB): that needs a mutable-format image.
     // The app's views are restricted to SAMPLED usage (see vkdt_patch_view_ci), so no EXTENDED_USAGE needed.
-    if (n == VK_FORMAT_R8G8B8A8_UNORM) out->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (n == VK_FORMAT_R8G8B8A8_UNORM || (n == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && vkdt_is_srgb(in->format)))
+        out->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     return true;
 }
 
@@ -1853,6 +1958,7 @@ inline void vkdt_cmd_reset(VkdtDevice* d, VkCommandBuffer cmd) {
     if (!p) return;
     for (uint32_t k = 0; k < p->count; k++) d->ResetDescriptorPool(d->dev, p->pools[k], 0);
     p->cur = 0; p->used = 0;
+    for (VkdtScratch* s = p->scratch; s; s = s->next) s->used = 0;
 }
 
 inline void vkdt_cmd_free(VkdtDevice* d, VkCommandBuffer cmd) {
@@ -1863,12 +1969,15 @@ inline void vkdt_cmd_free(VkdtDevice* d, VkCommandBuffer cmd) {
         VkdtCmdPools* p = *pp;
         *pp = p->next;
         for (uint32_t k = 0; k < p->count; k++) d->DestroyDescriptorPool(d->dev, p->pools[k], nullptr);
+        vkdt_scratch_free(d, p);
         free(p->pools); free(p);
         return;
     }
 }
 
-inline VkDescriptorSet vkdt_acquire_set(VkdtDevice* d, VkCommandBuffer cmd, VkBuffer buf, VkImageView view) {
+// view != null: decode/encode on an image; otherwise `out` receives ASTC blocks.
+inline VkDescriptorSet vkdt_acquire_set(VkdtDevice* d, VkCommandBuffer cmd, VkBuffer buf, VkImageView view,
+                                        const VkDescriptorBufferInfo* out = nullptr) {
     VkDescriptorSet set = VK_NULL_HANDLE;
     {
         VkdtLock g(&d->lock);
@@ -1878,7 +1987,7 @@ inline VkDescriptorSet vkdt_acquire_set(VkdtDevice* d, VkCommandBuffer cmd, VkBu
             if (cp->count != 0) { cp->cur++; cp->used = 0; }
             if (cp->cur >= cp->count) {
                 VkDescriptorPoolSize ps[2] = {
-                    { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VKDT_SETS_PER_POOL },
+                    { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * VKDT_SETS_PER_POOL },
                     { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VKDT_SETS_PER_POOL } };
                 VkDescriptorPoolCreateInfo pi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
                 pi.maxSets = VKDT_SETS_PER_POOL; pi.poolSizeCount = 2; pi.pPoolSizes = ps;
@@ -1905,6 +2014,10 @@ inline VkDescriptorSet vkdt_acquire_set(VkdtDevice* d, VkCommandBuffer cmd, VkBu
     w[0].descriptorCount = 1; w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[0].pBufferInfo = &bi;
     w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[1].dstSet = set; w[1].dstBinding = 1;
     w[1].descriptorCount = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[1].pImageInfo = &ii;
+    if (out) {
+        w[1].dstBinding = 2; w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[1].pImageInfo = nullptr; w[1].pBufferInfo = out;
+    }
     d->UpdateDescriptorSets(d->dev, 2, w, 0, nullptr);
     return set;
 }
@@ -1935,6 +2048,60 @@ inline VkImageView vkdt_mip_view(VkdtDevice* d, VkImage image, uint32_t mip) {
 
 inline uint32_t vkdt_cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
+// BC buffer -> compute -> ASTC blocks in scratch -> vkCmdCopyBufferToImage.
+// The image stays in the app's layout, so no image barriers are needed.
+inline void vkdt_run_astc(VkdtDevice* d, VkCommandBuffer cmd, const VkdtImage& im, VkImage image,
+                          VkImageLayout layout, VkBuffer src, uint32_t n, const VkBufferImageCopy* regions) {
+    VkMemoryBarrier in = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    in.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    in.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &in, 0, nullptr, 0, nullptr);
+    d->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipe[im.dt][0]);
+
+    for (uint32_t i = 0; i < n; i++) {
+        const VkBufferImageCopy& r = regions[i];
+        const uint32_t mip = r.imageSubresource.mipLevel, layers = r.imageSubresource.layerCount;
+        uint32_t mw = im.extent.width  >> mip; if (!mw) mw = 1;
+        uint32_t mh = im.extent.height >> mip; if (!mh) mh = 1;
+        const uint32_t ox = uint32_t(r.imageOffset.x), oy = uint32_t(r.imageOffset.y);
+        if (ox >= mw || oy >= mh) continue;
+        const uint32_t rowTexels = r.bufferRowLength   ? r.bufferRowLength   : r.imageExtent.width;
+        const uint32_t imgTexels = r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height;
+        VkdtPC pc;
+        pc.offX = 0; pc.offY = 0;
+        pc.w = r.imageExtent.width  < mw - ox ? r.imageExtent.width  : mw - ox;
+        pc.h = r.imageExtent.height < mh - oy ? r.imageExtent.height : mh - oy;
+        pc.bufOffsetWords = uint32_t(r.bufferOffset / 4);
+        pc.blocksPerRow   = vkdt_cdiv(rowTexels, 4);
+        pc.blocksPerLayer = pc.blocksPerRow * vkdt_cdiv(imgTexels, 4);
+        pc.baseLayer      = 0;
+        const uint32_t nx = vkdt_cdiv(pc.w, 4), ny = vkdt_cdiv(pc.h, 4);
+
+        VkDescriptorBufferInfo out = { VK_NULL_HANDLE, 0, VkDeviceSize(nx) * ny * layers * 16 };
+        if (!vkdt_scratch_alloc(d, cmd, out.range, &out.buffer, &out.offset)) {
+            std::fprintf(stderr, "[vkdt] ASTC scratch allocation failed\n"); continue;
+        }
+        VkDescriptorSet set = vkdt_acquire_set(d, cmd, src, VK_NULL_HANDLE, &out);
+        if (!set) { std::fprintf(stderr, "[vkdt] descriptor allocation failed\n"); continue; }
+        d->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipeLayout, 0, 1, &set, 0, nullptr);
+        d->CmdPushConstants(cmd, d->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        d->CmdDispatch(cmd, vkdt_cdiv(nx, 8), vkdt_cdiv(ny, 8), layers);
+
+        VkBufferMemoryBarrier bb = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+        bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = out.buffer; bb.offset = out.offset; bb.size = out.range;
+        d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, nullptr, 1, &bb, 0, nullptr);
+        VkBufferImageCopy c = r;
+        c.bufferOffset = out.offset; c.bufferRowLength = 0; c.bufferImageHeight = 0;
+        c.imageExtent.width = pc.w; c.imageExtent.height = pc.h;
+        d->CmdCopyBufferToImage(cmd, out.buffer, image, layout, 1, &c);
+    }
+}
+
 // encoder = false: buffer(BC blocks) -> image.  encoder = true: image -> buffer(BC blocks).
 // Returns false if `image` is not an emulated BC image (caller must pass the call to the driver).
 inline bool vkdt_run(VkdtDevice* d, VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
@@ -1949,6 +2116,11 @@ inline bool vkdt_run(VkdtDevice* d, VkCommandBuffer cmd, VkImage image, VkImageL
     VkPipeline pipe = d->pipe[im.dt][encoder ? 1 : 0];
     if (!pipe) {
         std::fprintf(stderr, "[vkdt] no %s shader loaded for %s\n", encoder ? "encoder" : "decoder", dtFormatName(im.dt));
+        return true;
+    }
+
+    if (!encoder && vkdt_uses_astc(im.dt)) {
+        vkdt_run_astc(d, cmd, im, image, layout, buffer, n, regions);
         return true;
     }
 
@@ -2094,6 +2266,23 @@ int      vkdtc_is_bc(VkFormat f)          { return vkdt_is_bc(f) ? 1 : 0; }
 VkFormat vkdtc_native_format(VkFormat f)  { return vkdt_native_format(f); }
 VkFormat vkdtc_storage_format(VkFormat f) { return vkdt_storage_format(f); }
 void     vkdtc_patch_features(VkPhysicalDeviceFeatures* f) { vkdt_patch_features(f); }
+int      vkdtc_is_astc(VkFormat f)         { return vkdt_is_astc(f) ? 1 : 0; }
+int      vkdtc_astc_ldr(void)              { return vkdt_astc_ldr; }
+int      vkdtc_astc_hdr(void)              { return vkdt_astc_hdr; }
+
+// Driver ASTC support. VKDT_ASTC=0 or a missing *_astc.spv keeps the RGBA8/RGBA16F path.
+void vkdtc_set_caps(int ldr, int hdr) {
+    const char* e = std::getenv("VKDT_ASTC");
+    if (e && *e == '0') ldr = 0;
+    for (int f = 0; ldr && f < DT_FORMAT_COUNT; f++) {
+        char p[1024];
+        std::snprintf(p, sizeof p, "%s/%s_astc.spv", vkdtc_shader_dir(), dtFormatName((DtFormat)f));
+        FILE* fp = std::fopen(p, "rb");
+        if (fp) std::fclose(fp); else ldr = 0;
+    }
+    vkdt_astc_ldr = ldr;
+    vkdt_astc_hdr = ldr && hdr;
+}
 void     vkdtc_patch_format_props(VkFormat f, VkFormatProperties* p) { vkdt_patch_format_props(f, p); }
 
 VkResult vkdtc_device_create(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa) {

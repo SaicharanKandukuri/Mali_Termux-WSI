@@ -2523,6 +2523,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 
 #include "../Extensions/Scripts/vk_synchronization2.h"
 #include "../Extensions/Scripts/vk_dynamic_rendering.h"
+#include "../Extensions/Scripts/vk_clip_distance.h"
 #include "../Extensions/Scripts/vk_fill_mode_non_solid.h"
 #include "../Extensions/Scripts/vk_logicop.h"
 
@@ -2789,6 +2790,30 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_bc_gdpa(VkDevice d, const char* n) {
 }
 
 /* ---- instance level ---- */
+#ifndef WSI_NO_BC
+/* tell the BC emulation which ASTC profiles the driver has */
+static void wsi_bc_caps(VkPhysicalDevice pd) {
+    static VkPhysicalDevice seen;
+    if (seen == pd) return;
+    PFN_vkGetPhysicalDeviceFeatures get = (PFN_vkGetPhysicalDeviceFeatures)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
+    PFN_vkGetPhysicalDeviceFeatures2 get2 = (PFN_vkGetPhysicalDeviceFeatures2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2");
+    if (!get2) get2 = (PFN_vkGetPhysicalDeviceFeatures2)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2KHR");
+    VkPhysicalDeviceFeatures f = {0};
+    if (get) get(pd, &f);
+    VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT h = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT };
+    VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h };
+    if (get2) get2(pd, &f2);
+    vkdtc_set_caps(f.textureCompressionASTC_LDR, h.textureCompressionASTC_HDR);
+    seen = pd;
+}
+#else
+#define wsi_bc_caps(pd) ((void)(pd))
+#endif
+
 static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* f) {
     PFN_vkGetPhysicalDeviceFeatures real = (PFN_vkGetPhysicalDeviceFeatures)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
@@ -2796,10 +2821,12 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhys
     if (vkdtc_available()) vkdtc_patch_features(f);
     if (wsi_fm_can(pd)) f->fillModeNonSolid = VK_TRUE;
     if (wsi_lo_can(pd)) f->logicOp = VK_TRUE;
+    if (wsi_cd_can(pd)) f->shaderClipDistance = VK_TRUE;
 }
 
 static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat fmt,
         VkFormatProperties* p) {
+    wsi_bc_caps(pd);
     PFN_vkGetPhysicalDeviceFormatProperties real = (PFN_vkGetPhysicalDeviceFormatProperties)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties");
     if (real) real(pd, fmt, p); else memset(p, 0, sizeof *p);
@@ -2808,6 +2835,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd
 
 static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat fmt,
         VkFormatProperties2* p) {
+    wsi_bc_caps(pd);
     PFN_vkGetPhysicalDeviceFormatProperties2 real = (PFN_vkGetPhysicalDeviceFormatProperties2)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFormatProperties2");
     if (!real) real = (PFN_vkGetPhysicalDeviceFormatProperties2)
@@ -2819,6 +2847,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice p
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat fmt,
         VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
         VkImageFormatProperties* props) {
+    wsi_bc_caps(pd);
     PFN_vkGetPhysicalDeviceImageFormatProperties real = (PFN_vkGetPhysicalDeviceImageFormatProperties)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties");
     if (!real) return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -2829,15 +2858,16 @@ static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties(VkPhysical
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         fmt = st;
-        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!vkdtc_is_astc(st)) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
-        if (st == VK_FORMAT_R8G8B8A8_UNORM) flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (st == VK_FORMAT_R8G8B8A8_UNORM || st == VK_FORMAT_ASTC_4x4_UNORM_BLOCK) flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
     return real(pd, fmt, type, tiling, usage, flags, props);
 }
 
 static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd,
         const VkPhysicalDeviceImageFormatInfo2* in, VkImageFormatProperties2* out) {
+    wsi_bc_caps(pd);
     PFN_vkGetPhysicalDeviceImageFormatProperties2 real = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceImageFormatProperties2");
     if (!real) real = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
@@ -2851,9 +2881,9 @@ static VkResult VKAPI_CALL wsi_GetPhysicalDeviceImageFormatProperties2(VkPhysica
         }
         VkPhysicalDeviceImageFormatInfo2 c = *in;
         c.format = st;
-        c.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!vkdtc_is_astc(st)) c.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         c.flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
-        if (st == VK_FORMAT_R8G8B8A8_UNORM) c.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (st == VK_FORMAT_R8G8B8A8_UNORM || st == VK_FORMAT_ASTC_4x4_UNORM_BLOCK) c.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         return real(pd, &c, out);
     }
     return real(pd, in, out);
@@ -3052,6 +3082,14 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         for (uint32_t j = 0; j < nd; j++) if (!strcmp(dx[j].extensionName, wsi_dev_exts[k])) sup = 1;
         if (!have && sup) ext[ne++] = wsi_dev_exts[k];
     }
+    wsi_bc_caps(pd);
+#ifndef WSI_NO_BC
+    if (vkdtc_astc_hdr() && ne < 160 && wsi_is_adv(dx, nd, "VK_EXT_texture_compression_astc_hdr")) {
+        int have = 0;
+        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ext[i], "VK_EXT_texture_compression_astc_hdr")) have = 1;
+        if (!have) ext[ne++] = "VK_EXT_texture_compression_astc_hdr";
+    }
+#endif
     free(dx);
 
     VkDeviceCreateInfo c2 = *ci;
@@ -3121,6 +3159,50 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
             }
         }
     }
+
+    /* emulated shaderClipDistance: wsi_clamp_features above already hides it from the driver */
+    {
+        int want = ci->pEnabledFeatures && ci->pEnabledFeatures->shaderClipDistance;
+        for (const VkBaseInStructure* p = (const void*)ci->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+                ((const VkPhysicalDeviceFeatures2*)p)->features.shaderClipDistance) want = 1;
+        if (want && wsi_cd_can(pd)) wsi_cd_on = 1;
+    }
+
+#ifndef WSI_NO_BC
+    /* BC -> ASTC: the device needs the ASTC features even if the app never asked for them.
+     * Bits are set in the app's own pNext structs where they exist. */
+    VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT astc_hdr = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT };
+    if (vkdtc_available() && vkdtc_astc_ldr()) {
+        int has_f2 = 0, has_hdr = 0;
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)c2.pNext; p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                ((VkPhysicalDeviceFeatures2*)p)->features.textureCompressionASTC_LDR = VK_TRUE;
+                has_f2 = 1;
+            } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+                if (vkdtc_astc_hdr())
+                    ((VkPhysicalDeviceVulkan13Features*)p)->textureCompressionASTC_HDR = VK_TRUE;
+                has_hdr = 1;
+            } else if (p->sType == astc_hdr.sType) {
+                if (vkdtc_astc_hdr())
+                    ((VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT*)p)->textureCompressionASTC_HDR = VK_TRUE;
+                has_hdr = 1;
+            }
+        }
+        if (!has_f2) {
+            if (c2.pEnabledFeatures) { if (c2.pEnabledFeatures != &f1) f1 = *c2.pEnabledFeatures; }
+            else memset(&f1, 0, sizeof f1);
+            f1.textureCompressionASTC_LDR = VK_TRUE;
+            c2.pEnabledFeatures = &f1;
+        }
+        if (vkdtc_astc_hdr() && !has_hdr) {
+            astc_hdr.textureCompressionASTC_HDR = VK_TRUE;
+            astc_hdr.pNext = (void*)c2.pNext;
+            c2.pNext = &astc_hdr;
+        }
+    }
+#endif
 
     if (!g_nly) {
         PFN_vkCreateDevice real = (PFN_vkCreateDevice)g_real_gipa(g_c->inst, "vkCreateDevice");
@@ -3218,6 +3300,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
     if (wsi_fm_can(pd)) f->features.fillModeNonSolid = VK_TRUE;
     if (wsi_lo_can(pd)) f->features.logicOp = VK_TRUE;
+    if (wsi_cd_can(pd)) f->features.shaderClipDistance = VK_TRUE;
     if (wsi_dr_probe(pd))
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR)
@@ -3269,6 +3352,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceProperties2KHR");
     if (!real) return;
     real(pd, p);
+    wsi_cd_limits(pd, &p->properties.limits);
 
     wsi_drm_ids_fn ids = wsi_drm_ids_sym();
     if (!ids) return;
@@ -3279,6 +3363,15 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
         d->hasPrimary = ids(0 /* DRM_NODE_PRIMARY */, &d->primaryMajor, &d->primaryMinor);
         d->hasRender  = ids(2 /* DRM_NODE_RENDER */,  &d->renderMajor,  &d->renderMinor);
     }
+}
+
+static void VKAPI_CALL wsi_GetPhysicalDeviceProperties(VkPhysicalDevice pd,
+        VkPhysicalDeviceProperties* p) {
+    PFN_vkGetPhysicalDeviceProperties real = (PFN_vkGetPhysicalDeviceProperties)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceProperties");
+    if (!real) return;
+    real(pd, p);
+    wsi_cd_limits(pd, &p->limits);
 }
 
 typedef struct { const char* n; PFN_vkVoidFunction f; } wsi_ov;
@@ -3339,6 +3432,7 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceSurfacePresentModesKHR",  wsi_GetPDSurfacePresentModesKHR),
     OV("vkGetPhysicalDeviceSurfaceCapabilities2KHR", wsi_GetPDSurfaceCapabilities2KHR),
     OV("vkGetPhysicalDeviceSurfaceFormats2KHR",      wsi_GetPDSurfaceFormats2KHR),
+    OV("vkGetPhysicalDeviceProperties",     wsi_GetPhysicalDeviceProperties),
     OV("vkGetPhysicalDeviceProperties2",    wsi_GetPhysicalDeviceProperties2),
     OV("vkGetPhysicalDeviceProperties2KHR", wsi_GetPhysicalDeviceProperties2),
     OV("vkGetPhysicalDeviceFeatures2",    wsi_GetPhysicalDeviceFeatures2),
@@ -3428,6 +3522,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gipa(VkInstance i, const char* n) 
     if (!n) return NULL;
     PFN_vkVoidFunction f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
+    if (!f) f = wsi_cd_lookup(n);
     if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     if (!f) f = wsi_s2_lookup(n);
@@ -3446,6 +3541,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
 
     PFN_vkVoidFunction f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
+    if (!f) f = wsi_cd_lookup(n);
     if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     if (!f) f = wsi_s2_lookup(n);
@@ -3484,6 +3580,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
 
     PFN_vkVoidFunction own = wsi_lo_lookup(n);
     if (!own) own = wsi_fm_lookup(n);
+    if (!own) own = wsi_cd_lookup(n);
     if (!own) own = wsi_dr_lookup(n);
     if (!own) own = wsi_bc_lookup(n);   /* before layers: BC hooks sit above the layer chain */
     if (!own) own = wsi_s2_lookup(n);
@@ -3499,6 +3596,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
     { PFN_vkVoidFunction b = wsi_lo_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_fm_lookup(n); if (b) return b; }
+    { PFN_vkVoidFunction b = wsi_cd_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_dr_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_bc_lookup(n); if (b) return b; }   /* BC hooks sit above the layers */
     { PFN_vkVoidFunction b = wsi_s2_lookup(n); if (b) return b; }

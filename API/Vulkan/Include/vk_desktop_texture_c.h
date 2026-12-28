@@ -15,6 +15,10 @@ int      vkdtc_available(void);
 
 /* format helpers / query patches */
 int      vkdtc_is_bc(VkFormat f);
+int      vkdtc_is_astc(VkFormat f);
+int      vkdtc_astc_ldr(void);
+int      vkdtc_astc_hdr(void);
+void     vkdtc_set_caps(int astc_ldr, int astc_hdr);   /* call before any format query */
 VkFormat vkdtc_native_format(VkFormat f);    /* format of an app VIEW (SRGB kept); UNDEFINED if unsupported */
 VkFormat vkdtc_storage_format(VkFormat f);   /* format of the IMAGE (UNORM / RGBA16F); UNDEFINED if unsupported */
 void     vkdtc_patch_features(VkPhysicalDeviceFeatures* f);

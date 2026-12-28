@@ -31,14 +31,14 @@ VK_LIBS := -lxcb -lxcb-dri3 -lxcb-present -ldl -lpthread -lxcb-shm -lwayland-cli
 # BCn texture emulation (compute shaders): C++ part linked into libvulkan.so
 VK_BC_SRC    := $(VK_DIR)/Scripts/vkdt_impl.cpp
 VK_BC_OBJ    := $(BUILD)/vk/vkdt_impl.o
-VK_BC_HDRS   := $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_desktop_texture_c.h
+VK_BC_HDRS   := $(VK_DIR)/Include/vk_astc_glsl.h $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_desktop_texture_c.h
 VK_BC_DIR    ?= $(abspath $(VK_DIR)/bc_shaders)
 VK_BC_DEFS   := -DVKDT_DEFAULT_SHADER_DIR='"$(VK_BC_DIR)"'
 VK_CXXFLAGS  := -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti -I$(VK_DIR)/Include -Wno-unused-function
 GLSLC        ?= glslc
 VK_BC_NAMES  := bc1 bc2 bc3 bc4 bc5 bc7 bc6h_uf16 bc6h_sf16
 VK_BC_GLSL   := $(BUILD)/bc_glsl
-VK_BC_SPV    := $(foreach n,$(VK_BC_NAMES),$(VK_BC_DIR)/$(n)_dec.spv $(VK_BC_DIR)/$(n)_enc.spv)
+VK_BC_SPV    := $(foreach n,$(VK_BC_NAMES),$(VK_BC_DIR)/$(n)_dec.spv $(VK_BC_DIR)/$(n)_enc.spv $(VK_BC_DIR)/$(n)_astc.spv)
 
 ifeq ($(XLIB),1)
 VK_FLAGS += -DWSI_XLIB
@@ -273,7 +273,7 @@ $(VK_OUT): $(VK_SRC) $(VK_DEPS) $(VK_WL_SRC) $(VK_WL_HDR) $(VK_BC_OBJ)
 	@ls $(VK_BC_DIR)/*_dec.spv >/dev/null 2>&1 || \
 		echo "note: BCn emulation stays off until the shaders exist: make bcshaders"
 
-$(BUILD)/vkdt_dump: $(VK_DIR)/Include/vk_desktop_texture.h
+$(BUILD)/vkdt_dump: $(VK_DIR)/Include/vk_desktop_texture.h $(VK_DIR)/Include/vk_astc_glsl.h
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -std=c++17 -Wno-pragma-once-outside-header -DVKDT_GLSL_ONLY -DVKDT_DUMP_GLSL_MAIN \
 		-x c++ $< -o $@ $(LDFLAGS)

@@ -23,6 +23,7 @@ static int wsi_lo_can(VkPhysicalDevice pd) {
 }
 static PFN_vkVoidFunction lo_next(const char* n) {
     PFN_vkVoidFunction f = wsi_fm_lookup(n);
+    if (!f) f = wsi_cd_lookup(n);
     if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     return f ? f : g_real_gipa(g_c->inst, n);

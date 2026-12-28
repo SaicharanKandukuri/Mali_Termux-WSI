@@ -25,7 +25,8 @@ static int wsi_fm_can(VkPhysicalDevice pd) {
 
 /* next in line: dynamic rendering hook, BC hook, driver */
 static PFN_vkVoidFunction fm_next(const char* n) {
-    PFN_vkVoidFunction f = wsi_dr_lookup(n);
+    PFN_vkVoidFunction f = wsi_cd_lookup(n);
+    if (!f) f = wsi_dr_lookup(n);
     if (!f) f = wsi_bc_lookup(n);
     return f ? f : g_real_gipa(g_c->inst, n);
 }

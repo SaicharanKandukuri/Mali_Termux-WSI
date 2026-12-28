@@ -2416,6 +2416,56 @@ static VkResult VKAPI_CALL wsi_CreateDisplayPlaneSurfaceKHR(VkInstance i,
     return VK_SUCCESS;
 }
 
+/* ---- VK_KHR_get_display_properties2 ---- */
+static VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayProperties2KHR(VkPhysicalDevice pd,
+        uint32_t* n, VkDisplayProperties2KHR* p) {
+    return wsi_GetPhysicalDeviceDisplayPropertiesKHR(pd, n, p ? &p->displayProperties : NULL);
+}
+static VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayPlaneProperties2KHR(VkPhysicalDevice pd,
+        uint32_t* n, VkDisplayPlaneProperties2KHR* p) {
+    return wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(pd, n, p ? &p->displayPlaneProperties : NULL);
+}
+static VkResult VKAPI_CALL wsi_GetDisplayModeProperties2KHR(VkPhysicalDevice pd, VkDisplayKHR d,
+        uint32_t* n, VkDisplayModeProperties2KHR* p) {
+    return wsi_GetDisplayModePropertiesKHR(pd, d, n, p ? &p->displayModeProperties : NULL);
+}
+static VkResult VKAPI_CALL wsi_GetDisplayPlaneCapabilities2KHR(VkPhysicalDevice pd,
+        const VkDisplayPlaneInfo2KHR* info, VkDisplayPlaneCapabilities2KHR* c) {
+    return wsi_GetDisplayPlaneCapabilitiesKHR(pd, info->mode, info->planeIndex, &c->capabilities);
+}
+
+/* ---- VK_EXT_acquire_drm_display / VK_EXT_direct_mode_display ----
+ * There is one emulated VkDisplayKHR; it maps to the first DRM connector. */
+static uint32_t wsi_drm_connector(int fd) {
+    static uint32_t (*fn)(int);
+    if (!fn) {
+        void* h = shim_dlopen("libdrm.so.2", RTLD_NOW);
+        if (!h) h = shim_dlopen("libdrm.so", RTLD_NOW);
+        if (h) fn = (uint32_t (*)(int))shim_dlsym(h, "drm_ahb_first_connector");
+    }
+    return fn ? fn(fd) : 0;
+}
+static VkResult VKAPI_CALL wsi_GetDrmDisplayEXT(VkPhysicalDevice pd, int32_t fd,
+        uint32_t connector, VkDisplayKHR* d) {
+    (void)pd;
+    if (!connector || connector != wsi_drm_connector(fd)) {
+        *d = VK_NULL_HANDLE;
+        return VK_ERROR_UNKNOWN;
+    }
+    *d = WSI_DISPLAY_HANDLE;
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL wsi_AcquireDrmDisplayEXT(VkPhysicalDevice pd, int32_t fd,
+        VkDisplayKHR d) {
+    (void)pd;
+    if (d != WSI_DISPLAY_HANDLE || !wsi_drm_connector(fd)) return VK_ERROR_INITIALIZATION_FAILED;
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL wsi_ReleaseDisplayEXT(VkPhysicalDevice pd, VkDisplayKHR d) {
+    (void)pd; (void)d;
+    return VK_SUCCESS;
+}
+
 static VkResult VKAPI_CALL wsi_CreateDebugReportCallbackEXT(VkInstance i,
         const VkDebugReportCallbackCreateInfoEXT* ci, const VkAllocationCallbacks* a,
         VkDebugReportCallbackEXT* out) {
@@ -2472,6 +2522,9 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 }
 
 static const VkExtensionProperties wsi_adv_inst[] = {
+    { "VK_KHR_get_display_properties2", 1 },
+    { "VK_EXT_direct_mode_display", 1 },
+    { "VK_EXT_acquire_drm_display", 1 },
     { "VK_KHR_surface_maintenance1", 1 },
     { "VK_EXT_surface_maintenance1", 1 },
     { "VK_KHR_surface", 25 }, { "VK_KHR_xcb_surface", 6 },
@@ -3174,6 +3227,13 @@ static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetPhysicalDeviceToolPropertiesEXT",       wsi_GetPhysicalDeviceToolPropertiesEXT),
     OV("vkGetPhysicalDeviceToolProperties",          wsi_GetPhysicalDeviceToolPropertiesEXT),
     OV("vkGetPhysicalDevicePresentRectanglesKHR",    wsi_GetPhysicalDevicePresentRectanglesKHR),
+    OV("vkGetPhysicalDeviceDisplayProperties2KHR",      wsi_GetPhysicalDeviceDisplayProperties2KHR),
+    OV("vkGetPhysicalDeviceDisplayPlaneProperties2KHR", wsi_GetPhysicalDeviceDisplayPlaneProperties2KHR),
+    OV("vkGetDisplayModeProperties2KHR",                wsi_GetDisplayModeProperties2KHR),
+    OV("vkGetDisplayPlaneCapabilities2KHR",             wsi_GetDisplayPlaneCapabilities2KHR),
+    OV("vkGetDrmDisplayEXT",                            wsi_GetDrmDisplayEXT),
+    OV("vkAcquireDrmDisplayEXT",                        wsi_AcquireDrmDisplayEXT),
+    OV("vkReleaseDisplayEXT",                           wsi_ReleaseDisplayEXT),
     OV("vkCreateDisplayModeKHR",                        wsi_CreateDisplayModeKHR),
     OV("vkCreateDisplayPlaneSurfaceKHR",                wsi_CreateDisplayPlaneSurfaceKHR),
     OV("vkGetPhysicalDeviceDisplayPropertiesKHR",       wsi_GetPhysicalDeviceDisplayPropertiesKHR),

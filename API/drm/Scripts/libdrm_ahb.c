@@ -1697,6 +1697,15 @@ int drm_ahb_node_ids(int type, int64_t* maj, int64_t* min) {
     return 1;
 }
 
+/* For VK_EXT_acquire_drm_display: first connector visible on this fd, 0 if fd is not KMS. */
+uint32_t drm_ahb_first_connector(int fd) {
+    drmModeResPtr r = drmModeGetResources(fd);
+    if (!r) return 0;
+    uint32_t id = r->count_connectors > 0 ? r->connectors[0] : 0;
+    drmModeFreeResources(r);
+    return id;
+}
+
 int stat(const char* p, struct stat* st) {
     REAL(int, stat, (const char*, struct stat*));
     if (is_drm_path(p)) return fake_stat(p, st);

@@ -2521,6 +2521,9 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
     return fn;
 }
 
+#include "../Extensions/Scripts/vk_synchronization2.h"
+#include "../Extensions/Scripts/vk_dynamic_rendering.h"
+
 static const VkExtensionProperties wsi_adv_inst[] = {
     { "VK_KHR_get_display_properties2", 1 },
     { "VK_EXT_direct_mode_display", 1 },
@@ -2607,13 +2610,21 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
     if (!rl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = real(pd, NULL, &nr, rl);
     if (!r) {
-        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 1];
+        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 3];
         size_t na = WSI_N(wsi_adv_dev);
         memcpy(adv, wsi_adv_dev, sizeof wsi_adv_dev);
         if (wsi_drm_ids_sym()) {
             VkExtensionProperties drm = { VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
                                           VK_EXT_PHYSICAL_DEVICE_DRM_SPEC_VERSION };
             adv[na++] = drm;
+        }
+        if (wsi_s2_probe(pd)) {
+            VkExtensionProperties s2 = { "VK_KHR_synchronization2", 1 };
+            adv[na++] = s2;
+        }
+        if (wsi_dr_probe(pd)) {
+            VkExtensionProperties dr = { "VK_KHR_dynamic_rendering", 1 };
+            adv[na++] = dr;
         }
         r = wsi_merge_exts(rl, nr, adv, na, n, out);
     }
@@ -3022,8 +3033,15 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (wsi_is_adv(wsi_adv_dev, WSI_N(wsi_adv_dev), name)) continue;
         if (!strcmp(name, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) &&
             !wsi_is_adv(dx, nd, name)) continue;
+        if (!strcmp(name, "VK_KHR_timeline_semaphore")) wsi_s2_timeline = 1;
+        if (!strcmp(name, "VK_KHR_synchronization2") && wsi_s2_probe(pd)) continue;
+        if (!strcmp(name, "VK_KHR_dynamic_rendering") && wsi_dr_probe(pd)) {
+            wsi_dr_on = 1;
+            continue;
+        }
         ext[ne++] = name;
     }
+    wsi_s2_probe(pd);
     for (size_t k = 0; k < WSI_N_DEV_EXTS && ne < 160; k++) {
         int have = 0, sup = 0;
         for (uint32_t i = 0; i < ne; i++) if (!strcmp(ext[i], wsi_dev_exts[k])) have = 1;
@@ -3151,6 +3169,14 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures2KHR");
     if (real) real(pd, f); else memset(&f->features, 0, sizeof f->features);
     if (vkdtc_available()) vkdtc_patch_features(&f->features);
+    if (wsi_dr_probe(pd))
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR)
+                ((VkPhysicalDeviceDynamicRenderingFeaturesKHR*)p)->dynamicRendering = VK_TRUE;
+    if (wsi_s2_probe(pd))
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR)
+                ((VkPhysicalDeviceSynchronization2FeaturesKHR*)p)->synchronization2 = VK_TRUE;
     for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
             ((VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*)p)->swapchainMaintenance1 = VK_TRUE;
@@ -3351,7 +3377,9 @@ static PFN_vkVoidFunction wsi_bc_lookup(const char* n) { (void)n; return NULL; }
 
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gipa(VkInstance i, const char* n) {
     if (!n) return NULL;
-    PFN_vkVoidFunction f = wsi_bc_lookup(n);
+    PFN_vkVoidFunction f = wsi_dr_lookup(n);
+    if (!f) f = wsi_bc_lookup(n);
+    if (!f) f = wsi_s2_lookup(n);
     if (!f) f = wsi_lookup(wsi_inst_ov, n);
     if (!f) f = wsi_lookup(wsi_dev_ov, n);
     return f ? f : g_real_gipa(i, n);
@@ -3365,7 +3393,9 @@ static int wsi_has_suffix(const char* n, const char* suf) {
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
 
-    PFN_vkVoidFunction f = wsi_bc_lookup(n);
+    PFN_vkVoidFunction f = wsi_dr_lookup(n);
+    if (!f) f = wsi_bc_lookup(n);
+    if (!f) f = wsi_s2_lookup(n);
     if (f) return f;
     f = wsi_lookup(wsi_dev_ov, n);
     if (f) return f;
@@ -3399,7 +3429,9 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     if (!strcmp(n, "vkCreateInstance"))      return (PFN_vkVoidFunction)wsi_CreateInstance;
     if (!strcmp(n, "vkCreateDevice"))        return (PFN_vkVoidFunction)wsi_CreateDevice;
 
-    PFN_vkVoidFunction own = wsi_bc_lookup(n);   /* before layers: BC hooks sit above the layer chain */
+    PFN_vkVoidFunction own = wsi_dr_lookup(n);
+    if (!own) own = wsi_bc_lookup(n);   /* before layers: BC hooks sit above the layer chain */
+    if (!own) own = wsi_s2_lookup(n);
     if (own) return own;
     own = wsi_lookup(wsi_inst_ov, n);
     if (own) return own;
@@ -3410,7 +3442,9 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
 
 static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
+    { PFN_vkVoidFunction b = wsi_dr_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_bc_lookup(n); if (b) return b; }   /* BC hooks sit above the layers */
+    { PFN_vkVoidFunction b = wsi_s2_lookup(n); if (b) return b; }
     if (g_nly && d && g_ly[0].gdpa) { PFN_vkVoidFunction f = g_ly[0].gdpa(d, n); if (f) return f; }
     return wsi_core_gdpa(d, n);
 }

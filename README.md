@@ -354,6 +354,29 @@ Wayland ones).
 `VK_LAYER_PATH` and chained using the loader-layer interface, with the
 driver as the last link.
 
+### Extensions added by the shim
+
+| Extension | Notes |
+|---|---|
+| `VK_EXT_physical_device_drm` | Reports the `libdrm` shim nodes (by default `card0` 226:0, `renderD128` 226:128). Listed only if that `libdrm.so` is found |
+| `VK_KHR_get_display_properties2` | `*2` queries for the emulated display |
+| `VK_EXT_direct_mode_display`, `VK_EXT_acquire_drm_display` | One `VkDisplayKHR`, mapped to the first DRM connector. Acquire does not take exclusive ownership |
+| `VK_KHR_synchronization2` | Emulated on Vulkan 1.1 if the driver lacks it (`Extensions/Scripts/vk_synchronization2.h`) |
+| `VK_KHR_dynamic_rendering` | Emulated with render passes and framebuffers if the driver lacks it (`Extensions/Scripts/vk_dynamic_rendering.h`) |
+
+Set `VK_EMU_SYNC2=0` or `VK_EMU_DYNRENDER=0` to turn an emulation off.
+
+Emulation limits:
+
+- `synchronization2`: `ATTACHMENT_OPTIMAL` and `READ_ONLY_OPTIMAL` are translated
+  in barriers and dynamic rendering attachments, not in render passes or
+  descriptors.
+- `dynamic_rendering`: no depth/stencil resolve; suspend/resume becomes
+  separate render passes.
+- Emulated functions call the driver directly, so Vulkan layers do not see them.
+- Graphics pipelines, MSAA and secondary command buffers with the emulated
+  dynamic rendering are not covered by tests yet.
+
 ### Limitations
 
 - AArch64 only.
@@ -1657,6 +1680,12 @@ GBM run on the Mali blob.
 - **DRM hooks:** if a shim `libdrm.so.2` is loaded, buffers are registered
   with it via `drm_ahb_register`/`drm_ahb_unregister`.
 
+### 10-bit formats
+
+`ABGR2101010` and `XBGR2101010` share one buffer layout (`R10G10B10A2`). If the
+driver refuses an `XB30` dma-buf image, EGL imports it as `AB30`, so the alpha
+bits are kept. The emulated KMS planes still list 8-bit formats only.
+
 ### Limitations
 
 - `gbm_bo_import` is not implemented.
@@ -1739,6 +1768,14 @@ and `libGLESv1_CM.so` are copy to it.
 - One context and one window per process.
 - The default framebuffer is emulated: its contents are the application's
   FBO, not a real window surface.
+
+### GPU timestamps (`GL_EXT_disjoint_timer_query`)
+
+On Mali-G52, `glGetInteger64v(GL_TIMESTAMP_EXT)` and `glQueryCounterEXT` use
+unrelated clocks. The GLES shim puts both on `CLOCK_MONOTONIC`: a timestamp
+query is a native fence, and its result is the kernel signal time of that fence.
+`GL_TIME_ELAPSED_EXT` stays native. `SHIM_TIMER=0` restores the driver
+behaviour. Desktop GL and GLX are not covered.
 
 ## EGL
 

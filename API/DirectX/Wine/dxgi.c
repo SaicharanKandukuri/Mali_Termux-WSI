@@ -125,3 +125,13 @@ HRESULT WINAPI CreateDXGIFactory1(REFIID id, void** out) {
     return hr;
 }
 HRESULT WINAPI CreateDXGIFactory(REFIID id, void** out) { return CreateDXGIFactory1(id, out); }
+
+/* ---- entry points that Wine's own d3d11.dll / d3d12.dll call ---- */
+/* Without an export, the call aborts the whole program. We have no D3D11, so say so. */
+HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory* factory, IDXGIAdapter* adapter, UINT flags,
+                                     const void* levels, UINT level_count, void** device) {
+    if (device) *device = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+HRESULT WINAPI DXGID3D10RegisterLayers(const void* layers, UINT count) { return S_OK; }
+HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID id, void** out) { return CreateDXGIFactory1(id, out); }

@@ -27,24 +27,28 @@ LIB64=$MINGW/aarch64-w64-mingw32/lib/libmingwex.a
 LIBEC=$MINGW/arm64ec-w64-mingw32/lib/libmingwex.a
 member "$LIB64" _load_config_used $O/loadcfg_a64.o
 member "$LIBEC" _load_config_used $O/loadcfg_ec.o
-member "$LIBEC" __chpe_metadata   $O/chpe_ec.o      # before winecrt0, which has its own copy
 
 # Wine's own libraries hold both halves (native and EC); Termux's aarch64 mingw libraries do not.
 W=$WINE/lib/wine/aarch64-windows
 $A64 -marm64x -shared -nostdlib -Wl,--entry=DllMainCRTStartup $O/bridge_a64.o $O/bridge_ec.o \
-    $O/loadcfg_a64.o $O/loadcfg_ec.o $O/chpe_ec.o -o $O/malibridge.dll \
+    $O/loadcfg_a64.o $O/loadcfg_ec.o -o $O/malibridge.dll \
     -Wl,--out-implib,$O/libmalibridge.a "$CRT0" "$W/libntdll.a" "$W/libkernel32.a" "$LIB64" "$LIBEC"
 llvm-readobj --coff-load-config $O/malibridge.dll | grep -q CHPEMetadata || { echo "malibridge.dll is not ARM64X"; exit 1; }
 "$WINE/bin/winebuild" --builtin $O/malibridge.dll
 cp $O/malibridge.dll $O/dll/aarch64-windows/
 
 $EC -shared -O2 -I$S $S/dxgi.c  $S/dxgi.def  -o $O/dxgi.dll  $O/libmalibridge.a -ldxguid -luuid
-$EC -shared -O2 -I$S $S/d3d10.c $S/d3d10.def -o $O/d3d10.dll $O/libmalibridge.a -ldxguid -luuid
+$EC -shared -O2 -I$S $S/d3d10.c $S/d3d10.def -o $O/d3d10.dll $O/libmalibridge.a -lgdi32 -ldxguid -luuid
+$EC -shared -O2 -I$S $S/d3d10_1.c $S/d3d10_1.def -o $O/d3d10_1.dll $O/libmalibridge.a -ldxguid -luuid
 
 # x86-64 test program
 llvm-dlltool -m i386:x86-64 -d $S/dxgi.def  -l $O/libdxgi_x64.a
 llvm-dlltool -m i386:x86-64 -d $S/d3d10.def -l $O/libd3d10_x64.a
 x86_64-w64-mingw32-clang -O2 $S/dxinfo.c -o $O/dxinfo.exe $O/libdxgi_x64.a $O/libd3d10_x64.a -ldxguid -luuid
+
+for t in tri cube texture states; do
+    x86_64-w64-mingw32-clang -O2 $S/$t.c -o $O/$t.exe $O/libd3d10_x64.a -lgdi32 -ldxguid -luuid
+done
 
 cat > $O/run.sh <<RUN
 #!/data/data/com.termux/files/usr/bin/bash
@@ -52,8 +56,8 @@ cat > $O/run.sh <<RUN
 export WINEPREFIX="\$HOME/.wine-mali"
 export WINEDLLPATH="$ROOT/$O/dll"
 [ -d "\$WINEPREFIX/drive_c" ] || wineboot
-cp -f "$ROOT/$O/"{dxgi,d3d10,malibridge}.dll "\$WINEPREFIX/drive_c/windows/system32/"
-export WINEDLLOVERRIDES="dxgi=n;d3d10=n;malibridge=b"
+cp -f "$ROOT/$O/"{dxgi,d3d10,d3d10_1,malibridge}.dll "\$WINEPREFIX/drive_c/windows/system32/"
+export WINEDLLOVERRIDES="dxgi=n;d3d10=n;d3d10_1=n;malibridge=b"
 exec wine "\${1:-$ROOT/$O/dxinfo.exe}"
 RUN
 chmod +x $O/run.sh

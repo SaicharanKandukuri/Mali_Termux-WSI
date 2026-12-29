@@ -33,6 +33,11 @@ void     vkdtc_patch_buffer_ci(VkBufferCreateInfo* ci);
 int      vkdtc_patch_image_ci(const VkImageCreateInfo* in, VkImageCreateInfo* out); /* 0 = unsupported format */
 void     vkdtc_track_image(VkImage img, const VkImageCreateInfo* orig);
 void     vkdtc_untrack_image(VkImage img);
+int      vkdtc_has_image(VkImage img);
+int      vkdtc_cpu_supported(VkImage img);
+int      vkdtc_cpu_decode_region(VkImage img, const VkBufferImageCopy* region,
+                                 const void* src, uint32_t src_row_texels, uint32_t src_image_texels,
+                                 void* dst, uint32_t dst_row_texels, uint32_t dst_layer_stride_bytes);
 int      vkdtc_patch_view_ci(const VkImageViewCreateInfo* in, VkImageViewCreateInfo* out,
                              VkImageViewUsageCreateInfo* usage);  /* 1 = emulated image, use *out */
 

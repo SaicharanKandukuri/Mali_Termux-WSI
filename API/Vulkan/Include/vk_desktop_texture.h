@@ -2113,6 +2113,7 @@ inline bool vkdt_run(VkdtDevice* d, VkCommandBuffer cmd, VkImage image, VkImageL
         if (!t) return false;
         im = *t;
     }
+    if (std::getenv("VKDT_SKIP_DECODE")) return true;
     VkPipeline pipe = d->pipe[im.dt][encoder ? 1 : 0];
     if (!pipe) {
         std::fprintf(stderr, "[vkdt] no %s shader loaded for %s\n", encoder ? "encoder" : "decoder", dtFormatName(im.dt));
@@ -2234,11 +2235,90 @@ inline bool vkdt_cmd_copy_image_to_buffer(VkdtDevice* d, VkCommandBuffer cmd, Vk
 #endif
 
 static VkdtDevice*      g_vkdt = nullptr;
+static volatile int     g_vkdt_refs = 0;
 static volatile int g_vkdt_cmds_used = 0;
 
 static const char* vkdtc_shader_dir() {
     const char* e = std::getenv("VKDT_SHADER_DIR");
     return (e && *e) ? e : VKDT_DEFAULT_SHADER_DIR;
+}
+
+static bool vkdtc_cpu_supported_dt(DtFormat dt) {
+    return dt == DT_BC1 || dt == DT_BC2 || dt == DT_BC3;
+}
+
+static uint8_t vkdtc_cpu_u8(float v) {
+    int i = int(v * 255.0f + 0.5f);
+    return uint8_t(i < 0 ? 0 : (i > 255 ? 255 : i));
+}
+
+static void vkdtc_cpu_unpack565(uint32_t c, float rgb[3]) {
+    rgb[0] = float((c >> 11) & 31u) / 31.0f;
+    rgb[1] = float((c >> 5) & 63u) / 63.0f;
+    rgb[2] = float(c & 31u) / 31.0f;
+}
+
+static uint8_t vkdtc_cpu_bc4_alpha(uint32_t w0, uint32_t w1, int px) {
+    uint32_t a0 = w0 & 255u, a1 = (w0 >> 8) & 255u;
+    uint32_t lo = (w0 >> 16) | (w1 << 16);
+    uint32_t hi = w1 >> 16;
+    int pos = 3 * px;
+    uint32_t idx;
+    if (pos + 3 <= 32) idx = (lo >> uint32_t(pos)) & 7u;
+    else if (pos >= 32) idx = (hi >> uint32_t(pos - 32)) & 7u;
+    else idx = ((lo >> 30u) | (hi << 2u)) & 7u;
+    float v;
+    if (idx == 0u) v = float(a0);
+    else if (idx == 1u) v = float(a1);
+    else if (a0 > a1) v = (float(8u - idx) * float(a0) + float(idx - 1u) * float(a1)) / 7.0f;
+    else if (idx == 6u) v = 0.0f;
+    else if (idx == 7u) v = 255.0f;
+    else v = (float(6u - idx) * float(a0) + float(idx - 1u) * float(a1)) / 5.0f;
+    return vkdtc_cpu_u8(v / 255.0f);
+}
+
+static void vkdtc_cpu_decode_block(DtFormat dt, const uint8_t* src, uint8_t out[16][4]) {
+    const uint8_t* color = src;
+    const uint8_t* alpha = nullptr;
+    if (dt == DT_BC1) color = src;
+    else if (dt == DT_BC2) alpha = src, color = src + 8;
+    else if (dt == DT_BC3) alpha = src, color = src + 8;
+
+    uint32_t c0 = uint32_t(color[0]) | (uint32_t(color[1]) << 8);
+    uint32_t c1 = uint32_t(color[2]) | (uint32_t(color[3]) << 8);
+    uint32_t cbits = uint32_t(color[4]) | (uint32_t(color[5]) << 8) |
+                     (uint32_t(color[6]) << 16) | (uint32_t(color[7]) << 24);
+    float p0[3], p1[3], pal[4][3];
+    vkdtc_cpu_unpack565(c0, p0);
+    vkdtc_cpu_unpack565(c1, p1);
+    for (int k = 0; k < 3; k++) {
+        pal[0][k] = p0[k];
+        pal[1][k] = p1[k];
+        if (dt != DT_BC1 || c0 > c1) {
+            pal[2][k] = (2.0f * p0[k] + p1[k]) / 3.0f;
+            pal[3][k] = (p0[k] + 2.0f * p1[k]) / 3.0f;
+        } else {
+            pal[2][k] = (p0[k] + p1[k]) * 0.5f;
+            pal[3][k] = 0.0f;
+        }
+    }
+    bool punch = (dt == DT_BC1 && c0 <= c1);
+    for (int px = 0; px < 16; px++) {
+        uint32_t code = (cbits >> uint32_t(2 * px)) & 3u;
+        for (int k = 0; k < 3; k++) out[px][k] = vkdtc_cpu_u8(pal[code][k]);
+        if (dt == DT_BC1) {
+            out[px][3] = (punch && code == 3u) ? 0u : 255u;
+        } else if (dt == DT_BC2) {
+            uint32_t aw = (px < 8) ? (uint32_t(alpha[0]) | (uint32_t(alpha[1]) << 8) | (uint32_t(alpha[2]) << 16) | (uint32_t(alpha[3]) << 24))
+                                   : (uint32_t(alpha[4]) | (uint32_t(alpha[5]) << 8) | (uint32_t(alpha[6]) << 16) | (uint32_t(alpha[7]) << 24));
+            uint32_t nib = (aw >> uint32_t(4 * (px & 7))) & 15u;
+            out[px][3] = uint8_t(nib * 17u);
+        } else {
+            uint32_t w0 = uint32_t(alpha[0]) | (uint32_t(alpha[1]) << 8) | (uint32_t(alpha[2]) << 16) | (uint32_t(alpha[3]) << 24);
+            uint32_t w1 = uint32_t(alpha[4]) | (uint32_t(alpha[5]) << 8) | (uint32_t(alpha[6]) << 16) | (uint32_t(alpha[7]) << 24);
+            out[px][3] = vkdtc_cpu_bc4_alpha(w0, w1, px);
+        }
+    }
 }
 
 extern "C" {
@@ -2288,17 +2368,22 @@ void     vkdtc_patch_format_props(VkFormat f, VkFormatProperties* p) { vkdt_patc
 
 VkResult vkdtc_device_create(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa) {
     if (!vkdtc_available()) return VK_ERROR_FEATURE_NOT_PRESENT;
-    g_vkdt = nullptr;   // a previous device (if any) is gone; its state is leaked on purpose
+    if (g_vkdt) {
+        g_vkdt_refs++;
+        return VK_SUCCESS;
+    }
     VkResult r = vkdt_device_create(&g_vkdt, dev, gdpa);
     if (r != VK_SUCCESS) { g_vkdt = nullptr; return r; }
     int n = vkdt_load_spirv_dir(g_vkdt, vkdtc_shader_dir());
     if (std::getenv("VULKAN_DEBUG"))
         std::fprintf(stderr, "[vkdt] BC emulation active, %d shaders loaded from %s\n", n, vkdtc_shader_dir());
+    g_vkdt_refs = 1;
     return VK_SUCCESS;
 }
 
 void vkdtc_device_destroy(void) {
-    if (g_vkdt) { vkdt_device_destroy(g_vkdt); g_vkdt = nullptr; }
+    if (g_vkdt_refs > 0) g_vkdt_refs--;
+    if (g_vkdt_refs <= 0 && g_vkdt) { vkdt_device_destroy(g_vkdt); g_vkdt = nullptr; g_vkdt_refs = 0; }
 }
 
 void vkdtc_patch_buffer_ci(VkBufferCreateInfo* ci) { vkdt_patch_buffer_ci(ci); }
@@ -2307,6 +2392,59 @@ int  vkdtc_patch_image_ci(const VkImageCreateInfo* in, VkImageCreateInfo* out) {
 }
 void vkdtc_track_image(VkImage img, const VkImageCreateInfo* orig) { if (g_vkdt) vkdt_track_image(g_vkdt, img, orig); }
 void vkdtc_untrack_image(VkImage img) { if (g_vkdt) vkdt_untrack_image(g_vkdt, img); }
+int vkdtc_has_image(VkImage img) {
+    if (!g_vkdt) return 0;
+    VkdtLock g(&g_vkdt->lock);
+    return vkdt_image_find(g_vkdt, vkdt_key(img)) != nullptr;
+}
+int vkdtc_cpu_supported(VkImage img) {
+    if (!g_vkdt) return 0;
+    VkdtLock g(&g_vkdt->lock);
+    const VkdtImage* t = vkdt_image_find(g_vkdt, vkdt_key(img));
+    return t && vkdtc_cpu_supported_dt(t->dt) ? 1 : 0;
+}
+int vkdtc_cpu_decode_region(VkImage img, const VkBufferImageCopy* reg, const void* src,
+        uint32_t src_row_texels, uint32_t src_image_texels, void* dst,
+        uint32_t dst_row_texels, uint32_t dst_layer_stride_bytes) {
+    if (!g_vkdt || !reg || !src || !dst) return 0;
+    VkdtImage im;
+    {
+        VkdtLock g(&g_vkdt->lock);
+        const VkdtImage* t = vkdt_image_find(g_vkdt, vkdt_key(img));
+        if (!t) return 0;
+        im = *t;
+    }
+    if (!vkdtc_cpu_supported_dt(im.dt)) return 0;
+    if (reg->imageExtent.depth != 1) return 0;
+    if ((reg->imageOffset.x & 3u) || (reg->imageOffset.y & 3u)) return 0;
+    uint32_t w = reg->imageExtent.width, h = reg->imageExtent.height;
+    uint32_t layers = reg->imageSubresource.layerCount;
+    if (!w || !h || !layers || !dst_row_texels) return 0;
+    uint32_t blockBytes = uint32_t(dtBlockBytes(im.dt));
+    uint32_t srcRowBlocks = (src_row_texels + 3u) / 4u;
+    uint32_t srcImgBlocks = (src_image_texels + 3u) / 4u;
+    size_t srcRowBytes = size_t(srcRowBlocks) * blockBytes;
+    size_t srcLayerBytes = srcRowBytes * srcImgBlocks;
+    for (uint32_t l = 0; l < layers; l++) {
+        const uint8_t* sl = static_cast<const uint8_t*>(src) + size_t(l) * srcLayerBytes;
+        uint8_t* dl = static_cast<uint8_t*>(dst) + size_t(l) * dst_layer_stride_bytes;
+        for (uint32_t by = 0; by < h; by += 4u) {
+            for (uint32_t bx = 0; bx < w; bx += 4u) {
+                const uint8_t* blk = sl + size_t(by / 4u) * srcRowBytes + size_t(bx / 4u) * blockBytes;
+                uint8_t pix[16][4];
+                vkdtc_cpu_decode_block(im.dt, blk, pix);
+                for (uint32_t py = 0; py < 4u && by + py < h; py++) {
+                    for (uint32_t px = 0; px < 4u && bx + px < w; px++) {
+                        uint8_t* d = dl + (size_t(by + py) * dst_row_texels + (bx + px)) * 4u;
+                        const uint8_t* s = pix[py * 4u + px];
+                        d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+                    }
+                }
+            }
+        }
+    }
+    return 1;
+}
 int  vkdtc_patch_view_ci(const VkImageViewCreateInfo* in, VkImageViewCreateInfo* out,
                          VkImageViewUsageCreateInfo* usage) {
     return (g_vkdt && vkdt_patch_view_ci(g_vkdt, in, out, usage)) ? 1 : 0;

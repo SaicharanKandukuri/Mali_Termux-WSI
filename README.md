@@ -374,6 +374,8 @@ driver as the last link.
 | `VK_EXT_direct_mode_display`, `VK_EXT_acquire_drm_display` | One `VkDisplayKHR`, mapped to the first DRM connector. Acquire does not take exclusive ownership |
 | `VK_KHR_synchronization2` | Emulated on Vulkan 1.1 if the driver lacks it (`Extensions/Scripts/vk_synchronization2.h`) |
 | `VK_KHR_dynamic_rendering` | Emulated with render passes and framebuffers if the driver lacks it (`Extensions/Scripts/vk_dynamic_rendering.h`) |
+| `VK_KHR_maintenance4` | Emulated if the driver lacks it (`Extensions/Scripts/vk_maintenance4.h`), `maxBufferSize` is reported as 1 GiB. Not tested yet; `VK_EMU_MAINT4=0` turns it off |
+| `VK_EXT_depth_clip_enable` | Advertised only, if the driver lacks it: depth clipping stays on even when the app disables it. `VK_EMU_DEPTHCLIP=0` turns it off |
 
 Set `VK_EMU_SYNC2=0` or `VK_EMU_DYNRENDER=0` to turn an emulation off.
 

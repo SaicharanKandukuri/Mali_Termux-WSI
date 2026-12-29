@@ -434,6 +434,7 @@ static void VKAPI_CALL wsi_dr_DestroyDevice(VkDevice d, const VkAllocationCallba
 }
 
 static PFN_vkVoidFunction wsi_dr_lookup(const char* n) {
+    { PFN_vkVoidFunction m = wsi_m4_lookup(n); if (m) return m; }
     if (!wsi_dr_on) return NULL;
 #define DR(f) if (!strcmp(n, "vk" #f)) return (PFN_vkVoidFunction)wsi_dr_##f
     DR(CreateImage); DR(DestroyImage); DR(CreateImageView); DR(DestroyImageView);

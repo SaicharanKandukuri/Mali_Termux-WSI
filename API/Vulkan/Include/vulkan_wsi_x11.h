@@ -2522,6 +2522,7 @@ static wsi_drm_ids_fn wsi_drm_ids_sym(void) {
 }
 
 #include "../Extensions/Scripts/vk_synchronization2.h"
+#include "../Extensions/Scripts/vk_maintenance4.h"
 #include "../Extensions/Scripts/vk_dynamic_rendering.h"
 #include "../Extensions/Scripts/vk_clip_distance.h"
 #include "../Extensions/Scripts/vk_fill_mode_non_solid.h"
@@ -2601,6 +2602,26 @@ static VkResult VKAPI_CALL wsi_EnumerateInstanceExtensionProperties(const char* 
     return r;
 }
 
+/* VK_EXT_depth_clip_enable for drivers without it (and without depthClamp). Advertise only:
+ * the driver ignores the unknown pNext structs, so depth clipping is ALWAYS on, also when the
+ * app asks to disable it. No shader or pipeline changes. VK_EMU_DEPTHCLIP=0 turns it off. */
+static int wsi_zc_can(VkPhysicalDevice pd) {
+    const char* off = getenv("VK_EMU_DEPTHCLIP");
+    if (off && off[0] == '0') return 0;
+    PFN_vkEnumerateDeviceExtensionProperties real = (PFN_vkEnumerateDeviceExtensionProperties)
+        g_real_gipa(g_c->inst, "vkEnumerateDeviceExtensionProperties");
+    uint32_t n = 0;
+    if (!real || real(pd, NULL, &n, NULL)) return 0;
+    VkExtensionProperties* x = malloc((n + 1) * sizeof *x);
+    if (!x) return 0;
+    int have = 0;
+    real(pd, NULL, &n, x);
+    for (uint32_t i = 0; i < n; i++)
+        if (!strcmp(x[i].extensionName, "VK_EXT_depth_clip_enable")) have = 1;
+    free(x);
+    return !have;
+}
+
 static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd,
         const char* layer, uint32_t* n, VkExtensionProperties* out) {
     PFN_vkEnumerateDeviceExtensionProperties real = (PFN_vkEnumerateDeviceExtensionProperties)
@@ -2613,7 +2634,7 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
     if (!rl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = real(pd, NULL, &nr, rl);
     if (!r) {
-        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 3];
+        VkExtensionProperties adv[WSI_N(wsi_adv_dev) + 5];
         size_t na = WSI_N(wsi_adv_dev);
         memcpy(adv, wsi_adv_dev, sizeof wsi_adv_dev);
         if (wsi_drm_ids_sym()) {
@@ -2628,6 +2649,14 @@ static VkResult VKAPI_CALL wsi_EnumerateDeviceExtensionProperties(VkPhysicalDevi
         if (wsi_dr_probe(pd)) {
             VkExtensionProperties dr = { "VK_KHR_dynamic_rendering", 1 };
             adv[na++] = dr;
+        }
+        if (wsi_zc_can(pd)) {
+            VkExtensionProperties zc = { "VK_EXT_depth_clip_enable", 1 };
+            adv[na++] = zc;
+        }
+        if (wsi_m4_can(pd)) {
+            VkExtensionProperties m4 = { "VK_KHR_maintenance4", 2 };
+            adv[na++] = m4;
         }
         r = wsi_merge_exts(rl, nr, adv, na, n, out);
     }
@@ -3068,6 +3097,14 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         if (!strcmp(name, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) &&
             !wsi_is_adv(dx, nd, name)) continue;
         if (!strcmp(name, "VK_KHR_timeline_semaphore")) wsi_s2_timeline = 1;
+        if (!strcmp(name, "VK_KHR_maintenance4") && wsi_m4_can(pd)) {
+            wsi_m4_on = 1;
+            continue;
+        }
+        if (!strcmp(name, "VK_EXT_depth_clip_enable") && wsi_zc_can(pd)) {
+            fprintf(stderr, "vulkan_warning:: VK_EXT_depth_clip_enable is faked: depth clipping stays on\n");
+            continue;
+        }
         if (!strcmp(name, "VK_KHR_synchronization2") && wsi_s2_probe(pd)) continue;
         if (!strcmp(name, "VK_KHR_dynamic_rendering") && wsi_dr_probe(pd)) {
             wsi_dr_on = 1;
@@ -3301,6 +3338,14 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
     if (wsi_fm_can(pd)) f->features.fillModeNonSolid = VK_TRUE;
     if (wsi_lo_can(pd)) f->features.logicOp = VK_TRUE;
     if (wsi_cd_can(pd)) f->features.shaderClipDistance = VK_TRUE;
+    if (wsi_zc_can(pd))
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT)
+                ((VkPhysicalDeviceDepthClipEnableFeaturesEXT*)p)->depthClipEnable = VK_TRUE;
+    if (wsi_m4_can(pd))
+        for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR)
+                ((VkPhysicalDeviceMaintenance4FeaturesKHR*)p)->maintenance4 = VK_TRUE;
     if (wsi_dr_probe(pd))
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR)
@@ -3353,6 +3398,10 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties2(VkPhysicalDevice pd,
     if (!real) return;
     real(pd, p);
     wsi_cd_limits(pd, &p->properties.limits);
+    if (wsi_m4_can(pd))
+        for (VkBaseOutStructure* q = (VkBaseOutStructure*)p->pNext; q; q = q->pNext)
+            if (q->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES_KHR)
+                ((VkPhysicalDeviceMaintenance4PropertiesKHR*)q)->maxBufferSize = 1u << 30;
 
     wsi_drm_ids_fn ids = wsi_drm_ids_sym();
     if (!ids) return;

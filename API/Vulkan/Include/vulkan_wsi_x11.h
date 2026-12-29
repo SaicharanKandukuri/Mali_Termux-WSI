@@ -163,6 +163,12 @@ static struct {
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAndroidHardwareBufferPropertiesANDROID;
 } w;
 
+static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile unsigned g_dbg_draw_cnt, g_dbg_drawi_cnt, g_dbg_bind_cnt, g_dbg_present_cnt;
+static unsigned long long g_dbg_last_pipe;
+static float g_dbg_vp[4]; static int g_dbg_sc[4];
+static int g_dbg_beginrp_cnt, g_dbg_vp_cnt, g_dbg_sc_cnt, g_dbg_ds_cnt, g_dbg_drawi_dbg_cnt;
+
 #ifndef _WIN32
 static struct {
     void*       (*create)(void);
@@ -322,6 +328,33 @@ static void wsi_hw_features(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* out) 
     PFN_vkGetPhysicalDeviceFeatures f = (PFN_vkGetPhysicalDeviceFeatures)
         g_real_gipa(g_c->inst, "vkGetPhysicalDeviceFeatures");
     if (f) f(pd, out);
+}
+
+static int wsi_d3d11_compat(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("WSI_D3D11_COMPAT") ? 1 : 0;
+    return v;
+}
+
+/* D3D11/DXVK requires several optional Vulkan features that Mali does not
+ * expose.  fillModeNonSolid, shaderClipDistance and dualSrcBlend are now
+ * advertised by their own emulation layers (clip/fill enabled by default,
+ * dualSrcBlend opt-in via VK_EMU_DUALSRC=1).  Only the remaining features
+ * D3D11 probing asks for are advertised here; wsi_clamp_features removes any
+ * unsupported ones before vkCreateDevice, and WSI_STRIP_CLIP strips emitted
+ * Clip/CullDistance variables when needed. */
+static void wsi_forge_d3d11_core_features(VkPhysicalDeviceFeatures* f) {
+    if (!wsi_d3d11_compat()) return;
+    f->shaderCullDistance = VK_TRUE;
+    f->multiViewport = VK_TRUE;
+}
+
+static void wsi_forge_d3d11_pnext_features(void* head) {
+    if (!wsi_d3d11_compat()) return;
+    for (VkBaseOutStructure* p = (VkBaseOutStructure*)head; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT)
+            ((VkPhysicalDeviceTransformFeedbackFeaturesEXT*)p)->geometryStreams = VK_TRUE;
+    }
 }
 
 static int wsi_clamp_features(VkPhysicalDeviceFeatures* req, const VkPhysicalDeviceFeatures* hw) {
@@ -748,7 +781,7 @@ static void wsi_display_release(wsi_swapchain* s);
 
 static void wsi_release(wsi_swapchain* s) {
     VkDevice d = s->dev;
-    w.DeviceWaitIdle(d);
+    pthread_mutex_lock(&g_queue_mutex); w.DeviceWaitIdle(d); pthread_mutex_unlock(&g_queue_mutex);
     if (s->surf && s->surf->kind == WSI_DISPLAY) wsi_display_release(s);
 #ifndef _WIN32
     wsi_shm_free(s);
@@ -1928,12 +1961,25 @@ static VkResult VKAPI_CALL wsi_CreateSwapchainKHR(VkDevice dev,
         fprintf(stderr, "vulkan_debug: mode %s, %u images %ux%u\n", mode, s->n, s->ext.width, s->ext.height);
     }
     *out = (VkSwapchainKHR)(uintptr_t)s;
+    if (getenv("WSI_BC_DEBUG")) {
+#ifndef _WIN32
+        fprintf(stderr, "wsi_swap_create pid=%d dev=%llx sc=%llx mode=%d %ux%u n=%u kind=%d win=%u\n",
+                (int)getpid(), (unsigned long long)dev, (unsigned long long)*out, (int)s->mode,
+                s->ext.width, s->ext.height, s->n, (int)s->surf->kind, (unsigned)s->surf->win);
+#else
+        fprintf(stderr, "wsi_swap_create dev=%llx sc=%llx mode=%d %ux%u n=%u\n",
+                (unsigned long long)dev, (unsigned long long)*out, (int)s->mode,
+                s->ext.width, s->ext.height, s->n);
+#endif
+    }
     return VK_SUCCESS;
 }
 
 static void VKAPI_CALL wsi_DestroySwapchainKHR(VkDevice d, VkSwapchainKHR sc,
         const VkAllocationCallbacks* a) {
     (void)d; (void)a;
+    if (getenv("WSI_BC_DEBUG"))
+        fprintf(stderr, "wsi_swap_destroy dev=%llx sc=%llx\n", (unsigned long long)d, (unsigned long long)sc);
     wsi_swapchain* s = (wsi_swapchain*)WSI_H2P(sc);
     if (s) wsi_free_swapchain(s);
 }
@@ -2002,7 +2048,10 @@ static VkResult VKAPI_CALL wsi_AcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc
     if (sem || fence) {
         VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .signalSemaphoreCount = sem ? 1 : 0, .pSignalSemaphores = &sem };
-        return w.QueueSubmit(g_c->queue, 1, &si, fence);
+        pthread_mutex_lock(&g_queue_mutex);
+        VkResult rq = w.QueueSubmit(g_c->queue, 1, &si, fence);
+        pthread_mutex_unlock(&g_queue_mutex);
+        return rq;
     }
     return VK_SUCCESS;
 }
@@ -2040,7 +2089,7 @@ static void wsi_put(wsi_swapchain* s, const uint8_t* px) {
 static void wsi_signal_present_fence(VkQueue q, VkFence f) {
     if (!f) return;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    w.QueueSubmit(q, 1, &si, f);
+    pthread_mutex_lock(&g_queue_mutex); w.QueueSubmit(q, 1, &si, f); pthread_mutex_unlock(&g_queue_mutex);
 }
 
 typedef int (*wsi_drm_present_fn)(AHardwareBuffer*, uint32_t, uint32_t, uint32_t);
@@ -2072,6 +2121,27 @@ static void wsi_display_present(wsi_swapchain* s, uint32_t idx) {
 }
 
 static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
+    static int wsi_present_dbg_count;
+    if (getenv("WSI_BC_DEBUG") && wsi_present_dbg_count < 12) {
+        wsi_present_dbg_count++;
+        for (uint32_t i = 0; i < pi->swapchainCount && i < 2; i++) {
+            wsi_swapchain* ds = (wsi_swapchain*)WSI_H2P(pi->pSwapchains[i]);
+            fprintf(stderr, "wsi_present dev=%llx sc=%llx idx=%u q=%llx\n",
+                    (unsigned long long)(ds ? ds->dev : 0),
+                    (unsigned long long)pi->pSwapchains[i], pi->pImageIndices[i],
+                    (unsigned long long)q);
+        }
+    }
+    if (getenv("WSI_BC_DEBUG")) {
+        unsigned pc = __atomic_add_fetch(&g_dbg_present_cnt, 1, __ATOMIC_RELAXED);
+        if (pc % 120 == 1) {
+            unsigned dr = __atomic_exchange_n(&g_dbg_draw_cnt, 0, __ATOMIC_RELAXED);
+            unsigned di = __atomic_exchange_n(&g_dbg_drawi_cnt, 0, __ATOMIC_RELAXED);
+            unsigned bp = __atomic_exchange_n(&g_dbg_bind_cnt, 0, __ATOMIC_RELAXED);
+            fprintf(stderr, "wsi_frame_stats presents=%u draws=%u drawIndexed=%u bindpipe=%u\n",
+                    pc, dr, di, bp);
+        }
+    }
     VkResult worst = VK_SUCCESS;
     VkPipelineStageFlags stages[16];
     for (int i = 0; i < 16; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -2126,7 +2196,7 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
 #ifndef _WIN32
         if (is_async) {
             VkFence sf = (pi->swapchainCount == 1) ? pf : VK_NULL_HANDLE;
-            r = w.QueueSubmit(q, 1, &si, sf);
+            pthread_mutex_lock(&g_queue_mutex); r = w.QueueSubmit(q, 1, &si, sf); pthread_mutex_unlock(&g_queue_mutex);
             s->sfd[idx] = -2;
             if (!r) {
                 VkSemaphoreGetFdInfoKHR gi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
@@ -2134,7 +2204,7 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
                     .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT };
                 int fd = -2;
                 if (!w.GetSemaphoreFdKHR(s->dev, &gi, &fd)) s->sfd[idx] = fd;
-                if (s->sfd[idx] == -2) w.DeviceWaitIdle(s->dev);
+                if (s->sfd[idx] == -2) { pthread_mutex_lock(&g_queue_mutex); w.DeviceWaitIdle(s->dev); pthread_mutex_unlock(&g_queue_mutex); }
 
                 pthread_mutex_lock(&s->mu);
                 s->state[idx] = 2;
@@ -2159,7 +2229,7 @@ static VkResult VKAPI_CALL wsi_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR
 #endif
 
         w.ResetFences(s->dev, 1, &s->fence);
-        r = w.QueueSubmit(q, 1, &si, s->fence);
+        pthread_mutex_lock(&g_queue_mutex); r = w.QueueSubmit(q, 1, &si, s->fence); pthread_mutex_unlock(&g_queue_mutex);
         if (!r) r = w.WaitForFences(s->dev, 1, &s->fence, VK_TRUE, 5000000000ull);
         if (!r) {
             if (s->surf->kind == WSI_DISPLAY) {
@@ -2837,7 +2907,12 @@ static void wsi_bc_caps(VkPhysicalDevice pd) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h };
     if (get2) get2(pd, &f2);
-    vkdtc_set_caps(f.textureCompressionASTC_LDR, h.textureCompressionASTC_HDR);
+    int astc_ldr = f.textureCompressionASTC_LDR;
+    int astc_hdr = h.textureCompressionASTC_HDR;
+    /* The CPU BC upload path writes decoded RGBA8 texels into the image, so
+     * keep the image RGBA8 and do not let the GPU ASTC transcode path claim it. */
+    if (getenv("WSI_BC_CPU_DECODE")) astc_ldr = astc_hdr = 0;
+    vkdtc_set_caps(astc_ldr, astc_hdr);
     seen = pd;
 }
 #else
@@ -2853,6 +2928,7 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhys
     if (wsi_lo_can(pd)) f->logicOp = VK_TRUE;
     if (wsi_ds_can(pd)) f->dualSrcBlend = VK_TRUE;
     if (wsi_cd_can(pd)) f->shaderClipDistance = VK_TRUE;
+    wsi_forge_d3d11_core_features(f);
 }
 
 static void VKAPI_CALL wsi_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat fmt,
@@ -2925,7 +3001,11 @@ static VkResult VKAPI_CALL wsi_bc_CreateBuffer(VkDevice d, const VkBufferCreateI
         const VkAllocationCallbacks* a, VkBuffer* out) {
     VkBufferCreateInfo c = *ci;
     vkdtc_patch_buffer_ci(&c);
-    return wbc.CreateBuffer(d, &c, a, out);
+    VkResult r = wbc.CreateBuffer(d, &c, a, out);
+    if (r == VK_SUCCESS && getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_createbuf buf=%llx size=%llu usage=0x%x\n",
+                (unsigned long long)*out, (unsigned long long)ci->size, ci->usage);
+    return r;
 }
 
 static VkResult VKAPI_CALL wsi_bc_CreateImage(VkDevice d, const VkImageCreateInfo* ci,
@@ -2960,7 +3040,20 @@ static VkResult VKAPI_CALL wsi_bc_CreateImage(VkDevice d, const VkImageCreateInf
         old_p = fl->pViewFormats; old_n = fl->viewFormatCount;
         fl->pViewFormats = lst; fl->viewFormatCount = n;
     }
+    if (getenv("WSI_SHADER_DEBUG") && vkdtc_is_bc(ci->format)) {
+        uint32_t fvn = 0; int hasfl = 0;
+        for (const VkBaseInStructure* p = (const VkBaseInStructure*)c.pNext; p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR) {
+                hasfl = 1; fvn = ((const VkImageFormatListCreateInfoKHR*)p)->viewFormatCount;
+            }
+        fprintf(stderr, "wsi_bc_image pid=%d dev=%llx fmt=%d %ux%u depth=%u layers=%u mip=%u samples=%u flags=0x%x usage=0x%x fl=%d/%u\n",
+                (int)getpid(), (unsigned long long)d,
+                (int)ci->format, ci->extent.width, ci->extent.height, ci->extent.depth,
+                ci->arrayLayers, ci->mipLevels, (unsigned)ci->samples, ci->flags, ci->usage, hasfl, fvn);
+    }
     VkResult r = wbc.CreateImage(d, &c, a, out);
+    if (getenv("WSI_SHADER_DEBUG") && vkdtc_is_bc(ci->format))
+        fprintf(stderr, "wsi_bc_image_done img=%llx r=%d\n", (unsigned long long)(r == VK_SUCCESS ? *out : 0), r);
     if (old_p) { fl->pViewFormats = old_p; fl->viewFormatCount = old_n; }
     if (r == VK_SUCCESS) vkdtc_track_image(*out, ci);
     return r;
@@ -2975,13 +3068,1584 @@ static VkResult VKAPI_CALL wsi_bc_CreateImageView(VkDevice d, const VkImageViewC
         const VkAllocationCallbacks* a, VkImageView* out) {
     VkImageViewCreateInfo c;
     VkImageViewUsageCreateInfo u;
-    if (vkdtc_patch_view_ci(ci, &c, &u)) return wbc.CreateImageView(d, &c, a, out);
-    return wbc.CreateImageView(d, ci, a, out);
+    int patched = vkdtc_patch_view_ci(ci, &c, &u);
+    VkResult r = patched ? wbc.CreateImageView(d, &c, a, out) : wbc.CreateImageView(d, ci, a, out);
+    if (getenv("WSI_BC_DEBUG"))
+        fprintf(stderr, "wsi_bc_view pid=%d dev=%llx img=%llx vfmt=%d patched=%d r=%d out=%llx\n",
+                (int)getpid(), (unsigned long long)d, (unsigned long long)ci->image,
+                (int)ci->format, patched, r, (unsigned long long)(r == VK_SUCCESS && out ? *out : 0));
+    return r;
+}
+
+/* ---- BC CPU decode path (D3D11 workaround) ---- */
+#define WSI_BUF_TRACK_MAX 16384
+typedef struct { VkBuffer buf; VkDeviceMemory mem; VkDeviceSize off; } wsi_buf_bind_t;
+static wsi_buf_bind_t g_buf_binds[WSI_BUF_TRACK_MAX];
+static int g_buf_bind_n;
+#define WSI_MEM_MAP_MAX 512
+typedef struct { VkDeviceMemory mem; void* ptr; VkDeviceSize off, size; } wsi_mem_map_t;
+static wsi_mem_map_t g_mem_maps[WSI_MEM_MAP_MAX];
+static int g_mem_map_n;
+static pthread_mutex_t g_map_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#define WSI_CB_TRACK_MAX 8192
+typedef struct { VkCommandBuffer cb; VkDevice dev; } wsi_cb_dev_t;
+static wsi_cb_dev_t g_cb_devs[WSI_CB_TRACK_MAX];
+static int g_cb_dev_n;
+static pthread_mutex_t g_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#ifndef WSI_NO_BC
+
+
+#define WSI_SPV_OP_NAME 5
+#define WSI_SPV_OP_MEMBER_NAME 6
+#define WSI_SPV_OP_ENTRY_POINT 15
+#define WSI_SPV_OP_TYPE_IMAGE 25
+#define WSI_SPV_OP_TYPE_SAMPLER 26
+#define WSI_SPV_OP_TYPE_SAMPLED_IMAGE 27
+#define WSI_SPV_OP_TYPE_POINTER 32
+#define WSI_SPV_OP_FUNCTION 54
+#define WSI_SPV_OP_VARIABLE 59
+#define WSI_SPV_OP_LOAD 61
+#define WSI_SPV_OP_DECORATE 71
+#define WSI_SPV_OP_COPY_OBJECT 83
+#define WSI_SPV_OP_SAMPLED_IMAGE 86
+#define WSI_SPV_OP_IMAGE 100
+
+typedef struct {
+    uint32_t id;
+    uint32_t binding;
+    uint32_t ptr_type;
+    uint32_t img_type;
+    uint32_t sampler_bind; /* chosen sampler binding, or 0xffffffff */
+    int converted;
+} wsi_spv_var_info;
+
+typedef struct {
+    uint32_t load_id;
+    uint32_t var_id;
+    uint32_t img_type;
+    uint32_t sampled_type;
+    uint32_t extract_id;
+} wsi_spv_load_info;
+
+typedef struct {
+    uint32_t result_id;
+    uint32_t image_op;
+    uint32_t sampler_op;
+    uint32_t image_var;
+    uint32_t sampler_var;
+} wsi_spv_si_info;
+
+typedef struct {
+    uint32_t binding;
+    uint32_t sampler_binding;
+} wsi_pair_info;
+
+static int wsi_spv_is_debug_op(uint32_t op) {
+    switch (op) {
+        case 2: /* OpSourceContinued */
+        case 3: /* OpSource */
+        case 4: /* OpSourceExtension */
+        case 5: /* OpName */
+        case 6: /* OpMemberName */
+        case 7: /* OpString */
+        case 8: /* OpLine */
+        case 15: /* OpEntryPoint */
+        case 16: /* OpExecutionMode */
+        case 17: /* OpCapability */
+        case 71: /* OpDecorate */
+        case 72: /* OpMemberDecorate */
+        case 73: /* OpDecorationGroup */
+        case 74: /* OpGroupDecorate */
+        case 75: /* OpGroupMemberDecorate */
+            return 1;
+    }
+    return 0;
+}
+
+
+/* Rewrite separate sampled-image + sampler variables into combined-image-sampler
+ * variables at the same binding (descriptor set layout must be converted to
+ * VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER for those bindings). */
+int wsi_spv_combine_rewrite(const uint32_t* in, size_t nwords, uint32_t** out,
+        size_t* out_words, wsi_pair_info* pairs, int* npairs) {
+    if (nwords < 5) return 0;
+    uint32_t original_bound = in[3];
+    uint32_t next_id = original_bound;
+
+    /* instruction index */
+    size_t nins = 0;
+    for (size_t off = 5; off < nwords; ) {
+        uint32_t wc = in[off] >> 16;
+        if (!wc || off + wc > nwords) return 0;
+        nins++; off += wc;
+    }
+    size_t* ioff = malloc(nins * sizeof *ioff);
+    uint32_t* iwc = malloc(nins * sizeof *iwc);
+    uint32_t* iop = malloc(nins * sizeof *iop);
+    if (!ioff || !iwc || !iop) return 0;
+    {
+        size_t k = 0;
+        for (size_t off = 5; off < nwords; ) {
+            uint32_t wc = in[off] >> 16;
+            ioff[k] = off; iwc[k] = wc; iop[k] = in[off] & 0xffffu; k++;
+            off += wc;
+        }
+    }
+
+    uint32_t* bindings = calloc(nins, sizeof *bindings);
+    uint32_t* ptr_to = calloc(nins, sizeof *ptr_to);       /* indexed by id? id max bound */
+    uint32_t* ptr_storage = calloc(nins, sizeof *ptr_storage);
+    uint32_t* var_type = calloc(nins, sizeof *var_type);   /* var id -> ptr type id */
+    uint32_t* var_storage = calloc(nins, sizeof *var_storage);
+    uint32_t* type_op = calloc(nins, sizeof *type_op);     /* id -> opcode of type instruction */
+    uint32_t* image_type_sampled = calloc(nins, sizeof *image_type_sampled);
+    uint32_t* load_ptr = calloc(nins, sizeof *load_ptr);   /* load result id -> pointer id */
+    uint32_t* load_type = calloc(nins, sizeof *load_type); /* load result id -> result type id */
+    if (!bindings || !ptr_to || !ptr_storage || !var_type || !var_storage ||
+        !type_op || !image_type_sampled || !load_ptr || !load_type) return 0;
+
+    /* pass 1: collect types, decorations, variables, loads */
+    uint32_t first_global_pos = nins;
+    for (size_t k = 0; k < nins; k++) {
+        const uint32_t* w = in + ioff[k];
+        uint32_t wc = iwc[k], op = iop[k];
+        if (op == WSI_SPV_OP_VARIABLE) {
+            if (wc >= 4 && first_global_pos == nins && w[3] != 7 /* Function */)
+                first_global_pos = k;
+            if (wc >= 4 && w[2] < nins) {
+                var_type[w[2]] = w[1];
+                var_storage[w[2]] = w[3];
+            }
+        } else if (op == WSI_SPV_OP_DECORATE) {
+            if (wc >= 4 && w[1] < nins && w[2] == 33 /* Binding */)
+                bindings[w[1]] = w[3];
+        } else if (op == WSI_SPV_OP_TYPE_POINTER) {
+            if (wc >= 4 && w[1] < nins) {
+                ptr_to[w[1]] = w[3];
+                ptr_storage[w[1]] = w[2];
+                type_op[w[1]] = op;
+            }
+        } else if (op == WSI_SPV_OP_TYPE_IMAGE) {
+            if (wc >= 9 && w[1] < nins) {
+                type_op[w[1]] = op;
+                image_type_sampled[w[1]] = w[7];
+            }
+        } else if (op == WSI_SPV_OP_TYPE_SAMPLER || op == WSI_SPV_OP_TYPE_SAMPLED_IMAGE) {
+            if (wc >= 2 && w[1] < nins) type_op[w[1]] = op;
+        } else if (op == WSI_SPV_OP_LOAD) {
+            if (wc >= 4 && w[2] < nins) {
+                load_ptr[w[2]] = w[3];
+                load_type[w[2]] = w[1];
+            }
+        }
+    }
+    if (first_global_pos == nins) {
+        for (size_t k = 0; k < nins; k++) if (iop[k] == WSI_SPV_OP_FUNCTION) { first_global_pos = k; break; }
+    }
+
+    /* identify image vars and sampler vars */
+    wsi_spv_var_info* vars = calloc(nins, sizeof *vars);
+    int nconv = 0;
+    if (!vars) return 0;
+    for (size_t k = 0; k < nins; k++) {
+        const uint32_t* w = in + ioff[k];
+        if (iop[k] != WSI_SPV_OP_VARIABLE || iwc[k] < 4 || w[3] != 0 || w[2] >= nins) continue;
+        uint32_t vid = w[2];
+        uint32_t ptype = w[1];
+        if (ptype >= nins || ptr_to[ptype] >= nins) continue;
+        uint32_t base = ptr_to[ptype];
+        uint32_t bop = type_op[base];
+        if (bop == WSI_SPV_OP_TYPE_IMAGE && image_type_sampled[base] == 1) {
+            vars[vid].id = vid;
+            vars[vid].binding = bindings[vid];
+            vars[vid].ptr_type = ptype;
+            vars[vid].img_type = base;
+            vars[vid].sampler_bind = 0xffffffffu;
+            vars[vid].converted = 1;
+            nconv++;
+        }
+    }
+    if (!nconv) {
+        free(bindings); free(ptr_to); free(ptr_storage); free(var_type); free(var_storage);
+        free(type_op); free(image_type_sampled); free(load_ptr); free(load_type); free(vars);
+        free(ioff); free(iwc); free(iop);
+        return 0;
+    }
+
+    /* collect OpSampledImage pairings */
+    int nsi = 0;
+    for (size_t k = 0; k < nins; k++) if (iop[k] == WSI_SPV_OP_SAMPLED_IMAGE) nsi++;
+    wsi_spv_si_info* sis = calloc(nsi ? nsi : 1, sizeof *sis);
+    int si_n = 0;
+    if (!sis) return 0;
+    for (size_t k = 0; k < nins; k++) {
+        if (iop[k] != WSI_SPV_OP_SAMPLED_IMAGE) continue;
+        const uint32_t* w = in + ioff[k];
+        if (iwc[k] < 5) continue;
+        uint32_t res = w[2], iopnd = w[3], sopnd = w[4];
+        uint32_t iv = (iopnd < nins) ? load_ptr[iopnd] : 0;
+        uint32_t sv = (sopnd < nins) ? load_ptr[sopnd] : 0;
+        if (iv >= nins || !vars[iv].converted) continue;
+        uint32_t sb = bindings[sv];
+        if (vars[iv].sampler_bind == 0xffffffffu)
+            vars[iv].sampler_bind = sb;
+        else if (vars[iv].sampler_bind != sb) {
+            /* multiple samplers for one image: keep first; log? */
+            fprintf(stderr, "[spvcomb] warning: image var %u binding %u paired with multiple samplers (%u, %u)\n",
+                    iv, vars[iv].binding, vars[iv].sampler_bind, sb);
+        }
+        sis[si_n].result_id = res;
+        sis[si_n].image_op = iopnd;
+        sis[si_n].sampler_op = sopnd;
+        sis[si_n].image_var = iv;
+        sis[si_n].sampler_var = sv;
+        si_n++;
+    }
+
+    /* collect converted loads */
+    int nloads = 0;
+    for (size_t k = 0; k < nins; k++) {
+        if (iop[k] != WSI_SPV_OP_LOAD || iwc[k] < 4) continue;
+        uint32_t lid = in[ioff[k] + 2];
+        uint32_t ptr = in[ioff[k] + 3];
+        if (lid < nins && ptr < nins && vars[ptr].converted) nloads++;
+    }
+    wsi_spv_load_info* loads = calloc(nloads ? nloads : 1, sizeof *loads);
+    int nl = 0;
+    if (!loads) return 0;
+    uint32_t* load_to_extract = calloc(nins, sizeof *load_to_extract);
+    if (!load_to_extract) return 0;
+    uint32_t* samp_to_combined = calloc(nins, sizeof *samp_to_combined); /* si result id -> sampled load id */
+    if (!samp_to_combined) return 0;
+    for (size_t k = 0; k < nins; k++) {
+        if (iop[k] != WSI_SPV_OP_LOAD || iwc[k] < 4) continue;
+        const uint32_t* w = in + ioff[k];
+        uint32_t lid = w[2], ptr = w[3];
+        if (lid >= nins || ptr >= nins || !vars[ptr].converted) continue;
+        loads[nl].load_id = lid;
+        loads[nl].var_id = ptr;
+        loads[nl].img_type = vars[ptr].img_type;
+        loads[nl].sampled_type = 0;
+        loads[nl].extract_id = 0;
+        nl++;
+    }
+    /* map OpSampledImage results -> converted load id */
+    for (int i = 0; i < si_n; i++) {
+        uint32_t op = sis[i].image_op;
+        /* find load with load_id == op */
+        for (int j = 0; j < nl; j++) if (loads[j].load_id == op) {
+            if (sis[i].result_id < nins) samp_to_combined[sis[i].result_id] = op;
+            break;
+        }
+    }
+    /* find which loads have non-OpSampledImage uses */
+    uint32_t* load_has_img_use = calloc(nins, sizeof *load_has_img_use);
+    for (size_t k = 0; k < nins; k++) {
+        uint32_t op = iop[k];
+        if (wsi_spv_is_debug_op(op) || op == WSI_SPV_OP_SAMPLED_IMAGE || op == WSI_SPV_OP_LOAD) continue;
+        const uint32_t* w = in + ioff[k];
+        uint32_t q0 = (op == 62 || op == 99) ? 1u : 3u;
+        for (uint32_t q = q0; q < iwc[k]; q++) {
+            for (int j = 0; j < nl; j++) if (w[q] == loads[j].load_id) {
+                load_has_img_use[j] = 1;
+            }
+        }
+    }
+    for (int j = 0; j < nl; j++) if (load_has_img_use[j]) loads[j].extract_id = next_id++;
+
+    /* allocate sampled-image types and pointer types per distinct image type */
+    typedef struct { uint32_t img_type, sampled_type, ptr_type; int new_ptr; int src_idx; } wsi_spv_tmap;
+    wsi_spv_tmap tmap[64]; int ntmap = 0;
+    for (int j = 0; j < nl; j++) {
+        uint32_t it = loads[j].img_type;
+        int found = -1;
+        for (int q = 0; q < ntmap; q++) if (tmap[q].img_type == it) { found = q; break; }
+        if (found < 0) {
+            if (ntmap >= 64) return 0;
+            uint32_t st = 0xffffffffu; int src_idx = -1;
+            for (size_t k = 0; k < nins; k++) {
+                if (iop[k] == WSI_SPV_OP_TYPE_SAMPLED_IMAGE && iwc[k] >= 3 && in[ioff[k] + 2] == it) {
+                    st = in[ioff[k] + 1]; src_idx = (int)k; break;
+                }
+            }
+            if (st == 0xffffffffu) st = next_id++;
+            uint32_t newptr = 0xffffffffu; int new_ptr = 0;
+            for (size_t k = 0; k < nins; k++) {
+                if (iop[k] == WSI_SPV_OP_TYPE_POINTER && iwc[k] >= 4 &&
+                    in[ioff[k] + 2] == 0 && in[ioff[k] + 3] == st) {
+                    newptr = in[ioff[k] + 1]; break;
+                }
+            }
+            if (newptr == 0xffffffffu) { newptr = next_id++; new_ptr = 1; }
+            tmap[ntmap].img_type = it;
+            tmap[ntmap].sampled_type = st;
+            tmap[ntmap].ptr_type = newptr;
+            tmap[ntmap].new_ptr = new_ptr;
+            tmap[ntmap].src_idx = src_idx;
+            ntmap++;
+            found = ntmap - 1;
+        }
+        loads[j].sampled_type = tmap[found].sampled_type;
+    }
+    /* map var -> sampled ptr type */
+    uint32_t* var_new_ptr = calloc(nins, sizeof *var_new_ptr);
+    for (int j = 0; j < nl; j++) {
+        uint32_t vid = loads[j].var_id;
+        uint32_t it = loads[j].img_type;
+        for (int q = 0; q < ntmap; q++) if (tmap[q].img_type == it) var_new_ptr[vid] = tmap[q].ptr_type;
+    }
+    /* map var -> sampled type */
+    uint32_t* var_sampled_type = calloc(nins, sizeof *var_sampled_type);
+    for (int j = 0; j < nl; j++) var_sampled_type[loads[j].var_id] = loads[j].sampled_type;
+    uint32_t* load_sampled_type = calloc(nins, sizeof *load_sampled_type);
+    uint32_t* load_extract = calloc(nins, sizeof *load_extract);
+    for (int j = 0; j < nl; j++) {
+        load_sampled_type[loads[j].load_id] = loads[j].sampled_type;
+        load_extract[loads[j].load_id] = loads[j].extract_id;
+    }
+
+    /* output buffer max size: input + new instructions */
+    size_t cap = nwords + 8 * (nl + 64) + 1024;
+    uint32_t* o = malloc(cap * sizeof *o);
+    if (!o) return 0;
+    size_t ow = 0;
+    for (int i = 0; i < 5; i++) o[ow++] = in[i];
+    o[3] = next_id;
+    for (size_t k = 0; k < nins; k++) {
+        const uint32_t* w = in + ioff[k];
+        uint32_t wc = iwc[k], op = iop[k];
+        if (op == WSI_SPV_OP_TYPE_IMAGE && wc >= 2) {
+            if (ow + wc + 8 >= cap) return 0;
+            for (uint32_t q = 0; q < wc; q++) o[ow++] = w[q];
+            for (int tq = 0; tq < ntmap; tq++) {
+                if (tmap[tq].img_type != w[1]) continue;
+                o[ow++] = (3u << 16) | WSI_SPV_OP_TYPE_SAMPLED_IMAGE;
+                o[ow++] = tmap[tq].sampled_type;
+                o[ow++] = tmap[tq].img_type;
+                if (tmap[tq].new_ptr) {
+                    o[ow++] = (4u << 16) | WSI_SPV_OP_TYPE_POINTER;
+                    o[ow++] = tmap[tq].ptr_type;
+                    o[ow++] = 0;
+                    o[ow++] = tmap[tq].sampled_type;
+                }
+            }
+            continue;
+        }
+        /* suppress original OpTypeSampledImage definitions that were moved (or synthesized) */
+        if (op == WSI_SPV_OP_TYPE_SAMPLED_IMAGE) {
+            int suppress = 0;
+            for (int tq = 0; tq < ntmap; tq++) {
+                if (tmap[tq].src_idx >= 0 && (size_t)tmap[tq].src_idx == k) { suppress = 1; break; }
+                if (tmap[tq].img_type == w[2] && tmap[tq].sampled_type != w[1]) { suppress = 1; break; }
+            }
+            if (suppress) continue;
+        }
+        if (op == WSI_SPV_OP_VARIABLE && wc >= 4 && w[2] < nins && var_new_ptr[w[2]]) {
+            if (ow + wc >= cap) return 0;
+            o[ow++] = w[0];
+            o[ow++] = var_new_ptr[w[2]];
+            for (uint32_t q = 2; q < wc; q++) o[ow++] = w[q];
+            continue;
+        }
+        if (op == WSI_SPV_OP_LOAD && wc >= 4 && w[2] < nins && load_sampled_type[w[2]]) {
+            if (ow + wc + 5 >= cap) return 0;
+            o[ow++] = w[0];
+            o[ow++] = load_sampled_type[w[2]];
+            for (uint32_t q = 2; q < wc; q++) o[ow++] = w[q];
+            if (load_extract[w[2]]) {
+                o[ow++] = (4u << 16) | WSI_SPV_OP_IMAGE;
+                o[ow++] = load_type[w[2]]; /* original image type */
+                o[ow++] = load_extract[w[2]];
+                o[ow++] = w[2];
+            }
+            continue;
+        }
+        if (op == WSI_SPV_OP_SAMPLED_IMAGE && wc >= 5 && w[2] < nins && samp_to_combined[w[2]]) {
+            /* sampled image now comes directly from the combined descriptor load */
+            continue;
+        }
+        /* replace operands matching converted load with extract id, and OpSampledImage results */
+        if (!wsi_spv_is_debug_op(op) && op != WSI_SPV_OP_LOAD) {
+            if (ow + wc >= cap) return 0;
+            size_t base = ow;
+            for (uint32_t q = 0; q < wc; q++) o[ow++] = w[q];
+            uint32_t q0 = (op == 62 || op == 99) ? 1u : 3u;
+            for (uint32_t q = q0; q < wc; q++) {
+                uint32_t v = w[q];
+                if (v < nins && samp_to_combined[v])
+                    o[base + q] = samp_to_combined[v];
+                else if (v < nins && load_extract[v])
+                    o[base + q] = load_extract[v];
+            }
+            continue;
+        }
+        if (ow + wc >= cap) return 0;
+        for (uint32_t q = 0; q < wc; q++) o[ow++] = w[q];
+    }
+    /* produce pairs */
+    int pc = 0;
+    for (size_t k = 0; k < nins; k++) {
+        if (k < nins && 0) {}
+    }
+    for (int v = 0; v < (int)nins; v++) {
+        if (!vars[v].converted) continue;
+        int dup = 0;
+        for (int q = 0; q < pc; q++)
+            if (pairs[q].binding == vars[v].binding) { dup = 1; break; }
+        if (dup) continue;
+        if (pc < 32) {
+            pairs[pc].binding = vars[v].binding;
+            pairs[pc].sampler_binding = vars[v].sampler_bind;
+            pc++;
+        }
+    }
+    *npairs = pc;
+    *out = o;
+    *out_words = ow;
+
+    free(ioff); free(iwc); free(iop); free(bindings); free(ptr_to); free(ptr_storage);
+    free(var_type); free(var_storage); free(type_op); free(image_type_sampled);
+    free(load_ptr); free(load_type); free(vars); free(sis); free(loads);
+    free(load_to_extract); free(samp_to_combined); free(load_has_img_use);
+    free(var_new_ptr); free(var_sampled_type); free(load_sampled_type); free(load_extract);
+    return 1;
+}
+
+#endif
+
+/* ---- Combined image sampler workaround: Mali graphics pipelines sample black
+ * from separate VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE descriptors. Rewrite SPIR-V and
+ * descriptor set layouts/templates to use COMBINED_IMAGE_SAMPLER instead. ---- */
+static int wsi_combined_sampler_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("WSI_COMBINED_SAMPLER");
+        v = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return v;
+}
+
+#define WSI_COMB_SHADER_MAX 512
+static struct {
+    VkShaderModule mod;
+    int n;
+    wsi_pair_info pairs[48];
+} g_comb_shaders[WSI_COMB_SHADER_MAX];
+static int g_comb_shader_n;
+#define WSI_COMB_LAYOUT_MAX 512
+static struct {
+    VkPipelineLayout layout;
+    int n;
+    wsi_pair_info pairs[64];
+} g_comb_layouts[WSI_COMB_LAYOUT_MAX];
+static int g_comb_layout_n;
+static pthread_mutex_t g_comb_mu = PTHREAD_MUTEX_INITIALIZER;
+#define WSI_COMB_SAMPLER_MAX 8
+static struct { VkDevice dev; VkSampler samp; } g_comb_samplers[WSI_COMB_SAMPLER_MAX];
+static int g_comb_sampler_n;
+
+static void wsi_comb_add_shader_pairs(VkShaderModule mod, const wsi_pair_info* pairs, int n) {
+    if (!mod || n <= 0) return;
+    pthread_mutex_lock(&g_comb_mu);
+    int slot = -1;
+    for (int i = 0; i < g_comb_shader_n; i++)
+        if (g_comb_shaders[i].mod == mod) { slot = i; break; }
+    if (slot < 0 && g_comb_shader_n < WSI_COMB_SHADER_MAX) slot = g_comb_shader_n++;
+    if (slot >= 0) {
+        g_comb_shaders[slot].mod = mod;
+        int cnt = n < 48 ? n : 48;
+        g_comb_shaders[slot].n = cnt;
+        for (int i = 0; i < cnt; i++) g_comb_shaders[slot].pairs[i] = pairs[i];
+    }
+    pthread_mutex_unlock(&g_comb_mu);
+}
+
+static int wsi_comb_get_shader_pairs(VkShaderModule mod, wsi_pair_info* out, int maxn) {
+    int n = 0;
+    pthread_mutex_lock(&g_comb_mu);
+    for (int i = 0; i < g_comb_shader_n; i++) {
+        if (g_comb_shaders[i].mod != mod) continue;
+        n = g_comb_shaders[i].n < maxn ? g_comb_shaders[i].n : maxn;
+        for (int j = 0; j < n; j++) out[j] = g_comb_shaders[i].pairs[j];
+        break;
+    }
+    pthread_mutex_unlock(&g_comb_mu);
+    return n;
+}
+
+static void wsi_comb_record_layout_pairs(VkPipelineLayout layout, const wsi_pair_info* pairs, int n) {
+    if (!layout || n <= 0) return;
+    pthread_mutex_lock(&g_comb_mu);
+    int slot = -1;
+    for (int i = 0; i < g_comb_layout_n; i++)
+        if (g_comb_layouts[i].layout == layout) { slot = i; break; }
+    if (slot < 0 && g_comb_layout_n < WSI_COMB_LAYOUT_MAX) {
+        slot = g_comb_layout_n++;
+        g_comb_layouts[slot].layout = layout;
+        g_comb_layouts[slot].n = 0;
+    }
+    if (slot >= 0) {
+        for (int i = 0; i < n; i++) {
+            int dup = 0;
+            for (int j = 0; j < g_comb_layouts[slot].n; j++) {
+                if (g_comb_layouts[slot].pairs[j].binding == pairs[i].binding &&
+                    g_comb_layouts[slot].pairs[j].sampler_binding == pairs[i].sampler_binding) { dup = 1; break; }
+            }
+            if (!dup && g_comb_layouts[slot].n < 64)
+                g_comb_layouts[slot].pairs[g_comb_layouts[slot].n++] = pairs[i];
+        }
+    }
+    pthread_mutex_unlock(&g_comb_mu);
+}
+
+static uint32_t wsi_comb_find_sampler_binding(VkPipelineLayout layout, uint32_t img_binding) {
+    uint32_t res = 0xffffffffu;
+    pthread_mutex_lock(&g_comb_mu);
+    for (int i = 0; i < g_comb_layout_n; i++) {
+        if (g_comb_layouts[i].layout != layout) continue;
+        for (int j = 0; j < g_comb_layouts[i].n; j++)
+            if (g_comb_layouts[i].pairs[j].binding == img_binding) {
+                res = g_comb_layouts[i].pairs[j].sampler_binding; break;
+            }
+        break;
+    }
+    if (res == 0xffffffffu) {
+        for (int i = 0; i < g_comb_shader_n && res == 0xffffffffu; i++)
+            for (int j = 0; j < g_comb_shaders[i].n; j++)
+                if (g_comb_shaders[i].pairs[j].binding == img_binding) {
+                    res = g_comb_shaders[i].pairs[j].sampler_binding; break;
+                }
+    }
+    pthread_mutex_unlock(&g_comb_mu);
+    return res;
+}
+
+static VkSampler wsi_comb_default_sampler(VkDevice dev) {
+    pthread_mutex_lock(&g_comb_mu);
+    for (int i = 0; i < g_comb_sampler_n; i++)
+        if (g_comb_samplers[i].dev == dev) {
+            VkSampler s = g_comb_samplers[i].samp;
+            pthread_mutex_unlock(&g_comb_mu);
+            return s;
+        }
+    VkSampler samp = VK_NULL_HANDLE;
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkCreateSampler cs = gd ? (PFN_vkCreateSampler)gd(dev, "vkCreateSampler") : NULL;
+    if (cs) {
+        VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        sci.magFilter = VK_FILTER_NEAREST;
+        sci.minFilter = VK_FILTER_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxAnisotropy = 1.0f;
+        if (cs(dev, &sci, NULL, &samp) != VK_SUCCESS) samp = VK_NULL_HANDLE;
+    }
+    if (g_comb_sampler_n < WSI_COMB_SAMPLER_MAX) {
+        g_comb_samplers[g_comb_sampler_n].dev = dev;
+        g_comb_samplers[g_comb_sampler_n].samp = samp;
+        g_comb_sampler_n++;
+    }
+    pthread_mutex_unlock(&g_comb_mu);
+    return samp;
+}
+
+#define WSI_COMB_GREEN_MAX 4
+static struct { VkDevice dev; VkImage img; VkDeviceMemory mem; VkImageView view; } g_comb_green[WSI_COMB_GREEN_MAX];
+static int g_comb_green_n;
+
+static VkImageView wsi_comb_green_view(VkDevice dev) {
+    pthread_mutex_lock(&g_comb_mu);
+    for (int i = 0; i < g_comb_green_n; i++)
+        if (g_comb_green[i].dev == dev) {
+            VkImageView v = g_comb_green[i].view;
+            pthread_mutex_unlock(&g_comb_mu);
+            return v;
+        }
+    VkImageView view = VK_NULL_HANDLE;
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    if (!gd || !g_c || !g_c->inst || !g_c->pd) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    PFN_vkCreateImage ci = (PFN_vkCreateImage)gd(dev, "vkCreateImage");
+    PFN_vkGetImageMemoryRequirements gimr = (PFN_vkGetImageMemoryRequirements)gd(dev, "vkGetImageMemoryRequirements");
+    PFN_vkAllocateMemory am = (PFN_vkAllocateMemory)gd(dev, "vkAllocateMemory");
+    PFN_vkBindImageMemory bim = (PFN_vkBindImageMemory)gd(dev, "vkBindImageMemory");
+    PFN_vkCreateImageView civ = (PFN_vkCreateImageView)gd(dev, "vkCreateImageView");
+    PFN_vkGetPhysicalDeviceMemoryProperties gmp = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceMemoryProperties");
+    PFN_vkGetDeviceQueue gdq = (PFN_vkGetDeviceQueue)gd(dev, "vkGetDeviceQueue");
+    PFN_vkCreateCommandPool ccp = (PFN_vkCreateCommandPool)gd(dev, "vkCreateCommandPool");
+    PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)gd(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)gd(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gd(dev, "vkEndCommandBuffer");
+    PFN_vkCmdPipelineBarrier cpb = (PFN_vkCmdPipelineBarrier)gd(dev, "vkCmdPipelineBarrier");
+    PFN_vkCmdClearColorImage ccci = (PFN_vkCmdClearColorImage)gd(dev, "vkCmdClearColorImage");
+    PFN_vkCreateFence cf = (PFN_vkCreateFence)gd(dev, "vkCreateFence");
+    PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gd(dev, "vkQueueSubmit");
+    PFN_vkWaitForFences wf = (PFN_vkWaitForFences)gd(dev, "vkWaitForFences");
+    PFN_vkDestroyFence df = (PFN_vkDestroyFence)gd(dev, "vkDestroyFence");
+    PFN_vkDestroyCommandPool dcp = (PFN_vkDestroyCommandPool)gd(dev, "vkDestroyCommandPool");
+    PFN_vkCreateBuffer cbuf = (PFN_vkCreateBuffer)gd(dev, "vkCreateBuffer");
+    PFN_vkGetBufferMemoryRequirements gbmr = (PFN_vkGetBufferMemoryRequirements)gd(dev, "vkGetBufferMemoryRequirements");
+    PFN_vkBindBufferMemory bbm = (PFN_vkBindBufferMemory)gd(dev, "vkBindBufferMemory");
+    PFN_vkMapMemory mm = (PFN_vkMapMemory)gd(dev, "vkMapMemory");
+    PFN_vkUnmapMemory umm = (PFN_vkUnmapMemory)gd(dev, "vkUnmapMemory");
+    PFN_vkCmdCopyImageToBuffer citb = (PFN_vkCmdCopyImageToBuffer)gd(dev, "vkCmdCopyImageToBuffer");
+    PFN_vkDestroyBuffer dbuf = (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer");
+    PFN_vkFreeMemory fmem = (PFN_vkFreeMemory)gd(dev, "vkFreeMemory");
+    if (!ci || !gimr || !am || !bim || !civ || !gmp || !gdq || !ccp || !acb || !bcb || !ecb ||
+        !cpb || !ccci || !cf || !qs || !wf || !df || !dcp || !cbuf || !gbmr || !bbm || !mm || !umm ||
+        !citb || !dbuf || !fmem) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = (VkExtent3D){ 2, 2, 1 };
+    ici.mipLevels = 1; ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (ci(dev, &ici, NULL, &img) != VK_SUCCESS) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    VkMemoryRequirements mr;
+    gimr(dev, img, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    gmp(g_c->pd, &mp);
+    uint32_t ti = ~0u;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((mr.memoryTypeBits & (1u << i)) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { ti = i; break; }
+    if (ti == ~0u) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = mr.size; mai.memoryTypeIndex = ti;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (am(dev, &mai, NULL, &mem) != VK_SUCCESS) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    if (bim(dev, img, mem, 0) != VK_SUCCESS) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vci.image = img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vci.subresourceRange.levelCount = 1;
+    vci.subresourceRange.layerCount = 1;
+    if (civ(dev, &vci, NULL, &view) != VK_SUCCESS) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    pci.queueFamilyIndex = g_c->qfi;
+    if (ccp(dev, &pci, NULL, &pool) != VK_SUCCESS) { pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (acb(dev, &cai, &cb) != VK_SUCCESS) { dcp(dev, pool, NULL); pthread_mutex_unlock(&g_comb_mu); return VK_NULL_HANDLE; }
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bcb(cb, &bi);
+    VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = img; ib.subresourceRange = rr;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    cpb(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    VkClearColorValue cv; memset(&cv, 0, sizeof cv);
+    cv.float32[0] = 0.0f; cv.float32[1] = 1.0f; cv.float32[2] = 0.0f; cv.float32[3] = 1.0f;
+    ccci(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rr);
+    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    cpb(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = 16; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer rbuf = VK_NULL_HANDLE;
+    VkDeviceMemory rmem = VK_NULL_HANDLE;
+    void* rptr = NULL;
+    if (cbuf(dev, &bci, NULL, &rbuf) == VK_SUCCESS) {
+        VkMemoryRequirements bmr; gbmr(dev, rbuf, &bmr);
+        uint32_t bti = ~0u;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+            if ((bmr.memoryTypeBits & (1u << i)) &&
+                (mp.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { bti = i; break; }
+        if (bti != ~0u) {
+            VkMemoryAllocateInfo bai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            bai.allocationSize = bmr.size; bai.memoryTypeIndex = bti;
+            if (am(dev, &bai, NULL, &rmem) == VK_SUCCESS && bbm(dev, rbuf, rmem, 0) == VK_SUCCESS) {
+                VkBufferImageCopy bic = { };
+                bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                bic.imageSubresource.layerCount = 1;
+                bic.imageExtent = (VkExtent3D){ 2, 2, 1 };
+                citb(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &bic);
+            }
+        }
+    }
+    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    cpb(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    ecb(cb);
+    VkQueue q = VK_NULL_HANDLE;
+    gdq(dev, g_c->qfi, 0, &q);
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult sr = VK_ERROR_UNKNOWN;
+    if (q && cf(dev, &fci, NULL, &fence) == VK_SUCCESS) {
+        pthread_mutex_lock(&g_queue_mutex);
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+        sr = qs(q, 1, &si, fence);
+        if (sr == VK_SUCCESS) wf(dev, 1, &fence, VK_TRUE, 1000000000ull);
+        pthread_mutex_unlock(&g_queue_mutex);
+        df(dev, fence, NULL);
+    }
+    dcp(dev, pool, NULL);
+    unsigned char px[4] = {0,0,0,0};
+    if (rmem) {
+        if (mm(dev, rmem, 0, 16, 0, &rptr) == VK_SUCCESS && rptr) {
+            memcpy(px, rptr, 4);
+            umm(dev, rmem);
+        }
+        fmem(dev, rmem, NULL);
+    }
+    if (rbuf) dbuf(dev, rbuf, NULL);
+    if (getenv("WSI_COMB_DEBUG"))
+        fprintf(stderr, "wsi_comb_green_px %u %u %u %u\n", px[0], px[1], px[2], px[3]);
+    if (sr == VK_SUCCESS && g_comb_green_n < WSI_COMB_GREEN_MAX) {
+        g_comb_green[g_comb_green_n].dev = dev;
+        g_comb_green[g_comb_green_n].img = img;
+        g_comb_green[g_comb_green_n].mem = mem;
+        g_comb_green[g_comb_green_n].view = view;
+        g_comb_green_n++;
+    } else view = VK_NULL_HANDLE;
+    if (getenv("WSI_COMB_DEBUG"))
+        fprintf(stderr, "wsi_comb_green dev=%llx view=%llx sr=%d\n",
+                (unsigned long long)dev, (unsigned long long)view, (int)sr);
+    pthread_mutex_unlock(&g_comb_mu);
+    return view;
+}
+
+#define WSI_DUT_MAX 128
+#define WSI_DUT_ENTRIES 64
+
+static struct {
+    VkDescriptorUpdateTemplate tmpl;
+    VkPipelineLayout layout;
+    VkDescriptorSetLayout dsl;
+    uint32_t n;
+    struct { uint32_t binding, type, off; } e[WSI_DUT_ENTRIES];
+} g_duts[WSI_DUT_MAX];
+static int g_dut_n;
+static int g_dut_updates;
+static int g_comb_updates;
+
+#define WSI_OVR_SETS 256
+static VkDescriptorSet g_ovr_sets[WSI_OVR_SETS];
+static int g_ovr_set_n;
+static struct { VkDevice dev; VkDescriptorSetLayout dsl; VkDescriptorSet set; } g_ovr_cache[8];
+static int g_ovr_cache_n;
+
+static VkDescriptorSet wsi_comb_override_set(VkDevice dev, VkDescriptorSetLayout dsl) {
+    for (int i = 0; i < g_ovr_cache_n; i++)
+        if (g_ovr_cache[i].dev == dev && g_ovr_cache[i].dsl == dsl)
+            return g_ovr_cache[i].set;
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    if (!gd || !dsl) return VK_NULL_HANDLE;
+    PFN_vkCreateDescriptorPool cdp = (PFN_vkCreateDescriptorPool)gd(dev, "vkCreateDescriptorPool");
+    PFN_vkAllocateDescriptorSets ads = (PFN_vkAllocateDescriptorSets)gd(dev, "vkAllocateDescriptorSets");
+    PFN_vkUpdateDescriptorSets uds = (PFN_vkUpdateDescriptorSets)gd(dev, "vkUpdateDescriptorSets");
+    if (!cdp || !ads || !uds) return VK_NULL_HANDLE;
+    VkDescriptorPoolSize ps[2] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLER, 1 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+    };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (cdp(dev, &dpci, NULL, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dsai.descriptorPool = pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (ads(dev, &dsai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkSampler s = wsi_comb_default_sampler(dev);
+    VkImageView gv = wsi_comb_green_view(dev);
+    VkDescriptorImageInfo si = { };
+    si.sampler = s;
+    VkDescriptorImageInfo ci = { };
+    ci.sampler = s;
+    ci.imageView = gv;
+    ci.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet w[2] = { };
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = set; w[0].dstBinding = 0; w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; w[0].pImageInfo = &si;
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = set; w[1].dstBinding = 1; w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[1].pImageInfo = &ci;
+    uds(dev, 2, w, 0, NULL);
+    if (g_ovr_cache_n < 8) {
+        g_ovr_cache[g_ovr_cache_n].dev = dev;
+        g_ovr_cache[g_ovr_cache_n].dsl = dsl;
+        g_ovr_cache[g_ovr_cache_n].set = set;
+        g_ovr_cache_n++;
+    }
+    if (getenv("WSI_COMB_DEBUG"))
+        fprintf(stderr, "wsi_comb_ovrset dev=%llx dsl=%llx set=%llx gv=%llx s=%llx\n",
+                (unsigned long long)dev, (unsigned long long)dsl, (unsigned long long)set,
+                (unsigned long long)gv, (unsigned long long)s);
+    return set;
+}
+
+static VkResult VKAPI_CALL wsi_track_CreateDescriptorUpdateTemplate(VkDevice dev,
+        const VkDescriptorUpdateTemplateCreateInfo* ci, const VkAllocationCallbacks* a,
+        VkDescriptorUpdateTemplate* out) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkCreateDescriptorUpdateTemplate real = gd ? (PFN_vkCreateDescriptorUpdateTemplate)gd(dev, "vkCreateDescriptorUpdateTemplate") : NULL;
+    if (!real) real = gd ? (PFN_vkCreateDescriptorUpdateTemplate)gd(dev, "vkCreateDescriptorUpdateTemplateKHR") : NULL;
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDescriptorUpdateTemplateEntry* mod = NULL;
+    VkDescriptorUpdateTemplateCreateInfo ci2;
+    const VkDescriptorUpdateTemplateCreateInfo* use_ci = ci;
+    if (ci && wsi_combined_sampler_enabled() && !getenv("WSI_COMB_NO_TMPL") && ci->descriptorUpdateEntryCount) {
+        mod = calloc(ci->descriptorUpdateEntryCount, sizeof *mod);
+        if (mod) {
+            for (uint32_t i = 0; i < ci->descriptorUpdateEntryCount; i++) {
+                mod[i] = ci->pDescriptorUpdateEntries[i];
+                if (mod[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+                    mod[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            }
+            ci2 = *ci;
+            ci2.pDescriptorUpdateEntries = mod;
+            use_ci = &ci2;
+        }
+    }
+    VkResult r = real(dev, use_ci, a, out);
+    if (mod) {
+        if (getenv("WSI_COMB_DEBUG")) {
+            fprintf(stderr, "wsi_comb_tmpl dev=%llx layout=%llx r=%d", (unsigned long long)dev,
+                    (unsigned long long)ci->pipelineLayout, r);
+            for (uint32_t i = 0; i < ci->descriptorUpdateEntryCount && i < 16; i++)
+                fprintf(stderr, " b%u:%d->%d", mod[i].dstBinding, (int)ci->pDescriptorUpdateEntries[i].descriptorType,
+                        (int)mod[i].descriptorType);
+            fprintf(stderr, "\n");
+        }
+        free(mod);
+    }
+    if (r == VK_SUCCESS && out && ci) {
+        int slot = (g_dut_n < WSI_DUT_MAX) ? g_dut_n++ : -1;
+        if (slot >= 0) {
+            g_duts[slot].tmpl = *out;
+            g_duts[slot].layout = ci->pipelineLayout;
+            g_duts[slot].dsl = ci->descriptorSetLayout;
+            uint32_t nc = ci->descriptorUpdateEntryCount < WSI_DUT_ENTRIES ? ci->descriptorUpdateEntryCount : WSI_DUT_ENTRIES;
+            g_duts[slot].n = nc;
+            for (uint32_t i = 0; i < nc; i++) {
+                g_duts[slot].e[i].binding = ci->pDescriptorUpdateEntries[i].dstBinding;
+                g_duts[slot].e[i].type = (uint32_t)ci->pDescriptorUpdateEntries[i].descriptorType;
+                g_duts[slot].e[i].off = (uint32_t)ci->pDescriptorUpdateEntries[i].offset;
+            }
+        }
+    }
+    return r;
+}
+
+static void VKAPI_CALL wsi_track_UpdateDescriptorSetWithTemplate(VkDevice dev,
+        VkDescriptorSet set, VkDescriptorUpdateTemplate tmpl, const void* data) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkUpdateDescriptorSetWithTemplate real = gd ? (PFN_vkUpdateDescriptorSetWithTemplate)gd(dev, "vkUpdateDescriptorSetWithTemplate") : NULL;
+    if (!real) real = gd ? (PFN_vkUpdateDescriptorSetWithTemplate)gd(dev, "vkUpdateDescriptorSetWithTemplateKHR") : NULL;
+    if (!real) return;
+    int rec_idx = -1;
+    for (int i = 0; i < g_dut_n; i++) if (g_duts[i].tmpl == tmpl) { rec_idx = i; break; }
+    if (rec_idx >= 0 && data && wsi_combined_sampler_enabled()) {
+        int has_sampled = 0;
+        for (uint32_t j = 0; j < g_duts[rec_idx].n; j++)
+            if (g_duts[rec_idx].e[j].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) has_sampled = 1;
+        if (has_sampled && getenv("WSI_COMB_OVERRIDE_SET") && g_ovr_set_n < WSI_OVR_SETS) {
+            int found = 0;
+            for (int k = 0; k < g_ovr_set_n; k++) if (g_ovr_sets[k] == set) { found = 1; break; }
+            if (!found) g_ovr_sets[g_ovr_set_n++] = set;
+        }
+        char* pdata = (char*)data;
+        for (uint32_t j = 0; j < g_duts[rec_idx].n; j++) {
+            if (g_duts[rec_idx].e[j].type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) continue;
+            uint32_t img_binding = g_duts[rec_idx].e[j].binding;
+            uint32_t smp_binding = wsi_comb_find_sampler_binding(g_duts[rec_idx].layout, img_binding);
+            VkSampler samp = VK_NULL_HANDLE;
+            if (smp_binding != 0xffffffffu) {
+                for (uint32_t k = 0; k < g_duts[rec_idx].n; k++)
+                    if (g_duts[rec_idx].e[k].binding == smp_binding &&
+                        g_duts[rec_idx].e[k].type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                        samp = *(const VkSampler*)(pdata + g_duts[rec_idx].e[k].off);
+                        break;
+                    }
+            }
+            if (samp == VK_NULL_HANDLE) {
+                for (uint32_t k = 0; k < g_duts[rec_idx].n; k++)
+                    if (g_duts[rec_idx].e[k].type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                        VkSampler s = *(const VkSampler*)(pdata + g_duts[rec_idx].e[k].off);
+                        if (s != VK_NULL_HANDLE) { samp = s; break; }
+                    }
+            }
+            if (samp == VK_NULL_HANDLE) samp = wsi_comb_default_sampler(dev);
+            VkDescriptorImageInfo* ii = (VkDescriptorImageInfo*)(pdata + g_duts[rec_idx].e[j].off);
+            ii->sampler = samp;
+            if ((getenv("WSI_BC_DEBUG") || getenv("WSI_COMB_DEBUG")) && g_comb_updates < 12) {
+                g_comb_updates++;
+                fprintf(stderr, "wsi_comb_upd dev=%llx set=%llx b%u<-s%u smp=%llx img=%llx\n",
+                        (unsigned long long)dev, (unsigned long long)set, img_binding, smp_binding,
+                        (unsigned long long)samp, (unsigned long long)ii->imageView);
+            }
+        }
+    }
+    if (getenv("WSI_BC_DEBUG") && g_dut_updates < 40 && rec_idx >= 0) {
+        g_dut_updates++;
+        fprintf(stderr, "wsi_updtmpl dev=%llx set=%llx tmpl=%llx data=%p", (unsigned long long)dev,
+                (unsigned long long)set, (unsigned long long)tmpl, data);
+        for (uint32_t j = 0; j < g_duts[rec_idx].n; j++) {
+            uint32_t t = g_duts[rec_idx].e[j].type;
+            const char* p = (const char*)data + g_duts[rec_idx].e[j].off;
+            if (t == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                VkSampler s = *(const VkSampler*)p;
+                fprintf(stderr, " [b%u S %llx]", g_duts[rec_idx].e[j].binding, (unsigned long long)s);
+            } else if (t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                       t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                const VkDescriptorImageInfo* ii = (const VkDescriptorImageInfo*)p;
+                fprintf(stderr, " [b%u I t%d s=%llx v=%llx l=%d]", g_duts[rec_idx].e[j].binding, t,
+                        (unsigned long long)ii->sampler, (unsigned long long)ii->imageView, (int)ii->imageLayout);
+            } else {
+                fprintf(stderr, " [b%u t%d]", g_duts[rec_idx].e[j].binding, t);
+            }
+        }
+        fprintf(stderr, "\n");
+    }
+    if (rec_idx >= 0 && data && wsi_combined_sampler_enabled() && getenv("WSI_COMB_DIRECT_UPDATE")) {
+        uint32_t n = g_duts[rec_idx].n;
+        VkWriteDescriptorSet* writes = calloc(n, sizeof *writes);
+        VkDescriptorImageInfo* infos = calloc(n, sizeof *infos);
+        VkDescriptorBufferInfo* bufs = calloc(n, sizeof *bufs);
+        if (writes && infos && bufs) {
+            uint32_t nw = 0;
+            for (uint32_t j = 0; j < n; j++) {
+                uint32_t ot = g_duts[rec_idx].e[j].type;
+                uint32_t nt = ot == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : ot;
+                const char* p = (const char*)data + g_duts[rec_idx].e[j].off;
+                VkWriteDescriptorSet* w = &writes[nw];
+                w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w->dstSet = set;
+                w->dstBinding = g_duts[rec_idx].e[j].binding;
+                w->dstArrayElement = 0;
+                w->descriptorCount = 1;
+                w->descriptorType = (VkDescriptorType)nt;
+                if (nt == VK_DESCRIPTOR_TYPE_SAMPLER || nt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                    nt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || nt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    infos[nw] = *(const VkDescriptorImageInfo*)p;
+                    if (ot == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                        uint32_t sb = wsi_comb_find_sampler_binding(g_duts[rec_idx].layout,
+                                g_duts[rec_idx].e[j].binding);
+                        VkSampler s = VK_NULL_HANDLE;
+                        if (sb != 0xffffffffu) {
+                            for (uint32_t k = 0; k < n; k++)
+                                if (g_duts[rec_idx].e[k].binding == sb &&
+                                    g_duts[rec_idx].e[k].type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                                    s = *(const VkSampler*)((const char*)data + g_duts[rec_idx].e[k].off);
+                                    break;
+                                }
+                        }
+                        if (s == VK_NULL_HANDLE) {
+                            for (uint32_t k = 0; k < n; k++)
+                                if (g_duts[rec_idx].e[k].type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                                    VkSampler s2 = *(const VkSampler*)((const char*)data + g_duts[rec_idx].e[k].off);
+                                    if (s2 != VK_NULL_HANDLE) { s = s2; break; }
+                                }
+                        }
+                        if (s == VK_NULL_HANDLE || getenv("WSI_COMB_FORCE_DEFAULT_SAMPLER"))
+                            s = wsi_comb_default_sampler(dev);
+                        infos[nw].sampler = s;
+                        if (getenv("WSI_COMB_DUMMY_GREEN")) {
+                            VkImageView gv = wsi_comb_green_view(dev);
+                            if (gv) {
+                                infos[nw].imageView = gv;
+                                infos[nw].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            }
+                        }
+                        if (getenv("WSI_COMB_DEBUG"))
+                            fprintf(stderr, "wsi_comb_direct dev=%llx set=%llx b%u<-s%u smp=%llx img=%llx l=%d\n",
+                                    (unsigned long long)dev, (unsigned long long)set,
+                                    g_duts[rec_idx].e[j].binding, sb,
+                                    (unsigned long long)s, (unsigned long long)infos[nw].imageView,
+                                    (int)infos[nw].imageLayout);
+                    }
+                    w->pImageInfo = &infos[nw];
+                } else if (nt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || nt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                           nt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                           nt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                    bufs[nw] = *(const VkDescriptorBufferInfo*)p;
+                    w->pBufferInfo = &bufs[nw];
+                }
+                nw++;
+            }
+            PFN_vkGetDeviceProcAddr gd2 = wsi_real_gdpa_get();
+            PFN_vkUpdateDescriptorSets ur = gd2 ? (PFN_vkUpdateDescriptorSets)gd2(dev, "vkUpdateDescriptorSets") : NULL;
+            if (getenv("WSI_COMB_DEBUG"))
+                fprintf(stderr, "wsi_comb_direct_call dev=%llx nw=%u ur=%p\n",
+                        (unsigned long long)dev, nw, (void*)ur);
+            if (ur) ur(dev, nw, writes, 0, NULL);
+        }
+        free(writes); free(infos); free(bufs);
+        return;
+    }
+    real(dev, set, tmpl, data);
+}
+
+static VkResult VKAPI_CALL wsi_track_CreateRenderPass(VkDevice dev,
+        const VkRenderPassCreateInfo* ci, const VkAllocationCallbacks* a, VkRenderPass* out) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkCreateRenderPass real = gd ? (PFN_vkCreateRenderPass)gd(dev, "vkCreateRenderPass") : NULL;
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = real(dev, ci, a, out);
+    if (getenv("WSI_COMB_DEBUG") && ci) {
+        fprintf(stderr, "wsi_renderpass rp=%llx r=%d attN=%u subN=%u", (unsigned long long)(out ? *out : 0), r,
+                ci->attachmentCount, ci->subpassCount);
+        for (uint32_t i = 0; i < ci->attachmentCount && i < 4; i++)
+            fprintf(stderr, " [a%u fmt=%d load=%d store=%d il=%d fl=%d]", i,
+                    (int)ci->pAttachments[i].format, (int)ci->pAttachments[i].loadOp,
+                    (int)ci->pAttachments[i].storeOp, (int)ci->pAttachments[i].initialLayout,
+                    (int)ci->pAttachments[i].finalLayout);
+        if (ci->subpassCount && ci->pSubpasses)
+            fprintf(stderr, " sub0color=%u", ci->pSubpasses[0].colorAttachmentCount);
+        fprintf(stderr, "\n");
+    }
+    return r;
+}
+
+static VkResult VKAPI_CALL wsi_track_CreateDescriptorSetLayout(VkDevice dev,
+        const VkDescriptorSetLayoutCreateInfo* ci, const VkAllocationCallbacks* a,
+        VkDescriptorSetLayout* out) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkCreateDescriptorSetLayout real = gd ? (PFN_vkCreateDescriptorSetLayout)gd(dev, "vkCreateDescriptorSetLayout") : NULL;
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDescriptorSetLayoutBinding* mod = NULL;
+    const VkDescriptorSetLayoutBinding* use_b = ci ? ci->pBindings : NULL;
+    if (ci && ci->bindingCount && wsi_combined_sampler_enabled() && !getenv("WSI_COMB_NO_LAYOUT")) {
+        mod = calloc(ci->bindingCount, sizeof *mod);
+        if (mod) {
+            for (uint32_t i = 0; i < ci->bindingCount; i++) {
+                mod[i] = ci->pBindings[i];
+                if (mod[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+                    mod[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            }
+            use_b = mod;
+        }
+    }
+    VkDescriptorSetLayoutCreateInfo ci2;
+    const VkDescriptorSetLayoutCreateInfo* use_ci = ci;
+    if (ci && mod) { ci2 = *ci; ci2.pBindings = use_b; use_ci = &ci2; }
+    VkResult r = real(dev, use_ci, a, out);
+    if (mod) {
+        if (getenv("WSI_COMB_DEBUG")) {
+            fprintf(stderr, "wsi_comb_layout dev=%llx", (unsigned long long)dev);
+            for (uint32_t i = 0; i < ci->bindingCount && i < 8; i++)
+                fprintf(stderr, " b%u:%d->%d", mod[i].binding,
+                        (int)ci->pBindings[i].descriptorType, (int)mod[i].descriptorType);
+            fprintf(stderr, " r=%d\n", r);
+        }
+        free(mod);
+    }
+    if (getenv("WSI_BC_DEBUG") && ci) {
+        fprintf(stderr, "wsi_dslayout dev=%llx n=%u", (unsigned long long)dev, ci->bindingCount);
+        for (uint32_t i = 0; i < ci->bindingCount && i < 8; i++)
+            fprintf(stderr, " [b%u t=%d c=%u s=0x%x]", ci->pBindings[i].binding,
+                    (int)ci->pBindings[i].descriptorType, ci->pBindings[i].descriptorCount,
+                    ci->pBindings[i].stageFlags);
+        fprintf(stderr, "\n");
+    }
+    return r;
+}
+
+static VkResult VKAPI_CALL wsi_track_CreateDescriptorPool(VkDevice dev,
+        const VkDescriptorPoolCreateInfo* ci, const VkAllocationCallbacks* a, VkDescriptorPool* out) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkCreateDescriptorPool real = gd ? (PFN_vkCreateDescriptorPool)gd(dev, "vkCreateDescriptorPool") : NULL;
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!ci || !wsi_combined_sampler_enabled() || getenv("WSI_COMB_NO_POOL") || !ci->poolSizeCount)
+        return real(dev, ci, a, out);
+    uint32_t n = ci->poolSizeCount;
+    VkDescriptorPoolSize* sizes = calloc(n + 1, sizeof *sizes);
+    if (!sizes) return real(dev, ci, a, out);
+    uint32_t outn = 0, sampled = 0; int has_comb = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            sampled += ci->pPoolSizes[i].descriptorCount;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) continue;
+        sizes[outn] = ci->pPoolSizes[i];
+        if (sizes[outn].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            sizes[outn].descriptorCount += sampled;
+            has_comb = 1;
+        }
+        outn++;
+    }
+    if (!has_comb && sampled) {
+        sizes[outn].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        sizes[outn].descriptorCount = sampled;
+        outn++;
+    }
+    VkDescriptorPoolCreateInfo ci2 = *ci;
+    ci2.pPoolSizes = sizes; ci2.poolSizeCount = outn;
+    VkResult r = real(dev, &ci2, a, out);
+    free(sizes);
+    return r;
+}
+
+static void VKAPI_CALL wsi_track_UpdateDescriptorSets(VkDevice dev, uint32_t nw,
+        const VkWriteDescriptorSet* pw, uint32_t nc, const VkCopyDescriptorSet* pc) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkUpdateDescriptorSets real = gd ? (PFN_vkUpdateDescriptorSets)gd(dev, "vkUpdateDescriptorSets") : NULL;
+    if (!real) return;
+    if (getenv("WSI_BC_DEBUG")) {
+        for (uint32_t i = 0; i < nw && i < 8; i++) {
+            const VkWriteDescriptorSet* w = &pw[i];
+            unsigned long long img = 0, smp = 0;
+            if (w->pImageInfo && w->descriptorCount) {
+                if (w->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) smp = (unsigned long long)w->pImageInfo[0].sampler;
+                else { img = (unsigned long long)w->pImageInfo[0].imageView; smp = (unsigned long long)w->pImageInfo[0].sampler; }
+            }
+            fprintf(stderr, "wsi_updds dev=%llx set=%llx bind=%u type=%d n=%u img=%llx smp=%llx\n",
+                    (unsigned long long)dev, (unsigned long long)w->dstSet, w->dstBinding,
+                    (int)w->descriptorType, w->descriptorCount, img, smp);
+        }
+    }
+    real(dev, nw, pw, nc, pc);
+}
+
+static VkResult VKAPI_CALL wsi_track_AllocateCommandBuffers(VkDevice dev,
+        const VkCommandBufferAllocateInfo* ai, VkCommandBuffer* cbs) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkAllocateCommandBuffers real = gd ? (PFN_vkAllocateCommandBuffers)gd(dev, "vkAllocateCommandBuffers") : NULL;
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = real(dev, ai, cbs);
+    if (r == VK_SUCCESS && cbs) {
+        pthread_mutex_lock(&g_cb_mu);
+        for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
+            VkCommandBuffer cb = cbs[i];
+            int found = -1;
+            for (int j = 0; j < g_cb_dev_n; j++) if (g_cb_devs[j].cb == cb) { found = j; break; }
+            if (found < 0 && g_cb_dev_n < WSI_CB_TRACK_MAX) found = g_cb_dev_n++;
+            if (found >= 0) { g_cb_devs[found].cb = cb; g_cb_devs[found].dev = dev; }
+        }
+        pthread_mutex_unlock(&g_cb_mu);
+    }
+    return r;
+}
+
+static VkDevice wsi_cb_device(VkCommandBuffer cb) {
+    VkDevice d = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_cb_mu);
+    for (int i = 0; i < g_cb_dev_n; i++) if (g_cb_devs[i].cb == cb) { d = g_cb_devs[i].dev; break; }
+    pthread_mutex_unlock(&g_cb_mu);
+    return d ? d : (g_c ? g_c->dev : VK_NULL_HANDLE);
+}
+
+static void VKAPI_CALL wsi_track_BindBufferMemory(VkDevice dev, VkBuffer buf, VkDeviceMemory mem,
+        VkDeviceSize off) {
+    PFN_vkBindBufferMemory real = (PFN_vkBindBufferMemory)wsi_real_gdpa_get()(dev, "vkBindBufferMemory");
+    if (!real) return;
+    real(dev, buf, mem, off);
+    pthread_mutex_lock(&g_map_mu);
+    int found = -1;
+    for (int i = 0; i < g_buf_bind_n; i++)
+        if (g_buf_binds[i].buf == buf) { found = i; break; }
+    if (found < 0 && g_buf_bind_n < WSI_BUF_TRACK_MAX) found = g_buf_bind_n++;
+    if (found >= 0) {
+        g_buf_binds[found].buf = buf;
+        g_buf_binds[found].mem = mem;
+        g_buf_binds[found].off = off;
+    }
+    pthread_mutex_unlock(&g_map_mu);
+}
+
+static VkResult VKAPI_CALL wsi_track_MapMemory(VkDevice dev, VkDeviceMemory mem, VkDeviceSize off,
+        VkDeviceSize size, VkMemoryMapFlags flags, void** pp) {
+    PFN_vkMapMemory real = (PFN_vkMapMemory)wsi_real_gdpa_get()(dev, "vkMapMemory");
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = real(dev, mem, off, size, flags, pp);
+    if (r == VK_SUCCESS && pp) {
+        pthread_mutex_lock(&g_map_mu);
+        int found = -1;
+        for (int i = 0; i < g_mem_map_n; i++)
+            if (g_mem_maps[i].mem == mem) { found = i; break; }
+        if (found < 0 && g_mem_map_n < WSI_MEM_MAP_MAX) found = g_mem_map_n++;
+        if (found >= 0) {
+            g_mem_maps[found].mem = mem;
+            g_mem_maps[found].ptr = *pp;
+            g_mem_maps[found].off = off;
+            g_mem_maps[found].size = size;
+        }
+        pthread_mutex_unlock(&g_map_mu);
+    }
+    return r;
+}
+
+static void VKAPI_CALL wsi_track_UnmapMemory(VkDevice dev, VkDeviceMemory mem) {
+    PFN_vkUnmapMemory real = (PFN_vkUnmapMemory)wsi_real_gdpa_get()(dev, "vkUnmapMemory");
+    pthread_mutex_lock(&g_map_mu);
+    for (int i = 0; i < g_mem_map_n; i++)
+        if (g_mem_maps[i].mem == mem) {
+            g_mem_maps[i] = g_mem_maps[--g_mem_map_n];
+            break;
+        }
+    pthread_mutex_unlock(&g_map_mu);
+    if (real) real(dev, mem);
+}
+
+static void* wsi_get_mapped_ptr(VkBuffer buf, VkDeviceSize offset) {
+    void* res = NULL;
+    pthread_mutex_lock(&g_map_mu);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize base = 0;
+    for (int i = 0; i < g_buf_bind_n; i++)
+        if (g_buf_binds[i].buf == buf) {
+            mem = g_buf_binds[i].mem;
+            base = g_buf_binds[i].off + offset;
+            break;
+        }
+    if (mem != VK_NULL_HANDLE) {
+        for (int i = 0; i < g_mem_map_n; i++)
+            if (g_mem_maps[i].mem == mem && g_mem_maps[i].ptr && base >= g_mem_maps[i].off &&
+                (g_mem_maps[i].size == VK_WHOLE_SIZE ||
+                 base < g_mem_maps[i].off + g_mem_maps[i].size)) {
+                res = (char*)g_mem_maps[i].ptr + (base - g_mem_maps[i].off);
+                break;
+            }
+    }
+    pthread_mutex_unlock(&g_map_mu);
+    return res;
+}
+
+#define WSI_CPU_STAGE_MAX 4096
+typedef struct { VkCommandBuffer cb; VkDevice dev; VkBuffer buf; VkDeviceMemory mem; } wsi_cpu_stage_t;
+static wsi_cpu_stage_t g_cpu_stages[WSI_CPU_STAGE_MAX];
+static int g_cpu_stage_n;
+static pthread_mutex_t g_stage_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void wsi_cpu_cleanup_cb(VkCommandBuffer cb, int all) {
+    if (getenv("WSI_BC_KEEP_STAGE")) return;
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    if (!gd || !g_c) return;
+    PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gd(g_c->dev, "vkDestroyBuffer");
+    PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gd(g_c->dev, "vkFreeMemory");
+    if (!db || !fm) return;
+    pthread_mutex_lock(&g_stage_mu);
+    for (int i = 0; i < g_cpu_stage_n; ) {
+        if (all || g_cpu_stages[i].cb == cb) {
+            VkDevice sd = g_cpu_stages[i].dev ? g_cpu_stages[i].dev : g_c->dev;
+            db(sd, g_cpu_stages[i].buf, NULL);
+            fm(sd, g_cpu_stages[i].mem, NULL);
+            g_cpu_stages[i] = g_cpu_stages[--g_cpu_stage_n];
+        } else i++;
+    }
+    pthread_mutex_unlock(&g_stage_mu);
+}
+
+static int wsi_cpu_alloc_stage(VkCommandBuffer cb, size_t size, VkBuffer* out_buf,
+        VkDeviceMemory* out_mem, void** out_ptr) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    if (!gd || !g_c) return 0;
+    VkDevice dev = wsi_cb_device(cb);
+    if (!dev) return 0;
+    PFN_vkCreateBuffer cb_fn = (PFN_vkCreateBuffer)gd(dev, "vkCreateBuffer");
+    PFN_vkGetBufferMemoryRequirements req_fn = (PFN_vkGetBufferMemoryRequirements)gd(dev, "vkGetBufferMemoryRequirements");
+    PFN_vkAllocateMemory am = (PFN_vkAllocateMemory)gd(dev, "vkAllocateMemory");
+    PFN_vkBindBufferMemory bbm = (PFN_vkBindBufferMemory)gd(dev, "vkBindBufferMemory");
+    PFN_vkMapMemory mm = (PFN_vkMapMemory)gd(dev, "vkMapMemory");
+    PFN_vkGetPhysicalDeviceMemoryProperties gmp = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        g_real_gipa(g_c->inst, "vkGetPhysicalDeviceMemoryProperties");
+    if (!cb_fn || !req_fn || !am || !bbm || !mm || !gmp) return 0;
+    VkPhysicalDeviceMemoryProperties mp;
+    gmp(g_c->pd, &mp);
+    uint32_t ti = ~0u;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((mp.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            ti = i; break;
+        }
+    if (ti == ~0u) return 0;
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bi.size = size < 4096 ? 4096 : size;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (cb_fn(dev, &bi, NULL, &buf) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr;
+    req_fn(dev, buf, &mr);
+    if (!(mr.memoryTypeBits & (1u << ti))) {
+        ti = ~0u;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+            if ((mr.memoryTypeBits & (1u << i)) &&
+                (mp.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { ti = i; break; }
+    }
+    if (ti == ~0u) {
+        PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer");
+        if (db) db(dev, buf, NULL);
+        return 0;
+    }
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = ti;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (am(dev, &ai, NULL, &mem) != VK_SUCCESS) {
+        PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer");
+        if (db) db(dev, buf, NULL);
+        return 0;
+    }
+    if (bbm(dev, buf, mem, 0) != VK_SUCCESS) {
+        PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer");
+        PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gd(dev, "vkFreeMemory");
+        if (db) db(dev, buf, NULL);
+        if (fm) fm(dev, mem, NULL);
+        return 0;
+    }
+    void* ptr = NULL;
+    if (mm(dev, mem, 0, mr.size, 0, &ptr) != VK_SUCCESS) {
+        PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer");
+        PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gd(dev, "vkFreeMemory");
+        if (db) db(dev, buf, NULL);
+        if (fm) fm(dev, mem, NULL);
+        return 0;
+    }
+    pthread_mutex_lock(&g_stage_mu);
+    int slot = (g_cpu_stage_n < WSI_CPU_STAGE_MAX) ? g_cpu_stage_n++ : -1;
+    if (slot >= 0) {
+        g_cpu_stages[slot].cb = cb;
+        g_cpu_stages[slot].dev = dev;
+        g_cpu_stages[slot].buf = buf;
+        g_cpu_stages[slot].mem = mem;
+    }
+    pthread_mutex_unlock(&g_stage_mu);
+    if (slot < 0) {
+        PFN_vkDestroyBuffer db = (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer");
+        PFN_vkFreeMemory fm = (PFN_vkFreeMemory)gd(dev, "vkFreeMemory");
+        if (db) db(dev, buf, NULL);
+        if (fm) fm(dev, mem, NULL);
+        return 0;
+    }
+    *out_buf = buf; *out_mem = mem; *out_ptr = ptr;
+    if (getenv("WSI_SHADER_DEBUG") || getenv("WSI_BC_DEBUG"))
+        fprintf(stderr, "wsi_cpu_stage pid=%d dev=%llx buf=%llx mem=%llx size=%zu req=%llu ti=%u\n",
+                (int)getpid(), (unsigned long long)dev, (unsigned long long)buf, (unsigned long long)mem,
+                size, (unsigned long long)mr.size, ti);
+    return 1;
+}
+
+static int wsi_bc_cpu_copy(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout layout,
+        uint32_t n, const VkBufferImageCopy* r) {
+    if (!getenv("WSI_BC_CPU_DECODE") || n != 1 || !r) return 0;
+    if (!vkdtc_cpu_supported(dst)) return 0;
+    const VkBufferImageCopy* reg = &r[0];
+    uint32_t w = reg->imageExtent.width, h = reg->imageExtent.height;
+    uint32_t layers = reg->imageSubresource.layerCount;
+    if (!w || !h || !layers || reg->imageExtent.depth != 1) return 0;
+    if (reg->imageOffset.x || reg->imageOffset.y || reg->imageOffset.z) return 0;
+    uint32_t src_row = reg->bufferRowLength ? reg->bufferRowLength : w;
+    uint32_t src_img = reg->bufferImageHeight ? reg->bufferImageHeight : h;
+    const void* srcp = (const void*)wsi_get_mapped_ptr(src, reg->bufferOffset);
+    if (!srcp) return 0;
+    if (getenv("WSI_BC_CPU_RAWCOPY_TEST")) {
+        wbc.CmdCopyBufferToImage(cb, src, dst, layout, 1, reg);
+        return 1;
+    }
+    if (getenv("WSI_BC_CPU_MINCOPY_TEST")) {
+        VkBufferImageCopy cr; memset(&cr, 0, sizeof cr);
+        cr.imageSubresource = reg->imageSubresource;
+        cr.imageExtent = (VkExtent3D){1, 1, 1};
+        wbc.CmdCopyBufferToImage(cb, src, dst, layout, 1, &cr);
+        return 1;
+    }
+    if (getenv("WSI_SHADER_DEBUG") || getenv("WSI_BC_DEBUG"))
+        fprintf(stderr, "wsi_cpu_bc pid=%d cb=%llx dev=%llx dst=%llx %ux%u layers=%u\n",
+                (int)getpid(), (unsigned long long)cb, (unsigned long long)wsi_cb_device(cb),
+                (unsigned long long)dst, w, h, layers);
+    size_t size = (size_t)w * h * layers * 4u;
+    VkBuffer sbuf; VkDeviceMemory smem; void* sptr = NULL;
+    if (!wsi_cpu_alloc_stage(cb, size, &sbuf, &smem, &sptr)) return 0;
+    if (!vkdtc_cpu_decode_region(dst, reg, srcp, src_row, src_img, sptr, w, w * h * 4u)) {
+        PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+        VkDevice dev = wsi_cb_device(cb);
+        PFN_vkDestroyBuffer db = gd ? (PFN_vkDestroyBuffer)gd(dev, "vkDestroyBuffer") : NULL;
+        PFN_vkFreeMemory fm = gd ? (PFN_vkFreeMemory)gd(dev, "vkFreeMemory") : NULL;
+        pthread_mutex_lock(&g_stage_mu);
+        for (int i = 0; i < g_cpu_stage_n; i++) if (g_cpu_stages[i].buf == sbuf) {
+            g_cpu_stages[i] = g_cpu_stages[--g_cpu_stage_n]; break;
+        }
+        pthread_mutex_unlock(&g_stage_mu);
+        if (db) db(dev, sbuf, NULL);
+        if (fm) fm(dev, smem, NULL);
+        return 0;
+    }
+    if (getenv("WSI_BC_CPU_ALLOC_ONLY")) return 1;
+    if (getenv("WSI_BC_CPU_STAGE_MINCOPY")) {
+        VkBufferImageCopy cr; memset(&cr, 0, sizeof cr);
+        cr.imageSubresource = reg->imageSubresource;
+        cr.imageExtent = (VkExtent3D){1, 1, 1};
+        wbc.CmdCopyBufferToImage(cb, sbuf, dst, layout, 1, &cr);
+        return 1;
+    }
+    if (getenv("WSI_BC_CPU_CLEAR_TEST")) {
+        PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+        VkDevice cdev = wsi_cb_device(cb);
+        PFN_vkCmdClearColorImage cci = gd ? (PFN_vkCmdClearColorImage)gd(cdev, "vkCmdClearColorImage") : NULL;
+        if (getenv("WSI_BC_DEBUG"))
+            fprintf(stderr, "wsi_clear_img pid=%d dev=%llx cb=%llx img=%llx mip=%u cci=%p\n",
+                    (int)getpid(), (unsigned long long)cdev, (unsigned long long)cb,
+                    (unsigned long long)dst, reg->imageSubresource.mipLevel, (void*)cci);
+        if (cci) {
+            VkClearColorValue cv;
+            if (getenv("WSI_BC_CLEAR_MAGENTA")) {
+                cv.float32[0] = 1.0f; cv.float32[1] = 0.0f; cv.float32[2] = 1.0f; cv.float32[3] = 1.0f;
+            } else {
+                memset(&cv, 0, sizeof cv);
+            }
+            VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT,
+                reg->imageSubresource.mipLevel, 1,
+                reg->imageSubresource.baseArrayLayer, reg->imageSubresource.layerCount };
+            cci(cb, dst, layout, &cv, 1, &rr);
+        }
+        return 1;
+    }
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    PFN_vkCmdPipelineBarrier pb = gd ? (PFN_vkCmdPipelineBarrier)gd(wsi_cb_device(cb), "vkCmdPipelineBarrier") : NULL;
+    if (pb && !getenv("WSI_BC_CPU_NO_BARRIER")) {
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        pb(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+           0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    VkBufferImageCopy cr = r[0];
+    cr.bufferOffset = 0;
+    cr.bufferRowLength = 0;
+    cr.bufferImageHeight = 0;
+    wbc.CmdCopyBufferToImage(cb, sbuf, dst, layout, 1, &cr);
+    return 1;
+}
+
+static pthread_mutex_t g_bc_sync_mu = PTHREAD_MUTEX_INITIALIZER;
+static VkCommandPool g_bc_sync_pool;
+static VkCommandBuffer g_bc_sync_cmd;
+static VkFence g_bc_sync_fence;
+
+static int wsi_bc_sync_copy(VkBuffer src, VkImage dst, VkImageLayout layout,
+        uint32_t n, const VkBufferImageCopy* r) {
+    PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+    if (!gd || !g_c || !g_c->queue) return -1;
+    PFN_vkCreateCommandPool ccp = (PFN_vkCreateCommandPool)gd(g_c->dev, "vkCreateCommandPool");
+    PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)gd(g_c->dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)gd(g_c->dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gd(g_c->dev, "vkEndCommandBuffer");
+    PFN_vkResetCommandBuffer rcb = (PFN_vkResetCommandBuffer)gd(g_c->dev, "vkResetCommandBuffer");
+    PFN_vkCreateFence cf = (PFN_vkCreateFence)gd(g_c->dev, "vkCreateFence");
+    PFN_vkResetFences rf = (PFN_vkResetFences)gd(g_c->dev, "vkResetFences");
+    PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gd(g_c->dev, "vkQueueSubmit");
+    PFN_vkWaitForFences wf = (PFN_vkWaitForFences)gd(g_c->dev, "vkWaitForFences");
+    PFN_vkQueueWaitIdle qwi = (PFN_vkQueueWaitIdle)gd(g_c->dev, "vkQueueWaitIdle");
+    PFN_vkCmdPipelineBarrier cpb = (PFN_vkCmdPipelineBarrier)gd(g_c->dev, "vkCmdPipelineBarrier");
+    if (!ccp || !acb || !bcb || !ecb || !rcb || !cf || !rf || !qs || !wf || !qwi || !cpb) return -1;
+    pthread_mutex_lock(&g_bc_sync_mu);
+    if (!g_bc_sync_cmd) {
+        VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        pci.queueFamilyIndex = g_c->qfi;
+        if (ccp(g_c->dev, &pci, NULL, &g_bc_sync_pool) != VK_SUCCESS) { pthread_mutex_unlock(&g_bc_sync_mu); return -1; }
+        VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cai.commandPool = g_bc_sync_pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        if (acb(g_c->dev, &cai, &g_bc_sync_cmd) != VK_SUCCESS) { pthread_mutex_unlock(&g_bc_sync_mu); return -1; }
+        VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (cf(g_c->dev, &fci, NULL, &g_bc_sync_fence) != VK_SUCCESS) { pthread_mutex_unlock(&g_bc_sync_mu); return -1; }
+    }
+    vkdtc_cmd_reset(g_bc_sync_cmd);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (bcb(g_bc_sync_cmd, &bi) != VK_SUCCESS) { pthread_mutex_unlock(&g_bc_sync_mu); return -1; }
+    {
+        VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = layout;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = dst;
+        ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+        ib.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+        ib.srcAccessMask = 0;
+        ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        cpb(g_bc_sync_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, NULL, 0, NULL, 1, &ib);
+    }
+    int handled = vkdtc_copy_buffer_to_image(g_bc_sync_cmd, src, dst, layout, n, r);
+    if (!handled) {
+        ecb(g_bc_sync_cmd);
+        rcb(g_bc_sync_cmd, 0);
+        pthread_mutex_unlock(&g_bc_sync_mu);
+        return 0;
+    }
+    VkResult er = ecb(g_bc_sync_cmd);
+    if (er == VK_SUCCESS) {
+        rf(g_c->dev, 1, &g_bc_sync_fence);
+        VkTimelineSemaphoreSubmitInfoKHR tl = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR };
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.pNext = &tl;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &g_bc_sync_cmd;
+        pthread_mutex_lock(&g_queue_mutex);
+        VkResult sr = qs(g_c->queue, 1, &si, VK_NULL_HANDLE);
+        VkResult wr = sr;
+        if (sr == VK_SUCCESS) wr = qwi(g_c->queue);
+        pthread_mutex_unlock(&g_queue_mutex);
+        if (getenv("WSI_SHADER_DEBUG"))
+            fprintf(stderr, "wsi_sync_bc submit=%d wait=%d\n", sr, wr);
+    }
+    rcb(g_bc_sync_cmd, 0);
+    pthread_mutex_unlock(&g_bc_sync_mu);
+    return 1;
 }
 
 static void VKAPI_CALL wsi_bc_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst,
         VkImageLayout layout, uint32_t n, const VkBufferImageCopy* r) {
-    if (vkdtc_copy_buffer_to_image(cb, src, dst, layout, n, r)) return;
+    if (wsi_bc_cpu_copy(cb, src, dst, layout, n, r)) return;
+    if (getenv("WSI_BC_SYNC_DECODE") && vkdtc_has_image(dst)) {
+        if (getenv("WSI_SHADER_DEBUG"))
+            fprintf(stderr, "wsi_sync_info src=%llx dst=%llx layout=%d n=%u off0=%llu rl=%u ih=%u ext=%ux%u\n",
+                    (unsigned long long)src, (unsigned long long)dst, (int)layout, n,
+                    n ? (unsigned long long)r[0].bufferOffset : 0ull,
+                    n ? r[0].bufferRowLength : 0u, n ? r[0].bufferImageHeight : 0u,
+                    n ? r[0].imageExtent.width : 0u, n ? r[0].imageExtent.height : 0u);
+        if (wsi_bc_sync_copy(src, dst, layout, n, r) > 0) return;
+    }
+    int bc = vkdtc_copy_buffer_to_image(cb, src, dst, layout, n, r);
+    if (getenv("WSI_SHADER_DEBUG")) {
+        fprintf(stderr, "wsi_bcbuf2img pid=%d cb=%llx handled=%d n=%u layout=%d src=%llx dst=%llx\n",
+                (int)getpid(), (unsigned long long)cb, bc, n, (int)layout,
+                (unsigned long long)src, (unsigned long long)dst);
+        if (bc) {
+            for (uint32_t i = 0; i < n && i < 8; i++)
+                fprintf(stderr, "  r%u off=%llu rl=%u ih=%u mip=%u layer=%u/%u io=%u,%u,%u ie=%u,%u,%u\n",
+                        i, (unsigned long long)r[i].bufferOffset, r[i].bufferRowLength,
+                        r[i].bufferImageHeight, r[i].imageSubresource.mipLevel,
+                        r[i].imageSubresource.baseArrayLayer, r[i].imageSubresource.layerCount,
+                        r[i].imageOffset.x, r[i].imageOffset.y, r[i].imageOffset.z,
+                        r[i].imageExtent.width, r[i].imageExtent.height, r[i].imageExtent.depth);
+        }
+    }
+    if (bc) return;
     wbc.CmdCopyBufferToImage(cb, src, dst, layout, n, r);
 }
 
@@ -3025,22 +4689,27 @@ static void VKAPI_CALL wsi_bc_CmdCopyImageToBuffer2(VkCommandBuffer cb, const Vk
 #endif
 
 static VkResult VKAPI_CALL wsi_bc_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
-    vkdtc_cmd_reset(cb);
+    wsi_cpu_cleanup_cb(cb, 0);
+    if (!getenv("WSI_BC_NO_RESET")) vkdtc_cmd_reset(cb);
     return wbc.BeginCommandBuffer(cb, bi);
 }
 
 static VkResult VKAPI_CALL wsi_bc_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags fl) {
-    vkdtc_cmd_reset(cb);
+    wsi_cpu_cleanup_cb(cb, 0);
+    if (!getenv("WSI_BC_NO_RESET")) vkdtc_cmd_reset(cb);
     return wbc.ResetCommandBuffer(cb, fl);
 }
 
 static void VKAPI_CALL wsi_bc_FreeCommandBuffers(VkDevice d, VkCommandPool pool, uint32_t n,
         const VkCommandBuffer* cbs) {
-    for (uint32_t i = 0; i < n; i++) vkdtc_cmd_free(cbs[i]);
+    for (uint32_t i = 0; i < n; i++) { wsi_cpu_cleanup_cb(cbs[i], 0); vkdtc_cmd_free(cbs[i]); }
     wbc.FreeCommandBuffers(d, pool, n, cbs);
 }
 
 static void VKAPI_CALL wsi_bc_DestroyDevice(VkDevice d, const VkAllocationCallbacks* a) {
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_device_destroy pid=%d dev=%llx\n", (int)getpid(), (unsigned long long)d);
+    wsi_cpu_cleanup_cb(VK_NULL_HANDLE, 1);
     vkdtc_device_destroy();
     wsi_bc_ready = 0;
     if (wbc.DestroyDevice) wbc.DestroyDevice(d, a);
@@ -3070,6 +4739,8 @@ static void wsi_bc_device_created(VkDevice dev) { (void)dev; }
 #endif /* WSI_NO_BC */
 
 static VkResult wsi_device_created(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, VkDevice dev) {
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_device_created pid=%d dev=%llx\n", (int)getpid(), (unsigned long long)dev);
     g_c->pd  = pd;
     g_c->dev = dev;
     g_c->qfi = ci->queueCreateInfoCount ? ci->pQueueCreateInfos[0].queueFamilyIndex : 0;
@@ -3139,9 +4810,17 @@ static VkResult VKAPI_CALL wsi_CreateDevice(VkPhysicalDevice pd, const VkDeviceC
     VkPhysicalDeviceFeatures2 f2;
     wsi_hw_features(pd, &hw);
 
+    if (wsi_d3d11_compat()) {
+        for (const VkBaseInStructure* p = (const VkBaseInStructure*)c2.pNext; p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT)
+                ((VkPhysicalDeviceTransformFeedbackFeaturesEXT*)(uintptr_t)p)->geometryStreams = VK_FALSE;
+        }
+    }
+
     if (c2.pEnabledFeatures) {
         f1 = *c2.pEnabledFeatures;
-        if (wsi_clamp_features(&f1, &hw)) c2.pEnabledFeatures = &f1;
+        if (getenv("WSI_NO_CLAMP")) c2.pEnabledFeatures = &f1;
+        else if (wsi_clamp_features(&f1, &hw)) c2.pEnabledFeatures = &f1;
     }
 
     const VkBaseInStructure* head = (const VkBaseInStructure*)c2.pNext;
@@ -3323,7 +5002,19 @@ static PFN_vkVoidFunction wsi_real_dev_fn(VkDevice d, const char* core, const ch
 static VkResult VKAPI_CALL wsi_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
     PFN_vkWaitSemaphoresKHR fn = (PFN_vkWaitSemaphoresKHR)
         wsi_real_dev_fn(d, "vkWaitSemaphores", "vkWaitSemaphoresKHR");
-    return fn ? fn(d, pWaitInfo, timeout) : VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!fn) return VK_ERROR_FEATURE_NOT_PRESENT;
+    /* Mali returns VK_ERROR_DEVICE_LOST instead of VK_TIMEOUT for an
+     * unsignaled timeline semaphore when timeout > 0.  Poll with timeout 0. */
+    VkResult r = fn(d, pWaitInfo, 0);
+    if (r != VK_TIMEOUT || timeout == 0) return r;
+    uint64_t start = wsi_now_ns();
+    for (;;) {
+        if (timeout != UINT64_MAX && wsi_now_ns() - start >= timeout) return VK_TIMEOUT;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+        r = fn(d, pWaitInfo, 0);
+        if (r != VK_TIMEOUT) return r;
+    }
 }
 
 static VkResult VKAPI_CALL wsi_SignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* pSignalInfo) {
@@ -3366,6 +5057,8 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd,
         for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
             if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR)
                 ((VkPhysicalDeviceSynchronization2FeaturesKHR*)p)->synchronization2 = VK_TRUE;
+    wsi_forge_d3d11_core_features(&f->features);
+    wsi_forge_d3d11_pnext_features(f->pNext);
     for (VkBaseOutStructure* p = (VkBaseOutStructure*)f->pNext; p; p = p->pNext)
         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
             ((VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*)p)->swapchainMaintenance1 = VK_TRUE;
@@ -3440,6 +5133,611 @@ static void VKAPI_CALL wsi_GetPhysicalDeviceProperties(VkPhysicalDevice pd,
 typedef struct { const char* n; PFN_vkVoidFunction f; } wsi_ov;
 
 #define OV(name, fn) { name, (PFN_vkVoidFunction)(fn) }
+
+
+
+
+static int wsi_has_u32(const uint32_t* a, int n, uint32_t v) {
+    for (int i = 0; i < n; i++) if (a[i] == v) return 1;
+    return 0;
+}
+static uint32_t* wsi_strip_clip_spv(const uint32_t* in, size_t nwords, size_t* out_words) {
+    if (nwords < 5) return NULL;
+    uint32_t clipvars[16]; int ncv = 0;
+    size_t off = 5;
+    while (off < nwords) {
+        uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+        if (!wc || off + wc > nwords) break;
+        if (op == 71 && wc >= 4 && in[off+2] == 11 && (in[off+3] == 3 || in[off+3] == 4)) {
+            uint32_t t = in[off+1];
+            if (!wsi_has_u32(clipvars, ncv, t) && ncv < 16) clipvars[ncv++] = t;
+        }
+        off += wc;
+    }
+    if (!ncv) {
+        if (getenv("WSI_BC_DEBUG")) fprintf(stderr, "wsi_clipstrip caponly words=%zu\n", nwords);
+        int found = 0;
+        off = 5;
+        while (off < nwords) {
+            uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+            if (!wc || off + wc > nwords) break;
+            if (op == 17 && wc >= 2 && (in[off+1] == 32 || in[off+1] == 33)) { found = 1; break; }
+            off += wc;
+        }
+        if (!found) return NULL;
+        uint32_t* out = (uint32_t*)malloc(nwords * sizeof(uint32_t));
+        if (!out) return NULL;
+        size_t o = 0; off = 5;
+        for (size_t k = 0; k < 5 && k < nwords; k++) out[o++] = in[k];
+        while (off < nwords) {
+            uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+            if (!wc || off + wc > nwords) break;
+            if (!(op == 17 && wc >= 2 && (in[off+1] == 32 || in[off+1] == 33))) {
+                for (uint32_t q = 0; q < wc; q++) out[o++] = in[off+q];
+            }
+            off += wc;
+        }
+        *out_words = o;
+        return out;
+    }
+    if (getenv("WSI_BC_DEBUG")) fprintf(stderr, "wsi_clipstrip vars=%d words=%zu\n", ncv, nwords);
+    uint32_t dead[64]; int nd = 0;
+    for (int i = 0; i < ncv; i++) dead[nd++] = clipvars[i];
+    int changed = 1;
+    while (changed) {
+        changed = 0; off = 5;
+        while (off < nwords) {
+            uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+            if (!wc || off + wc > nwords) break;
+            if ((op == 65 || op == 66) && wc >= 4) {
+                uint32_t base = in[off+3], res = in[off+2];
+                if (wsi_has_u32(dead, nd, base) && !wsi_has_u32(dead, nd, res) && nd < 64) {
+                    dead[nd++] = res; changed = 1;
+                }
+            }
+            off += wc;
+        }
+    }
+    uint32_t* out = (uint32_t*)malloc(nwords * sizeof(uint32_t));
+    if (!out) return NULL;
+    size_t o = 0; off = 5;
+    for (size_t k = 0; k < 5 && k < nwords; k++) out[o++] = in[k];
+    while (off < nwords) {
+        uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+        if (!wc || off + wc > nwords) break;
+        const uint32_t* ins = in + off;
+        int skip = 0;
+        if (op == 17 && wc >= 2 && (ins[1] == 32 || ins[1] == 33)) skip = 1;
+        else if (op == 71 && wc >= 2 && wsi_has_u32(clipvars, ncv, ins[1])) skip = 1;
+        else if (op == 5 && wc >= 2 && wsi_has_u32(clipvars, ncv, ins[1])) skip = 1;
+        else if (op == 59 && wc >= 3 && wsi_has_u32(clipvars, ncv, ins[2])) skip = 1;
+        else if (op == 65 || op == 66) { if (wc >= 3 && wsi_has_u32(dead, nd, ins[2])) skip = 1; }
+        else if (op == 62 && wc >= 2 && wsi_has_u32(dead, nd, ins[1])) skip = 1;
+        if (skip) { off += wc; continue; }
+        if (op == 15) {
+            /* OpEntryPoint: op, exec model, id, null-terminated name, interface ids */
+            if (wc >= 4) {
+                size_t p = 3;
+                while (p < wc) { uint32_t x = ins[p]; p++; if ((x & 0xff) == 0 || (x & 0xff00) == 0 || (x & 0xff0000) == 0 || (x >> 24) == 0) break; }
+                for (size_t q = 0; q < p; q++) out[o++] = ins[q];
+                for (size_t q = p; q < wc; q++) if (!wsi_has_u32(clipvars, ncv, ins[q])) out[o++] = ins[q];
+                int removed = 0;
+                for (size_t q = p; q < wc; q++) if (wsi_has_u32(clipvars, ncv, ins[q])) removed++;
+                size_t st = o - (p + (wc - p - removed));
+                out[st] = ((uint32_t)(o - st) << 16) | op;
+                off += wc; continue;
+            }
+        }
+        int bad = 0;
+        for (uint32_t q = 1; q < wc; q++) {
+            if (op == 71 || op == 5 || op == 14 || op == 15) break;
+            if (wsi_has_u32(dead, nd, ins[q])) { bad = 1; break; }
+        }
+        if (bad) { off += wc; continue; }
+        for (uint32_t q = 0; q < wc; q++) out[o++] = ins[q];
+        off += wc;
+    }
+    *out_words = o;
+    return out;
+}
+
+/* DXVK emits OpConstantComposite with OpSpecConstantTrue/... constituents for
+ * its resource-bound masks (e.g. %44 = OpConstantComposite %v4bool %t0_bound...).
+ * That is invalid SPIR-V; Mali's compiler folds the vector to false, so
+ * OpSelect picks zero and every sampled texture is black.  Replace only the
+ * operands inside OpConstantComposite with legal constant defaults while
+ * leaving the actual specialization constants intact for other uses. */
+static uint32_t* wsi_spv_fix_const_composite(const uint32_t* in, size_t nwords, size_t* out_words) {
+    if (nwords < 5) return NULL;
+    size_t nspec = 0, off = 5;
+    while (off < nwords) {
+        uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+        if (!wc || off + wc > nwords) return NULL;
+        if (op == 48 || op == 49 || op == 50) nspec++;
+        off += wc;
+    }
+    if (!nspec) return NULL;
+    size_t cap = nwords + nspec * 4 + 16;
+    uint32_t* out = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    uint32_t* map = (uint32_t*)calloc(in[3] ? in[3] : 1, sizeof(uint32_t));
+    if (!out || !map) { free(out); free(map); return NULL; }
+    for (int i = 0; i < 5; i++) out[i] = in[i];
+    size_t o = 5;
+    uint32_t next_id = in[3];
+    int changed = 0;
+    off = 5;
+    while (off < nwords) {
+        uint32_t wc = in[off] >> 16, op = in[off] & 0xffff;
+        if (!wc || off + wc > nwords) { free(out); free(map); return NULL; }
+        const uint32_t* w = in + off;
+        if (op == 44 && wc > 3) { /* OpConstantComposite */
+            size_t base = o;
+            for (uint32_t q = 0; q < wc; q++) out[o++] = w[q];
+            for (uint32_t q = 3; q < wc; q++) {
+                if (w[q] < in[3] && map[w[q]]) {
+                    out[base + q] = map[w[q]];
+                    changed = 1;
+                }
+            }
+            off += wc;
+            continue;
+        }
+        for (uint32_t q = 0; q < wc; q++) out[o++] = w[q];
+        if (op == 48 || op == 49 || op == 50) {
+            uint32_t resid = w[2];
+            uint32_t newid = next_id++;
+            if (resid < in[3]) map[resid] = newid;
+            if (op == 48 || op == 49) {
+                out[o++] = (3u << 16) | (op == 48 ? 41u : 42u);
+                out[o++] = w[1];
+                out[o++] = newid;
+            } else {
+                out[o++] = (wc << 16) | 43u; /* OpConstant, same literals */
+                out[o++] = w[1];
+                out[o++] = newid;
+                for (uint32_t q = 3; q < wc; q++) out[o++] = w[q];
+            }
+        }
+        off += wc;
+    }
+    free(map);
+    if (!changed) { free(out); return NULL; }
+    out[3] = next_id;
+    *out_words = o;
+    return out;
+}
+
+/* Run our SPIR-V transforms above the extension wrappers so their shader
+ * recorders see the final, valid module code. */
+static PFN_vkVoidFunction wsi_after_spv_lookup(VkDevice d, const char* n) {
+    PFN_vkVoidFunction f = wsi_ds_lookup(n);
+    if (!f) f = wsi_lo_lookup(n);
+    if (!f) f = wsi_fm_lookup(n);
+    if (!f) f = wsi_cd_lookup(n);
+    if (!f) f = wsi_dr_lookup(n);
+    if (!f) f = wsi_bc_lookup(n);
+    if (!f) f = wsi_s2_lookup(n);
+    if (!f) {
+        PFN_vkGetDeviceProcAddr gd = wsi_real_gdpa_get();
+        if (gd) f = gd(d, n);
+        if (!f && g_c && g_c->inst) f = g_real_gipa(g_c->inst, n);
+    }
+    return f;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateShaderModule(VkDevice d,
+        const VkShaderModuleCreateInfo* ci, const VkAllocationCallbacks* a, VkShaderModule* out) {
+    PFN_vkCreateShaderModule real = (PFN_vkCreateShaderModule)wsi_after_spv_lookup(d, "vkCreateShaderModule");
+    if (!real) return VK_ERROR_INITIALIZATION_FAILED;
+    if (ci && ci->pCode && getenv("WSI_DUMP_SPV")) {
+        static int dump_idx;
+        char path[512];
+        snprintf(path, sizeof path, "%s_%d_%zu.spv", getenv("WSI_DUMP_SPV"), dump_idx++, ci->codeSize);
+        FILE* fp = fopen(path, "wb");
+        if (fp) { fwrite(ci->pCode, 1, ci->codeSize, fp); fclose(fp); }
+    }
+    const uint32_t* code = (ci && ci->pCode) ? ci->pCode : NULL;
+    size_t nwords = (ci && ci->pCode) ? ci->codeSize / 4 : 0;
+    size_t code_bytes = code ? nwords * 4 : 0;
+    uint32_t* stripped = NULL;
+    if (code && code_bytes >= 20 && getenv("WSI_STRIP_CLIP")) {
+        size_t ow = 0;
+        uint32_t* sc = wsi_strip_clip_spv(code, nwords, &ow);
+        if (sc) { stripped = sc; code = sc; nwords = ow; code_bytes = ow * 4; }
+    }
+    uint32_t* fixed = NULL;
+    if (code && code_bytes >= 20 && !getenv("WSI_NO_SPEC_CONST_FIX")) {
+        size_t fw = 0;
+        uint32_t* fx = wsi_spv_fix_const_composite(code, nwords, &fw);
+        if (fx) { fixed = fx; code = fx; nwords = fw; code_bytes = fw * 4; }
+    }
+    uint32_t* comb = NULL;
+    size_t comb_words = 0;
+    wsi_pair_info pairs[32];
+    int npairs = 0;
+    if (code && code_bytes >= 20 && wsi_combined_sampler_enabled() && !getenv("WSI_COMB_NO_SHADER")) {
+        if (wsi_spv_combine_rewrite(code, nwords, &comb, &comb_words, pairs, &npairs)) {
+            code = comb;
+            nwords = comb_words;
+            code_bytes = comb_words * 4;
+        }
+    }
+    VkResult r;
+    if (ci && code) {
+        VkShaderModuleCreateInfo c = *ci;
+        c.pCode = code;
+        c.codeSize = code_bytes;
+        r = real(d, &c, a, out);
+        if ((comb || fixed) && getenv("WSI_DUMP_FINAL_SPV")) {
+            static int cidx;
+            char path[512];
+            snprintf(path, sizeof path, "%s_%d.spv", getenv("WSI_DUMP_FINAL_SPV"), cidx++);
+            FILE* fp = fopen(path, "wb");
+            if (fp) { fwrite(code, 1, code_bytes, fp); fclose(fp); }
+        }
+    } else {
+        r = real(d, ci, a, out);
+    }
+    if (r == VK_SUCCESS && out && *out != VK_NULL_HANDLE && comb && npairs > 0 && wsi_combined_sampler_enabled()) {
+        wsi_comb_add_shader_pairs(*out, pairs, npairs);
+    }
+    if (getenv("WSI_COMB_DEBUG") && r == VK_SUCCESS && out)
+        fprintf(stderr, "wsi_shader_created mod=%llx combined=%d pairs=%d\n",
+                (unsigned long long)*out, (comb && npairs > 0) ? 1 : 0, npairs);
+    if (getenv("WSI_SHADER_DEBUG") || getenv("WSI_BC_DEBUG")) {
+        if (stripped)
+            fprintf(stderr, "wsi_shader stripped pid=%d dev=%llx %zu->%zu bytes result=%d\n",
+                    (int)getpid(), (unsigned long long)d, ci ? ci->codeSize : 0, code_bytes, r);
+        else if (comb && npairs > 0)
+            fprintf(stderr, "wsi_shader combined pid=%d dev=%llx %zu->%zu bytes pairs=%d result=%d\n",
+                    (int)getpid(), (unsigned long long)d, ci ? ci->codeSize : 0, code_bytes, npairs, r);
+        else if (getenv("WSI_SHADER_DEBUG"))
+            fprintf(stderr, "wsi_shader unstripped %zu bytes result=%d\n", ci ? ci->codeSize : 0, r);
+    }
+    if (stripped) free(stripped);
+    if (fixed) free(fixed);
+    if (comb) free(comb);
+    return r;
+}
+
+static VkResult VKAPI_CALL wsi_CreateGraphicsPipelines(VkDevice d, VkPipelineCache pc, uint32_t n,
+        const VkGraphicsPipelineCreateInfo* ci, const VkAllocationCallbacks* a, VkPipeline* out) {
+    if (getenv("WSI_LOG_VINPUT") && ci) {
+        static int cnt;
+        for (uint32_t k = 0; k < n && cnt < 30; k++) {
+            const VkPipelineVertexInputStateCreateInfo* vi = ci[k].pVertexInputState;
+            if (!vi || (!vi->vertexBindingDescriptionCount && !vi->vertexAttributeDescriptionCount)) continue;
+            fprintf(stderr, "VPIPE %d bindings=%u attrs=%u\n", cnt,
+                    vi->vertexBindingDescriptionCount, vi->vertexAttributeDescriptionCount);
+            for (uint32_t i = 0; i < vi->vertexBindingDescriptionCount; i++)
+                fprintf(stderr, " VIN b%u stride=%u rate=%u\n", i,
+                        vi->pVertexBindingDescriptions[i].stride, vi->pVertexBindingDescriptions[i].inputRate);
+            for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; i++)
+                fprintf(stderr, " VIA a%u loc=%u bind=%u fmt=0x%x off=%u\n", i,
+                        vi->pVertexAttributeDescriptions[i].location,
+                        vi->pVertexAttributeDescriptions[i].binding,
+                        (unsigned)vi->pVertexAttributeDescriptions[i].format,
+                        vi->pVertexAttributeDescriptions[i].offset);
+            cnt++;
+        }
+    }
+    if (getenv("WSI_BC_DEBUG") && ci) {
+        static int dbg_pipe_cnt;
+        if (dbg_pipe_cnt < 6) {
+            dbg_pipe_cnt++;
+            fprintf(stderr, "wsi_gpipes_info #%d n=%u", dbg_pipe_cnt, n);
+            for (uint32_t k = 0; k < n && k < 1; k++) {
+                for (uint32_t s = 0; s < ci[k].stageCount && s < 5; s++) {
+                    const VkPipelineShaderStageCreateInfo* st = &ci[k].pStages[s];
+                    const VkSpecializationInfo* si = st->pSpecializationInfo;
+                    fprintf(stderr, " stg%u si=%d specN=%u", (unsigned)st->stage,
+                            si != NULL, si ? si->mapEntryCount : 0);
+                    if (si) {
+                        for (uint32_t m = 0; m < si->mapEntryCount && m < 5; m++) {
+                            uint32_t val = 0;
+                            if (si->pData && si->pMapEntries[m].offset + 4 <= si->dataSize)
+                                val = *(const uint32_t*)((const char*)si->pData + si->pMapEntries[m].offset);
+                            fprintf(stderr, " [id%u=%u@%u/%zu]", si->pMapEntries[m].constantID, val,
+                                    si->pMapEntries[m].offset, si->pMapEntries[m].size);
+                        }
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    if (getenv("WSI_COMB_DEBUG"))
+        fprintf(stderr, "wsi_gpipes_before dev=%llx n=%u ci=%p", (unsigned long long)d, n, (const void*)ci);
+    if (getenv("WSI_COMB_DEBUG") && ci) {
+        for (uint32_t k = 0; k < n && k < 2; k++)
+            for (uint32_t s = 0; s < ci[k].stageCount && s < 5; s++) {
+                const VkSpecializationInfo* si = ci[k].pStages[s].pSpecializationInfo;
+                fprintf(stderr, " k%u.s%u=%llx", k, s, (unsigned long long)ci[k].pStages[s].module);
+                if (si) {
+                    fprintf(stderr, "/specN=%u", si->mapEntryCount);
+                    for (uint32_t m = 0; m < si->mapEntryCount && m < 5; m++) {
+                        uint32_t val = 0;
+                        if (si->pData && si->pMapEntries[m].offset + 4 <= si->dataSize)
+                            val = *(const uint32_t*)((const char*)si->pData + si->pMapEntries[m].offset);
+                        fprintf(stderr, "(%u=%u)", si->pMapEntries[m].constantID, val);
+                    }
+                }
+            }
+        if (n) fprintf(stderr, " lay=%llx rp=%llx", (unsigned long long)ci[0].layout,
+                       (unsigned long long)ci[0].renderPass);
+    }
+    if (getenv("WSI_COMB_DEBUG") && ci) {
+        const VkGraphicsPipelineCreateInfo* c0 = &ci[0];
+        fprintf(stderr, "wsi_pipe_state stages=%u topo=%d viB=%u viA=%u blendN=%u",
+                c0->stageCount,
+                c0->pInputAssemblyState ? (int)c0->pInputAssemblyState->topology : -1,
+                c0->pVertexInputState ? c0->pVertexInputState->vertexBindingDescriptionCount : 0,
+                c0->pVertexInputState ? c0->pVertexInputState->vertexAttributeDescriptionCount : 0,
+                c0->pColorBlendState ? c0->pColorBlendState->attachmentCount : 0);
+        if (c0->pRasterizationState)
+            fprintf(stderr, " ras poly=%d cull=%d ff=%d disc=%d",
+                    (int)c0->pRasterizationState->polygonMode, (int)c0->pRasterizationState->cullMode,
+                    (int)c0->pRasterizationState->frontFace, (int)c0->pRasterizationState->rasterizerDiscardEnable);
+        if (c0->pDepthStencilState)
+            fprintf(stderr, " ds test=%d write=%d cmp=%d",
+                    c0->pDepthStencilState->depthTestEnable, c0->pDepthStencilState->depthWriteEnable,
+                    (int)c0->pDepthStencilState->depthCompareOp);
+        if (c0->pMultisampleState)
+            fprintf(stderr, " ms samples=%d",
+                    (int)c0->pMultisampleState->rasterizationSamples);
+        if (c0->pColorBlendState && c0->pColorBlendState->pAttachments)
+            fprintf(stderr, " att0 blend=%d cmask=0x%x",
+                    c0->pColorBlendState->pAttachments[0].blendEnable,
+                    c0->pColorBlendState->pAttachments[0].colorWriteMask);
+        if (c0->pDynamicState)
+            fprintf(stderr, " dynN=%u", c0->pDynamicState->dynamicStateCount);
+        if (c0->pVertexInputState)
+            for (uint32_t a = 0; a < c0->pVertexInputState->vertexAttributeDescriptionCount && a < 4; a++)
+                fprintf(stderr, " attr%u(loc%u fmt%d off%u)", a,
+                        c0->pVertexInputState->pVertexAttributeDescriptions[a].location,
+                        (int)c0->pVertexInputState->pVertexAttributeDescriptions[a].format,
+                        c0->pVertexInputState->pVertexAttributeDescriptions[a].offset);
+        fprintf(stderr, " lay=%llx rp=%llx sub=%u\n", (unsigned long long)c0->layout,
+                (unsigned long long)c0->renderPass, c0->subpass);
+    }
+    if (getenv("WSI_COMB_DEBUG")) fprintf(stderr, "\n");
+    PFN_vkCreateGraphicsPipelines real = (PFN_vkCreateGraphicsPipelines)wsi_after_spv_lookup(d, "vkCreateGraphicsPipelines");
+    VkResult pr = real ? real(d, pc, n, ci, a, out) : VK_ERROR_INITIALIZATION_FAILED;
+    if (getenv("WSI_COMB_DEBUG"))
+        fprintf(stderr, "wsi_gpipes_after ci=%p pr=%d enable=%d out0=%llx\n", (const void*)ci, pr,
+                wsi_combined_sampler_enabled(),
+                (unsigned long long)(pr == VK_SUCCESS && out ? out[0] : 0));
+    if (pr == VK_SUCCESS && ci && wsi_combined_sampler_enabled()) {
+        for (uint32_t k = 0; k < n; k++) {
+            wsi_pair_info lp[64];
+            int ln = 0;
+            for (uint32_t s = 0; s < ci[k].stageCount; s++) {
+                wsi_pair_info sp[48];
+                int sn = wsi_comb_get_shader_pairs(ci[k].pStages[s].module, sp, 48);
+                for (int i = 0; i < sn && ln < 64; i++) {
+                    int dup = 0;
+                    for (int j = 0; j < ln; j++)
+                        if (lp[j].binding == sp[i].binding &&
+                            lp[j].sampler_binding == sp[i].sampler_binding) { dup = 1; break; }
+                    if (!dup) lp[ln++] = sp[i];
+                }
+            }
+            if (ln > 0) wsi_comb_record_layout_pairs(ci[k].layout, lp, ln);
+        }
+    }
+    if (getenv("WSI_COMB_DEBUG"))
+        fprintf(stderr, "wsi_gpipes_end\n");
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_gpipes n=%u result=%d\n", n, pr);
+    return pr;
+}
+
+static VkResult VKAPI_CALL wsi_WaitForFences(VkDevice d, uint32_t n, const VkFence* pFences,
+        VkBool32 waitAll, uint64_t timeout) {
+    PFN_vkWaitForFences real = (PFN_vkWaitForFences)wsi_real_gdpa_get()(d, "vkWaitForFences");
+    VkResult r = real ? real(d, n, pFences, waitAll, timeout) : VK_ERROR_UNKNOWN;
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_waitfence n=%u fence0=%p timeout=%llu result=%d\n",
+                n, n ? (void*)pFences[0] : NULL, (unsigned long long)timeout, r);
+    return r;
+}
+
+static VkResult VKAPI_CALL wsi_QueueSubmit(VkQueue q, uint32_t submitCount,
+        const VkSubmitInfo* pSubmits, VkFence fence) {
+    pthread_mutex_lock(&g_queue_mutex);
+    VkResult r = w.QueueSubmit(q, submitCount, pSubmits, fence);
+    pthread_mutex_unlock(&g_queue_mutex);
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_submit n=%u cmd=%u wait=%u sig=%u fence=%p result=%d\n",
+                submitCount, submitCount ? pSubmits[0].commandBufferCount : 0,
+                submitCount ? pSubmits[0].waitSemaphoreCount : 0,
+                submitCount ? pSubmits[0].signalSemaphoreCount : 0,
+                (void*)fence, r);
+    return r;
+}
+static void VKAPI_CALL wsi_DbgCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags srcStage,
+        VkPipelineStageFlags dstStage, VkDependencyFlags dep, uint32_t mb, const VkMemoryBarrier* pmb,
+        uint32_t bb, const VkBufferMemoryBarrier* pbb, uint32_t ib, const VkImageMemoryBarrier* pib) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
+        VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+        uint32_t, const VkImageMemoryBarrier*);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdPipelineBarrier");
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_pbarrier stage=%x->%x mb=%u bb=%u ib=%u\n",
+                srcStage, dstStage, mb, bb, ib);
+    if (getenv("WSI_BC_DEBUG") && pib) {
+        for (uint32_t j = 0; j < ib && j < 8; j++)
+            fprintf(stderr, "wsi_pbar_img img=%llx old=%d new=%d mip=%u n=%u layer=%u nl=%u\n",
+                    (unsigned long long)pib[j].image, (int)pib[j].oldLayout,
+                    (int)pib[j].newLayout, pib[j].subresourceRange.baseMipLevel,
+                    pib[j].subresourceRange.levelCount, pib[j].subresourceRange.baseArrayLayer,
+                    pib[j].subresourceRange.layerCount);
+    }
+    VkImageMemoryBarrier tmp[32];
+    const VkImageMemoryBarrier* useib = pib;
+    if (getenv("WSI_BC_SYNC_DECODE") && pib && ib && ib <= 32 && vkdtc_available()) {
+        for (uint32_t i = 0; i < ib; i++) {
+            tmp[i] = pib[i];
+            if (pib[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+                pib[i].newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+                vkdtc_has_image(pib[i].image))
+                tmp[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        }
+        useib = tmp;
+    }
+    if (f) f(cb, srcStage, dstStage, dep, mb, pmb, bb, pbb, ib, useib);
+}
+static void VKAPI_CALL wsi_DbgCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst,
+        uint32_t n, const VkBufferCopy* r) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdCopyBuffer");
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_cmdcopybuf n=%u src=%llx dst=%llx r0=%llu->%llu size=%llu\n", n,
+                (unsigned long long)src, (unsigned long long)dst,
+                n ? (unsigned long long)r[0].srcOffset : 0ull,
+                n ? (unsigned long long)r[0].dstOffset : 0ull,
+                n ? (unsigned long long)r[0].size : 0ull);
+    if (f) f(cb, src, dst, n, r);
+}
+static void VKAPI_CALL wsi_DbgCmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl,
+        VkImage dst, VkImageLayout dl, uint32_t n, const VkImageCopy* r) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageCopy*);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdCopyImage");
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_cmdcopyimg n=%u src=%llx dst=%llx lay=%d->%d\n", n,
+                (unsigned long long)src, (unsigned long long)dst, (int)sl, (int)dl);
+    if (f) f(cb, src, sl, dst, dl, n, r);
+}
+static void VKAPI_CALL wsi_DbgCmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout lay,
+        const VkClearColorValue* c, uint32_t n, const VkImageSubresourceRange* r) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*, uint32_t, const VkImageSubresourceRange*);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdClearColorImage");
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_cmdclearimg img=%llx lay=%d n=%u\n",
+                (unsigned long long)img, (int)lay, n);
+    if (f) f(cb, img, lay, c, n, r);
+}
+static void VKAPI_CALL wsi_DbgCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkPipelineBindPoint, VkPipeline);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdBindPipeline");
+    __atomic_fetch_add(&g_dbg_bind_cnt, 1, __ATOMIC_RELAXED);
+    g_dbg_last_pipe = (unsigned long long)p;
+    if (getenv("WSI_SHADER_DEBUG") ||
+        (getenv("WSI_COMB_DEBUG") && g_dbg_bind_cnt <= 12))
+        fprintf(stderr, "wsi_bindpipe #%d bp=%d pipe=%llx\n", g_dbg_bind_cnt, (int)bp, (unsigned long long)p);
+    if (f) f(cb, bp, p);
+}
+static void VKAPI_CALL wsi_DbgCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdDispatch");
+    if (getenv("WSI_SHADER_DEBUG"))
+        fprintf(stderr, "wsi_dispatch %u %u %u\n", x, y, z);
+    if (f) f(cb, x, y, z);
+}
+static void VKAPI_CALL wsi_DbgCmdDraw(VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+    __atomic_fetch_add(&g_dbg_draw_cnt, 1, __ATOMIC_RELAXED);
+    if (getenv("WSI_COMB_DEBUG") && g_dbg_draw_cnt <= 12)
+        fprintf(stderr, "wsi_draw #%d v=%u pipe=%llx\n", g_dbg_draw_cnt, v, g_dbg_last_pipe);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdDraw");
+    if (f) f(cb, v, i, fv, fi);
+}
+static void VKAPI_CALL wsi_DbgCmdDrawIndexed(VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+    __atomic_fetch_add(&g_dbg_drawi_cnt, 1, __ATOMIC_RELAXED);
+    if (getenv("WSI_SKIP_IC") && ic == (uint32_t)atoi(getenv("WSI_SKIP_IC"))) return;
+    if (getenv("WSI_BC_DEBUG") && g_dbg_drawi_dbg_cnt < 40) {
+        g_dbg_drawi_dbg_cnt++;
+        fprintf(stderr, "wsi_drawidx #%d ic=%u inst=%u fi=%u vo=%d pipe=%llx vp=%.0f,%.0f,%.0fx%.0f sc=%d,%d,%d,%d\n",
+                g_dbg_drawi_dbg_cnt, ic, inst, fi, (int)vo, g_dbg_last_pipe,
+                g_dbg_vp[0], g_dbg_vp[1], g_dbg_vp[2], g_dbg_vp[3],
+                g_dbg_sc[0], g_dbg_sc[1], g_dbg_sc[2], g_dbg_sc[3]);
+    }
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdDrawIndexed");
+    if (f) f(cb, ic, inst, fi, vo, finst);
+}
+static void VKAPI_CALL wsi_DbgCmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t c, uint32_t s) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+    __atomic_fetch_add(&g_dbg_draw_cnt, 1, __ATOMIC_RELAXED);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdDrawIndirect");
+    if (f) f(cb, b, o, c, s);
+}
+static void VKAPI_CALL wsi_DbgCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t c, uint32_t s) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+    __atomic_fetch_add(&g_dbg_drawi_cnt, 1, __ATOMIC_RELAXED);
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdDrawIndexedIndirect");
+    if (f) f(cb, b, o, c, s);
+}
+static void VKAPI_CALL wsi_DbgCmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkViewport* vp) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*);
+    if (vp && count) { g_dbg_vp[0]=vp[0].x; g_dbg_vp[1]=vp[0].y; g_dbg_vp[2]=vp[0].width; g_dbg_vp[3]=vp[0].height; }
+    if (getenv("WSI_BC_DEBUG") && g_dbg_vp_cnt < 4 && vp && count) {
+        g_dbg_vp_cnt++;
+        fprintf(stderr, "wsi_viewport first=%u n=%u vp=%.0f,%.0f %.0fx%.0f z=%.2f..%.2f\n",
+                first, count, vp[0].x, vp[0].y, vp[0].width, vp[0].height, vp[0].minDepth, vp[0].maxDepth);
+    }
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdSetViewport");
+    if (f) f(cb, first, count, vp);
+}
+static void VKAPI_CALL wsi_DbgCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkRect2D* sc) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*);
+    if (sc && count) { g_dbg_sc[0]=sc[0].offset.x; g_dbg_sc[1]=sc[0].offset.y; g_dbg_sc[2]=sc[0].extent.width; g_dbg_sc[3]=sc[0].extent.height; }
+    if (getenv("WSI_BC_DEBUG") && g_dbg_sc_cnt < 4 && sc && count) {
+        g_dbg_sc_cnt++;
+        fprintf(stderr, "wsi_scissor first=%u n=%u rect=%d,%d %dx%d\n",
+                first, count, sc[0].offset.x, sc[0].offset.y, sc[0].extent.width, sc[0].extent.height);
+    }
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdSetScissor");
+    if (f) f(cb, first, count, sc);
+}
+static void VKAPI_CALL wsi_DbgCmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, VkSubpassContents c) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
+    if (getenv("WSI_BC_DEBUG") && g_dbg_beginrp_cnt < 8 && bi) {
+        g_dbg_beginrp_cnt++;
+        fprintf(stderr, "wsi_beginrp #%d area=%d,%d %ux%u clearN=%u", g_dbg_beginrp_cnt,
+                bi->renderArea.offset.x, bi->renderArea.offset.y,
+                bi->renderArea.extent.width, bi->renderArea.extent.height, bi->clearValueCount);
+        for (uint32_t i = 0; i < bi->clearValueCount && i < 3; i++)
+            fprintf(stderr, " cv%u=%.2f,%.2f,%.2f,%.2f", i,
+                    bi->pClearValues[i].color.float32[0], bi->pClearValues[i].color.float32[1],
+                    bi->pClearValues[i].color.float32[2], bi->pClearValues[i].color.float32[3]);
+        fprintf(stderr, "\n");
+    }
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdBeginRenderPass");
+    if (f) f(cb, bi, c);
+}
+static void VKAPI_CALL wsi_DbgCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp,
+        VkPipelineLayout lay, uint32_t first, uint32_t count, const VkDescriptorSet* sets,
+        uint32_t dynN, const uint32_t* dynO) {
+    typedef void (VKAPI_PTR *Fn)(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+        uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
+    VkDescriptorSet ovr = VK_NULL_HANDLE;
+    if (getenv("WSI_COMB_OVERRIDE_SET") && count == 1 && sets && bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        int match = 0;
+        for (int k = 0; k < g_ovr_set_n; k++) if (g_ovr_sets[k] == sets[0]) { match = 1; break; }
+        if (match) {
+            for (int i = 0; i < g_dut_n; i++) {
+                int has_sampled = 0;
+                for (uint32_t j = 0; j < g_duts[i].n; j++)
+                    if (g_duts[i].e[j].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) has_sampled = 1;
+                if (has_sampled && g_duts[i].layout == lay) {
+                    VkDevice dev = g_c ? g_c->dev : VK_NULL_HANDLE;
+                    ovr = wsi_comb_override_set(dev, g_duts[i].dsl);
+                    break;
+                }
+            }
+            if (ovr) sets = &ovr;
+        }
+    }
+    if ((getenv("WSI_BC_DEBUG") || getenv("WSI_COMB_DEBUG")) && g_dbg_ds_cnt < 12) {
+        g_dbg_ds_cnt++;
+        fprintf(stderr, "wsi_bindds #%d bp=%d first=%u n=%u set0=%llx lay=%llx%s\n", g_dbg_ds_cnt, (int)bp,
+                first, count, (unsigned long long)(count && sets ? sets[0] : 0),
+                (unsigned long long)lay, ovr ? " OVR" : "");
+    }
+    Fn f = (Fn)wsi_real_gdpa_get()(g_c->dev, "vkCmdBindDescriptorSets");
+    if (f) f(cb, bp, lay, first, count, sets, dynN, dynO);
+}
 
 static const wsi_ov wsi_inst_ov[] = {
     OV("vkGetInstanceProcAddr",                      wsi_core_gipa),
@@ -3521,7 +5819,34 @@ static const wsi_ov wsi_dev_ov[] = {
     OV("vkGetSwapchainImagesKHR", wsi_GetSwapchainImagesKHR),
     OV("vkAcquireNextImageKHR",   wsi_AcquireNextImageKHR),
     OV("vkQueuePresentKHR",       wsi_QueuePresentKHR),
-    OV("vkGetDeviceProcAddr",     wsi_core_gdpa),
+    OV("vkQueueSubmit",           wsi_QueueSubmit),
+    OV("vkAllocateCommandBuffers",wsi_track_AllocateCommandBuffers),
+    OV("vkCreateDescriptorSetLayout", wsi_track_CreateDescriptorSetLayout),
+    OV("vkCreateRenderPass",      wsi_track_CreateRenderPass),
+    OV("vkCreateDescriptorPool",  wsi_track_CreateDescriptorPool),
+    OV("vkUpdateDescriptorSets",   wsi_track_UpdateDescriptorSets),
+    OV("vkCreateDescriptorUpdateTemplate", wsi_track_CreateDescriptorUpdateTemplate),
+    OV("vkUpdateDescriptorSetWithTemplate", wsi_track_UpdateDescriptorSetWithTemplate),
+    OV("vkBindBufferMemory",      wsi_track_BindBufferMemory),
+    OV("vkMapMemory",             wsi_track_MapMemory),
+    OV("vkUnmapMemory",           wsi_track_UnmapMemory),
+    OV("vkCmdPipelineBarrier",    wsi_DbgCmdPipelineBarrier),
+    OV("vkCmdCopyBuffer",         wsi_DbgCmdCopyBuffer),
+    OV("vkCmdCopyImage",          wsi_DbgCmdCopyImage),
+    OV("vkCmdClearColorImage",    wsi_DbgCmdClearColorImage),
+    OV("vkCmdBindPipeline",       wsi_DbgCmdBindPipeline),
+    OV("vkCmdDispatch",           wsi_DbgCmdDispatch),
+    OV("vkCmdDraw",               wsi_DbgCmdDraw),
+    OV("vkCmdDrawIndexed",        wsi_DbgCmdDrawIndexed),
+    OV("vkCmdDrawIndirect",       wsi_DbgCmdDrawIndirect),
+    OV("vkCmdDrawIndexedIndirect", wsi_DbgCmdDrawIndexedIndirect),
+    OV("vkCmdSetViewport",        wsi_DbgCmdSetViewport),
+    OV("vkCmdSetScissor",         wsi_DbgCmdSetScissor),
+    OV("vkCmdBeginRenderPass",    wsi_DbgCmdBeginRenderPass),
+    OV("vkCmdBindDescriptorSets", wsi_DbgCmdBindDescriptorSets),
+    OV("vkWaitForFences",         wsi_WaitForFences),
+    OV("vkCreateGraphicsPipelines", wsi_CreateGraphicsPipelines),
+    OV("vkCreateShaderModule", wsi_CreateShaderModule),
     OV("vkAcquireNextImage2KHR",                 wsi_AcquireNextImage2KHR),
     OV("vkGetDeviceGroupPresentCapabilitiesKHR", wsi_GetDeviceGroupPresentCapabilitiesKHR),
     OV("vkGetDeviceGroupSurfacePresentModesKHR", wsi_GetDeviceGroupSurfacePresentModesKHR),
@@ -3581,8 +5906,33 @@ static PFN_vkVoidFunction wsi_bc_lookup(const char* n) { (void)n; return NULL; }
 #endif
 
 
+static VKAPI_ATTR void VKAPI_CALL wsi_fake_GetPhysicalDeviceMemoryProperties(
+        VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties* mp) {
+    if (!mp) return;
+    memset(mp, 0, sizeof(*mp));
+    PFN_vkGetPhysicalDeviceMemoryProperties real = NULL;
+    if (g_real_gipa && g_c && g_c->inst)
+        real = (PFN_vkGetPhysicalDeviceMemoryProperties)
+            g_real_gipa(g_c->inst, "vkGetPhysicalDeviceMemoryProperties");
+    if (real) real(pd, mp);
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+        VkMemoryPropertyFlags f = mp->memoryTypes[i].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+            mp->memoryTypes[i].propertyFlags = f &
+                ~(VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+}
+
+static PFN_vkVoidFunction wsi_spv_lookup(const char* n) {
+    if (!strcmp(n, "vkCreateShaderModule"))     return (PFN_vkVoidFunction)wsi_CreateShaderModule;
+    if (!strcmp(n, "vkCreateGraphicsPipelines")) return (PFN_vkVoidFunction)wsi_CreateGraphicsPipelines;
+    return NULL;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gipa(VkInstance i, const char* n) {
     if (!n) return NULL;
+    { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
     PFN_vkVoidFunction f = wsi_ds_lookup(n);
     if (!f) f = wsi_lo_lookup(n);
     if (!f) f = wsi_fm_lookup(n);
@@ -3600,8 +5950,24 @@ static int wsi_has_suffix(const char* n, const char* suf) {
     return ln >= ls && !strcmp(n + ln - ls, suf);
 }
 
+static int wsi_debug_hooks_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = (getenv("WSI_SHADER_DEBUG") || getenv("WSI_BC_DEBUG") ||
+             getenv("WSI_COMB_DEBUG") || getenv("WSI_SKIP_IC") ||
+             getenv("WSI_BC_SYNC_DECODE") || getenv("WSI_LOG_VINPUT")) ? 1 : 0;
+    }
+    return v;
+}
+
+static int wsi_name_in(const char* n, const char* const* names) {
+    for (; *names; names++) if (!strcmp(n, *names)) return 1;
+    return 0;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
+    { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
 
     PFN_vkVoidFunction f = wsi_ds_lookup(n);
     if (!f) f = wsi_lo_lookup(n);
@@ -3611,8 +5977,35 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
     if (!f) f = wsi_bc_lookup(n);
     if (!f) f = wsi_s2_lookup(n);
     if (f) return f;
-    f = wsi_lookup(wsi_dev_ov, n);
-    if (f) return f;
+
+    /* Skip pure-debug wrappers on the hot path unless a debug env is active.
+     * Wrappers that also implement the combined-sampler workaround must stay
+     * installed while WSI_COMBINED_SAMPLER is enabled. */
+    if (!wsi_debug_hooks_enabled()) {
+        static const char* const dbg_only[] = {
+            "vkCmdPipelineBarrier", "vkCmdCopyBuffer", "vkCmdCopyImage",
+            "vkCmdClearColorImage", "vkCmdBindPipeline", "vkCmdDispatch",
+            "vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect",
+            "vkCmdDrawIndexedIndirect", "vkCmdSetViewport", "vkCmdSetScissor",
+            "vkCmdBeginRenderPass", "vkCmdBindDescriptorSets",
+            "vkWaitForFences", NULL
+        };
+        static const char* const comb_dbg[] = {
+            "vkUpdateDescriptorSets", "vkUpdateDescriptorSetWithTemplate",
+            "vkCreateDescriptorSetLayout", "vkCreateRenderPass",
+            "vkCreateDescriptorPool", "vkCreateDescriptorUpdateTemplate",
+            "vkCreateGraphicsPipelines", NULL
+        };
+        int bypass = wsi_name_in(n, dbg_only) ||
+                     (!wsi_combined_sampler_enabled() && wsi_name_in(n, comb_dbg));
+        if (!bypass) {
+            f = wsi_lookup(wsi_dev_ov, n);
+            if (f) return f;
+        }
+    } else {
+        f = wsi_lookup(wsi_dev_ov, n);
+        if (f) return f;
+    }
     f = wsi_lookup(wsi_inst_ov, n);
     if (f) return f;
 
@@ -3639,6 +6032,9 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_core_gdpa(VkDevice d, const char* n) {
 
 static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
     if (!n) return NULL;
+    { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
+    if (getenv("WSI_HIDE_NONCOHERENT") && !strcmp(n, "vkGetPhysicalDeviceMemoryProperties"))
+        return (PFN_vkVoidFunction)wsi_fake_GetPhysicalDeviceMemoryProperties;
     if (!strcmp(n, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)wsi_gipa;
     if (!strcmp(n, "vkCreateInstance"))      return (PFN_vkVoidFunction)wsi_CreateInstance;
     if (!strcmp(n, "vkCreateDevice"))        return (PFN_vkVoidFunction)wsi_CreateDevice;
@@ -3660,6 +6056,7 @@ static PFN_vkVoidFunction VKAPI_CALL wsi_gipa(VkInstance i, const char* n) {
 
 static PFN_vkVoidFunction VKAPI_CALL wsi_gdpa(VkDevice d, const char* n) {
     if (!n) return NULL;
+    { PFN_vkVoidFunction s = wsi_spv_lookup(n); if (s) return s; }
     { PFN_vkVoidFunction b = wsi_ds_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_lo_lookup(n); if (b) return b; }
     { PFN_vkVoidFunction b = wsi_fm_lookup(n); if (b) return b; }

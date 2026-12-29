@@ -4693,6 +4693,20 @@ static char* glsl_to_es(const char* src) {
                         if (!memcmp(hdr + hn + z, "require", 7)) { memcpy(hdr + hn + z, "enable ", 7); break; }
                 hn += L;
             }
+        } else if (!strncmp(q, "#line", 5) && (q[5] == ' ' || q[5] == '\t' || q[5] == '\r' || q[5] == '\n')) {
+            /* Application preprocessor (#moj_import) emits #line <n> <src>
+             * resets. Drop them so our single body line numbering and litfix's
+             * error-line mapping stay consistent. */
+        } else if (!strncmp(q, "#error", 6) && (q[6] == ' ' || q[6] == '\t' || q[6] == '\r' || q[6] == '\n')) {
+            /* Mali's ESSL preprocessor still lexes quoted #error messages in
+             * inactive #else branches (Sodium's chunk_vertex.glsl has
+             * `#error "Vertex compression must be enabled"`), rejecting '"'.
+             * Keep the directive but turn quotes into spaces. */
+            size_t o = bn;
+            memcpy(body + bn, p, L);
+            for (size_t z = 0; z < L; z++)
+                if (body[o + z] == '"') body[o + z] = ' ';
+            bn += L;
         } else { memcpy(body + bn, p, L); bn += L; }
         p += L;
     }

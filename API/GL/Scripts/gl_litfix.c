@@ -145,6 +145,9 @@ static __thread int  lf_nfv;
 static __thread char lf_vecv[2048][48];
 static __thread unsigned char lf_vecamb[2048];
 static __thread int  lf_nvecv;
+static __thread char lf_ivecv[2048][48];
+static __thread unsigned char lf_ivecd[2048];
+static __thread int  lf_nivecv;
 static __thread char lf_scv[2048][48];
 static __thread int  lf_scvln[2048];
 static __thread int  lf_nscv;
@@ -302,7 +305,9 @@ static void lf_scan_uint_fields(const char* t) {
 
 static __thread char lf_ifn[512][48];
 static __thread unsigned char lf_ifnkind[512];
+static __thread unsigned char lf_ifndim[512];
 static __thread int  lf_nifn;
+static int lf_ivec_dim_of_type(const char* p, size_t tl);
 
 static void lf_scan_intfuncs(const char* t) {
     lf_nifn = 0;
@@ -320,6 +325,7 @@ static void lf_scan_intfuncs(const char* t) {
         size_t tl = 0;
         int kind = lf_type_token(p, &tl);
         if (kind != 1 && kind != 2) continue;
+        int fdim = lf_ivec_dim_of_type(p, tl);
         const char* q = p + tl;
         while (*q == ' ' || *q == '\t') q++;
         if (!lf_alpha(*q)) continue;
@@ -333,11 +339,13 @@ static void lf_scan_intfuncs(const char* t) {
             if (strlen(lf_ifn[i]) == nl && !memcmp(lf_ifn[i], nm, nl)) {
                 dup = 1;
                 if (lf_ifnkind[i] != kind && lf_ifnkind[i] != 3) lf_ifnkind[i] = 3;
+                if (fdim) lf_ifndim[i] = (unsigned char)fdim;
                 break;
             }
         if (!dup && lf_nifn < 512) {
             memcpy(lf_ifn[lf_nifn], nm, nl);
             lf_ifnkind[lf_nifn] = (unsigned char)kind;
+            lf_ifndim[lf_nifn] = (unsigned char)fdim;
             lf_ifn[lf_nifn++][nl] = 0;
         }
     }
@@ -352,6 +360,12 @@ static int lf_is_intfunc(const char* s, size_t n) {
 static int lf_is_signed_intfunc(const char* s, size_t n) {
     for (int i = 0; i < lf_nifn; i++)
         if (lf_ifnkind[i] == 1 && strlen(lf_ifn[i]) == n && !memcmp(lf_ifn[i], s, n)) return 1;
+    return 0;
+}
+static int lf_intfunc_dim(const char* s, size_t n) {
+    for (int i = 0; i < lf_nifn; i++)
+        if (lf_ifndim[i] && strlen(lf_ifn[i]) == n && !memcmp(lf_ifn[i], s, n))
+            return lf_ifndim[i];
     return 0;
 }
 
@@ -414,6 +428,34 @@ static int lf_is_vecvar(const char* s, size_t n) {
         if (strlen(lf_vecv[i]) == n && !memcmp(lf_vecv[i], s, n)) return !lf_vecamb[i];
     return 0;
 }
+/* Integer vectors (ivecN) are implicitly convertible to vecN in desktop GLSL,
+ * but not in GLSL ES. Remember the vector width for error-line promotion. */
+static void lf_add_ivec(const char* nm, size_t nl, int dim) {
+    if (!dim || !nl || nl >= 48 || lf_nivecv >= 2048) return;
+    for (int i = 0; i < lf_nivecv; i++)
+        if (strlen(lf_ivecv[i]) == nl && !memcmp(lf_ivecv[i], nm, nl)) {
+            lf_ivecd[i] = (unsigned char)dim;
+            return;
+        }
+    memcpy(lf_ivecv[lf_nivecv], nm, nl);
+    lf_ivecv[lf_nivecv][nl] = 0;
+    lf_ivecd[lf_nivecv++] = (unsigned char)dim;
+}
+static int lf_is_ivec(const char* nm, size_t nl) {
+    for (int i = 0; i < lf_nivecv; i++)
+        if (lf_ivecd[i] && strlen(lf_ivecv[i]) == nl && !memcmp(lf_ivecv[i], nm, nl))
+            return lf_ivecd[i];
+    return 0;
+}
+static int lf_ivec_dim_of_type(const char* p, size_t tl) {
+    if (tl == 5) {
+        if ((!memcmp(p, "ivec", 4) || !memcmp(p, "uvec", 4) || !memcmp(p, "uint", 4)) &&
+            p[4] >= '2' && p[4] <= '4') return p[4] - '0';
+    } else if (tl == 4) {
+        if (!memcmp(p, "int", 3) && p[3] >= '2' && p[3] <= '4') return p[3] - '0';
+    }
+    return 0;
+}
 
 static void lf_add_fvar(const char* nm, size_t nl) {
     lf_add_decl(nm, nl, 1);
@@ -438,8 +480,9 @@ static int lf_float_recent(const char* nm, size_t nl) {
 }
 
 static void lf_scan_structs(const char* t);
-static void lf_scan_register_var(const char* nm, size_t nl, int kind, int is_vec_type) {
+static void lf_scan_register_var(const char* nm, size_t nl, int kind, int is_vec_type, int vdim) {
     if (!nl || nl >= 48) return;
+    if (vdim) lf_add_ivec(nm, nl, vdim);
     if (is_vec_type) {
         lf_add_vecvar(nm, nl);
         if (kind == 1 || kind == 2) lf_add_decl(nm, nl, 2);
@@ -471,6 +514,7 @@ static void lf_scan_intvars(const char* t) {
     lf_niv = 0;
     lf_nfv = 0;
     lf_nvecv = 0;
+    lf_nivecv = 0;
     lf_nscv = 0;
     lf_scan_enums(t);
     lf_scan_uint_fields(t);
@@ -498,6 +542,7 @@ static void lf_scan_intvars(const char* t) {
         }
         if (kind != 1 && kind != 2 && kind != 4) continue;
         int is_vec_type = lf_is_vectype_token(p, tl);
+        int vdim = lf_ivec_dim_of_type(p, tl);
         const char* q = p + tl;
         for (;;) {
             while (*q == ' ' || *q == '\t') q++;
@@ -521,7 +566,7 @@ static void lf_scan_intvars(const char* t) {
         size_t nl = (size_t)(q - nm);
         while (*q == ' ' || *q == '\t') q++;
         if (*q == '(' || nl >= 48) continue;         /* function declaration */
-        lf_scan_register_var(nm, nl, kind, is_vec_type);
+        lf_scan_register_var(nm, nl, kind, is_vec_type, vdim);
         /* handle comma-separated declarators, e.g. int X, Y, Z; */
         const char* r = q;
         for (;;) {
@@ -550,7 +595,7 @@ static void lf_scan_intvars(const char* t) {
                       (l2 >= 5 && (!memcmp(n2, "image", 5) ||
                                    !memcmp(n2, "atomic", 6)));
             if (!kw2 && *after != '(' && l2 && l2 < 48)
-                lf_scan_register_var(n2, l2, kind, is_vec_type);
+                lf_scan_register_var(n2, l2, kind, is_vec_type, vdim);
             if (*after == '\n' || *after == ';') break;
             r = after;
         }
@@ -1980,7 +2025,14 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
                         else allow_if = (lf_cmp_other_float(s, n, i, m) != 0);
                         if (allow_if && lf_bad_float_op(s, n, i, m)) allow_if = 0;
                         if (allow_if && !lf_preceded_by_float_cast(s, i)) {
-                            sb_put(b, "float(", 6);
+                            int fdim = lf_intfunc_dim(s + i, j - i);
+                            if (fdim) {
+                                char ctor[8];
+                                snprintf(ctor, sizeof ctor, "vec%d(", fdim);
+                                sb_put(b, ctor, strlen(ctor));
+                            } else {
+                                sb_put(b, "float(", 6);
+                            }
                             sb_put(b, s + i, m - i);
                             sb_put(b, ")", 1);
                             changed = 1; i = m; continue;
@@ -1998,13 +2050,15 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
                 }
                 size_t e = lf_expr_end(s, n, j);
                 int uns_nei = (mode == LF_UINT) ? lf_neighbor_unsigned_int(s, n, i, e) : 0;
+                int ivdim = lf_is_ivec(s + i, j - i);
                 int wrap_var = ((vk == 1 || vk == 3)
                                 && (mode == LF_FLOAT || (mode == LF_UINT && (uctx || uns_nei))))
-                               || ((vk == 1 || vk == 3) && mode == LF_CALL && call_arg);
+                               || ((vk == 1 || vk == 3) && mode == LF_CALL && call_arg)
+                               || (ivdim != 0 && mode == LF_FLOAT);
                 if (br > 0 && !(mode == LF_UINT && uns_nei)) wrap_var = 0;
                 if (wrap_var && int_decl) wrap_var = 0;
                 if (wrap_var && lf_inside_direct_cast(s, n, i, j)) wrap_var = 0;
-                if (wrap_var && lf_is_vecvar(s + i, j - i)) wrap_var = 0;
+                if (wrap_var && lf_is_vecvar(s + i, j - i) && !(ivdim && mode == LF_FLOAT)) wrap_var = 0;
                 if (wrap_var && mode != LF_FLOAT && lf_is_fvar_here(s + i, j - i)) wrap_var = 0;
                 if (wrap_var && mode == LF_FLOAT) {
                     if (lf_bad_float_op(s, n, i, j)) wrap_var = 0;
@@ -2021,8 +2075,14 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
                     if ((!lf_assign_target(s, n, e) || uns_nei) &&
                         (lf_binop_adjacent(s, n, i, e) || call_arg ||
                          (ternary_fix && lf_ternary_adjacent(s, n, i, e)))) {
-                        const char* open = mode == LF_FLOAT ? "float(" : "uint(";
-                        sb_put(b, open, strlen(open));
+                        if (mode == LF_FLOAT && ivdim) {
+                            char open[8];
+                            snprintf(open, sizeof open, "vec%d(", ivdim);
+                            sb_put(b, open, strlen(open));
+                        } else {
+                            const char* open = mode == LF_FLOAT ? "float(" : "uint(";
+                            sb_put(b, open, strlen(open));
+                        }
                         sb_put(b, s + i, e - i);
                         sb_put(b, ")", 1);
                         changed = 1; i = e; continue;
@@ -2272,6 +2332,23 @@ static int gl_promote_line(gl_sb* b, const char* s, size_t n, int mode) {
 
 typedef struct { int line, mode; char name[48]; } lf_err;
 
+/* True if the error message mentions a desktop float/vector type. Must not
+ * confuse 'uvec3' with 'vec3' (older check missed mixed uvec/vec errors). */
+static int lf_msg_has_float_type(const char* msg) {
+    for (const char* p = msg; *p; p++) {
+        if (*p != '\'') continue;
+        p++;
+        if (!strncmp(p, "float", 5) && !lf_idch(p[5])) return 1;
+        if (!strncmp(p, "double", 6) && !lf_idch(p[6])) return 1;
+        if (!strncmp(p, "half", 4) && !lf_idch(p[4])) return 1;
+        if (!strncmp(p, "vec", 3) && p[3] >= '2' && p[3] <= '4' && !lf_idch(p[4])) return 1;
+        if (!strncmp(p, "dvec", 4) && p[4] >= '2' && p[4] <= '4' && !lf_idch(p[5])) return 1;
+        if (!strncmp(p, "mat", 3) && p[3] >= '2' && p[3] <= '4' && !lf_idch(p[4])) return 1;
+        if (!strncmp(p, "dmat", 4) && p[4] >= '2' && p[4] <= '4' && !lf_idch(p[5])) return 1;
+    }
+    return 0;
+}
+
 static int lf_parse_log(const char* log, lf_err* er, int max) {
     int n = 0;
     for (const char* p = log; *p && n < max; p++) {
@@ -2315,14 +2392,14 @@ static int lf_parse_log(const char* log, lf_err* er, int max) {
                 mode = LF_CALL;
         }
         else if (strstr(msg, "Cannot compare")) {
-            if (strstr(msg, "'float'") || (strstr(msg, "'vec") && !strstr(msg, "'uvec") && !strstr(msg, "'ivec")))
+            if (lf_msg_has_float_type(msg))
                 mode = LF_FLOAT | LF_CMP;
             else mode = LF_UINT | LF_CMP;
         }
         else if (strstr(msg, "arithmetic operation") || strstr(msg, "Type mismatch in arithmetic") ||
                  strstr(msg, "Bitwise operations operands signs") ||
                  strstr(msg, "Remainder operands signs")) {
-            if (strstr(msg, "'float'") || (strstr(msg, "'vec") && !strstr(msg, "'uvec") && !strstr(msg, "'ivec")))
+            if (lf_msg_has_float_type(msg))
                 mode = LF_FLOAT | LF_ARITH;
             else mode = LF_UINT | LF_ARITH;
         }
@@ -2613,6 +2690,7 @@ static void lf_scan_macro_decls(const char* s, size_t n, int line) {
         int kind = lf_type_token(s + i, &tl);
         if (kind != 1 && kind != 2 && kind != 4) { i++; continue; }
         int is_vec = lf_is_vectype_token(s + i, tl);
+        int vdim = lf_ivec_dim_of_type(s + i, tl);
         size_t q = i + tl;
         while (q < n && (s[q] == ' ' || s[q] == '\t')) q++;
         if (q >= n || !lf_alpha(s[q])) { i += tl; continue; }
@@ -2623,7 +2701,7 @@ static void lf_scan_macro_decls(const char* s, size_t n, int line) {
             size_t k = q;
             while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
             if (nl && nl < 48 && !(k < n && s[k] == '('))
-                lf_scan_register_var(nm, nl, kind, is_vec);
+                lf_scan_register_var(nm, nl, kind, is_vec, vdim);
             int depth = 0;
             while (q < n && !(depth == 0 && (s[q] == ',' || s[q] == ';' ||
                                              s[q] == '\n' || s[q] == '}'))) {

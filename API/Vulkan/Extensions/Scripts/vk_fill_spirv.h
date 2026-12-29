@@ -33,6 +33,7 @@ typedef struct {
     int member;                  /* -1 = whole variable, else index of Position in the block */
     uint32_t mtype;
     uint32_t in, in_ptr, out_ptr;
+    uint32_t sin, sout;          /* block only: our own input and output Block types */
 } fs_var;
 
 #define FS_EACH(i) for (size_t i = 5; i < len && (code[i] >> 16) && i + (code[i] >> 16) <= len; i += code[i] >> 16)
@@ -117,7 +118,11 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
     if (add_int) tint = next++;
     uint32_t fmain = next++, label = next++, cst[4];
     for (int i = 0; i < 4; i++) cst[i] = next++;
-    for (int i = 0; i < nv; i++) v[i].in = next++;
+    for (int i = 0; i < nv; i++) {
+        v[i].in = next++;
+        /* Mali draws nothing when input and output share one gl_PerVertex type */
+        if (v[i].member >= 0) { v[i].sin = next++; v[i].sout = next++; }
+    }
 
     size_t at = b.n;                                     /* EntryPoint Geometry "main" */
     fs_put(&b, 0); fs_put(&b, 3); fs_put(&b, fmain); fs_put(&b, 0x6e69616d); fs_put(&b, 0);
@@ -125,12 +130,16 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
     if (!b.bad) b.w[at] = ((uint32_t)(b.n - at) << 16) | 15;
     FS(&b, 16, fmain, 22);                               /* Triangles */
     FS(&b, 16, fmain, 0, 1);                             /* Invocations 1 */
-    FS(&b, 16, fmain, points ? 27u : 29u);               /* OutputPoints / OutputLineStrip */
+    FS(&b, 16, fmain, points ? 27u : 28u);               /* OutputPoints / OutputLineStrip */
     FS(&b, 16, fmain, 26, points ? 3u : 4u);             /* OutputVertices */
 
     FS_EACH(i) {                                         /* annotations */
         const uint32_t* in = code + i;
         uint32_t op = in[0] & 0xffff, n = in[0] >> 16;
+        int replaced = 0;                                /* the VS block, not used here */
+        for (int k = 0; k < nv; k++)
+            if (v[k].member >= 0 && n > 1 && in[1] == v[k].type) replaced = 1;
+        if (replaced) continue;
         if (op == 72) { fs_copy(&b, in); continue; }
         if (op != 71 || n < 3 || in[1] >= bound || !def[in[1]]) continue;
         uint32_t dop = def[in[1]][0] & 0xffff;
@@ -142,6 +151,14 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
             fs_copy(&b, in);
             if (!b.bad) b.w[s + 1] = v[k].in;
         }
+    }
+
+    for (int i = 0; i < nv; i++) {
+        if (v[i].member < 0) continue;
+        FS(&b, 71, v[i].sin, 2);                         /* Block */
+        FS(&b, 72, v[i].sin, 0, 11, 0);                  /* BuiltIn Position */
+        FS(&b, 71, v[i].sout, 2);
+        FS(&b, 72, v[i].sout, 0, 11, 0);
     }
 
     FS_EACH(i) {                                         /* types and constants */
@@ -158,12 +175,20 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
         v[i].in_ptr = next++;
         v[i].out_ptr = next++;
         uint32_t t = v[i].member < 0 ? v[i].type : v[i].mtype;
-        FS(&b, 28, arr, v[i].type, cst[3]);
+        uint32_t in_type = v[i].type, out_var_ptr = v[i].ptr;
+        if (v[i].member >= 0) {
+            FS(&b, 30, v[i].sin, t);                     /* OpTypeStruct */
+            FS(&b, 30, v[i].sout, t);
+            in_type = v[i].sin;
+            out_var_ptr = next++;
+            FS(&b, 32, out_var_ptr, 3, v[i].sout);
+        }
+        FS(&b, 28, arr, in_type, cst[3]);
         FS(&b, 32, parr, 1, arr);
         FS(&b, 32, v[i].in_ptr, 1, t);
         FS(&b, 32, v[i].out_ptr, 3, t);
         FS(&b, 59, parr, v[i].in, 1);
-        FS(&b, 59, v[i].ptr, v[i].id, 3);
+        FS(&b, 59, out_var_ptr, v[i].id, 3);
     }
 
     FS(&b, 54, tvoid, fmain, 0, tfn);
@@ -176,9 +201,9 @@ static uint32_t* wsi_fill_build_gs(const uint32_t* code, size_t len, const char*
             if (v[i].member < 0) {
                 FS(&b, 65, v[i].in_ptr, src, v[i].in, cst[order[e]]);
             } else {
-                FS(&b, 65, v[i].in_ptr, src, v[i].in, cst[order[e]], cst[v[i].member & 3]);
+                FS(&b, 65, v[i].in_ptr, src, v[i].in, cst[order[e]], cst[0]);
                 dst = next++;
-                FS(&b, 65, v[i].out_ptr, dst, v[i].id, cst[v[i].member & 3]);
+                FS(&b, 65, v[i].out_ptr, dst, v[i].id, cst[0]);
             }
             FS(&b, 61, t, val, src);
             FS(&b, 62, dst, val);

@@ -121,6 +121,9 @@ static VkResult VKAPI_CALL wsi_fm_CreateGraphicsPipelines(VkDevice d, VkPipeline
             fprintf(stderr, "vulkan_error:: fillModeNonSolid: cannot emulate this pipeline, drawn filled\n");
             continue;
         }
+        if (wsi_dbg_enabled())
+            fprintf(stderr, "vulkan_debug: fillModeNonSolid: geometry shader added (%s)\n",
+                    points ? "points" : "lines");
         memcpy(t[i].st, ci[i].pStages, ci[i].stageCount * sizeof t[i].st[0]);
         VkPipelineShaderStageCreateInfo* g = &t[i].st[ci[i].stageCount];
         *g = *vs;

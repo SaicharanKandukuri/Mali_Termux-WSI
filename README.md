@@ -399,6 +399,7 @@ Each one is used only if the driver lacks the feature.
 | `fillModeNonSolid` | A generated geometry shader draws the edges or corners (`Extensions/Scripts/vk_fill_mode_non_solid.h`) | On by default, `VK_EMU_FILL=0` turns it off |
 | `logicOp` (partial) | Fixed-function blending (`Extensions/Scripts/vk_logicop.h`) | Off by default, `VK_EMU_LOGICOP=1` turns it on |
 | `shaderClipDistance` | SPIR-V rewrite: distances become varyings, the fragment shader discards (`Extensions/Scripts/vk_clip_distance.h`) | On by default, `VK_EMU_CLIP=0` turns it off |
+| `dualSrcBlend` (partial) | SPIR-V rewrite, two draws when one is not enough (`Extensions/Scripts/vk_dual_src_blend.h`) | Off by default, `VK_EMU_DUALSRC=1` turns it on |
 | `textureCompressionBC` | Compute shaders, see [BCn textures](#bcn-textures) | On when the shaders exist, `VKDT_DISABLE=1` turns it off |
 
 `shaderClipDistance` limits:

@@ -2254,7 +2254,8 @@ int vkdtc_available(void) {
         std::snprintf(p, sizeof p, "%s/%s_dec.spv", vkdtc_shader_dir(), dtFormatName((DtFormat)f));
         FILE* fp = std::fopen(p, "rb");
         if (!fp) {
-            std::fprintf(stderr, "[vkdt] BC emulation disabled: missing %s\n", p);
+            if (std::getenv("VULKAN_DEBUG"))
+                std::fprintf(stderr, "[vkdt] BC emulation disabled: missing %s\n", p);
             return cached = 0;
         }
         std::fclose(fp);
@@ -2291,7 +2292,8 @@ VkResult vkdtc_device_create(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa) {
     VkResult r = vkdt_device_create(&g_vkdt, dev, gdpa);
     if (r != VK_SUCCESS) { g_vkdt = nullptr; return r; }
     int n = vkdt_load_spirv_dir(g_vkdt, vkdtc_shader_dir());
-    std::fprintf(stderr, "[vkdt] BC emulation active, %d shaders loaded from %s\n", n, vkdtc_shader_dir());
+    if (std::getenv("VULKAN_DEBUG"))
+        std::fprintf(stderr, "[vkdt] BC emulation active, %d shaders loaded from %s\n", n, vkdtc_shader_dir());
     return VK_SUCCESS;
 }
 
